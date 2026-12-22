@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kernos-core",
+    "crates/kernos-hypervisor",
+    "crates/kernos-devices",
+    "crates/kernos-vmm",
+    "crates/kernos-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/ayoubhry/kernos"
+authors = ["ayoubhry"]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.10", features = ["v4", "serde"] }
+eframe = "0.29"
+egui = "0.29"
+
+# Crates internes
+kernos-core = { path = "crates/kernos-core" }
+kernos-hypervisor = { path = "crates/kernos-hypervisor" }
+kernos-devices = { path = "crates/kernos-devices" }
+kernos-vmm = { path = "crates/kernos-vmm" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3

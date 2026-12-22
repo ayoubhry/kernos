@@ -1,0 +1,12 @@
+[package]
+name = "kernos-vmm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kernos-core.workspace = true
+kernos-hypervisor.workspace = true
+kernos-devices.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
