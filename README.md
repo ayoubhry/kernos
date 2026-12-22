@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/screenshots/Logo%20et%20Kernos.png" alt="Kernos" width="420" />
+  <img src="assets/branding/Logo et Kernos.png" alt="Kernos" width="420" />
 </p>
 
 <p align="center">
