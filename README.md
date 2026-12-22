@@ -1,1 +1,3 @@
-# kernos
+# Kernos - Logiciel de Virtualisation 
+
+En cours...
