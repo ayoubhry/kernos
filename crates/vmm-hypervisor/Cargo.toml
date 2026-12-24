@@ -1,0 +1,18 @@
+[package]
+name = "vmm-hypervisor"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = "2.0.24"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Hypervisor", "Win32_System_LibraryLoader"] }
+

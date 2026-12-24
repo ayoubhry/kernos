@@ -1,0 +1,154 @@
+//! Abstraction commune au-dessus des hyperviseurs natifs de l'hôte.
+//!
+//! Le reste du VMM ne connaît que les traits [`Hypervisor`], [`Vm`] et [`Vcpu`].
+//! Seul le backend Windows (WHP) existe pour l'instant ; KVM et
+//! Hypervisor.framework s'ajouteront derrière [`platform_hypervisor`].
+
+use std::any::Any;
+use std::sync::Arc;
+
+mod regs;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod whp;
+
+pub use regs::{Regs, Segment, SpecialRegs, Table};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("aucun backend de virtualisation pour ce système d'exploitation")]
+    UnsupportedHost,
+    #[error(
+        "la fonctionnalité « Plateforme de l'hyperviseur Windows » est absente ({0} introuvable)"
+    )]
+    PlatformMissing(&'static str),
+    #[error(
+        "l'hyperviseur Windows n'est pas démarré ; vérifiez la virtualisation dans le BIOS/UEFI \
+         et « hypervisorlaunchtype » dans bcdedit"
+    )]
+    HypervisorNotRunning,
+    #[error("une VM est déjà active dans ce processus ; Windows n'en accepte qu'une par processus")]
+    VmAlreadyActive,
+    #[error("{call} a échoué (HRESULT {code:#010x})")]
+    Api { call: &'static str, code: u32 },
+    #[error("instruction non émulable à RIP={rip:#x} (statut {status:#x})")]
+    Emulation { rip: u64, status: u32 },
+    #[error("sortie de VM inattendue à RIP={rip:#x} (raison {reason:#x})")]
+    UnexpectedExit { rip: u64, reason: i32 },
+}
+
+/// Résultat d'une instruction `CPUID`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpuidResult {
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+}
+
+/// Bloc de RAM hôte à exposer à l'invité.
+pub struct GuestRam {
+    pub guest_addr: u64,
+    pub host_addr: *mut u8,
+    pub len: u64,
+    /// Propriétaire de l'allocation : le backend le conserve tant que le
+    /// mappage existe, ce qui empêche la RAM d'être libérée trop tôt.
+    pub owner: Arc<dyn Any + Send + Sync>,
+}
+
+/// Traitement des accès de l'invité que le processeur ne résout pas seul.
+pub trait ExitHandler {
+    fn pio_read(&self, port: u16, data: &mut [u8]);
+    fn pio_write(&self, port: u16, data: &[u8]);
+    /// Lecture physique. L'adresse peut aussi désigner de la RAM : émuler une
+    /// instruction (`rep outsb`, par exemple) oblige à lire ses opérandes.
+    fn mem_read(&self, addr: u64, data: &mut [u8]);
+    /// Écriture physique, avec la même remarque que [`Self::mem_read`].
+    fn mem_write(&self, addr: u64, data: &[u8]);
+    /// `result` contient la réponse par défaut de l'hyperviseur, à ajuster.
+    fn cpuid(&self, leaf: u32, subleaf: u32, result: &mut CpuidResult);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VcpuExit {
+    /// Sortie traitée : il suffit de relancer le vCPU.
+    Handled,
+    Halted,
+    /// Triple faute : l'invité est irrécupérable.
+    Shutdown,
+    Canceled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmConfig {
+    pub vcpu_count: u32,
+    /// Fournit un APIC local par vCPU. `HLT` attend alors une interruption au
+    /// lieu de provoquer [`VcpuExit::Halted`].
+    pub local_apic: bool,
+    /// Offre à l'invité les horloges de Hyper-V, que Windows préfère à toute
+    /// autre. Les registres (MSR) inconnus se lisent alors comme zéro.
+    pub hyper_v: bool,
+}
+
+/// Fréquences que l'invité ne peut pas mesurer sans horloge de référence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockFrequencies {
+    pub tsc_hz: u64,
+    pub apic_hz: u64,
+}
+
+/// Interruption à livrer aux APIC locaux, déclenchée sur front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Interrupt {
+    pub vector: u8,
+    pub destination: u8,
+    /// Destination logique plutôt que physique.
+    pub logical: bool,
+    pub lowest_priority: bool,
+}
+
+/// Livre des interruptions à l'invité, depuis n'importe quel thread.
+pub trait InterruptController: Send + Sync {
+    fn request(&self, interrupt: Interrupt) -> Result<()>;
+}
+
+pub trait Hypervisor: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn clock_frequencies(&self) -> Result<ClockFrequencies>;
+    fn create_vm(&self, config: VmConfig) -> Result<Box<dyn Vm>>;
+}
+
+pub trait Vm: Send + Sync {
+    /// # Safety
+    ///
+    /// `host_addr` doit être aligné sur une page et désigner `len` octets
+    /// accessibles en lecture et écriture tant que `owner` est vivant.
+    unsafe fn map_ram(&self, ram: GuestRam) -> Result<()>;
+    fn create_vcpu(&self, index: u32) -> Result<Box<dyn Vcpu>>;
+    /// Utilisable seulement avec [`VmConfig::local_apic`].
+    fn interrupt_controller(&self) -> Arc<dyn InterruptController>;
+}
+
+pub trait Vcpu: Send {
+    fn regs(&self) -> Result<Regs>;
+    fn set_regs(&mut self, regs: &Regs) -> Result<()>;
+    fn special_regs(&self) -> Result<SpecialRegs>;
+    fn set_special_regs(&mut self, regs: &SpecialRegs) -> Result<()>;
+    /// Exécute l'invité jusqu'à la prochaine sortie.
+    fn run(&mut self, handler: &dyn ExitHandler) -> Result<VcpuExit>;
+    fn canceller(&self) -> Arc<dyn VcpuCanceller>;
+}
+
+/// Interrompt [`Vcpu::run`] depuis un autre thread.
+pub trait VcpuCanceller: Send + Sync {
+    fn cancel(&self) -> Result<()>;
+}
+
+/// Ouvre l'hyperviseur natif, ou explique pourquoi il est inutilisable.
+pub fn platform_hypervisor() -> Result<Box<dyn Hypervisor>> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    return Ok(Box::new(whp::Whp::open()?));
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    return Err(Error::UnsupportedHost);
+}

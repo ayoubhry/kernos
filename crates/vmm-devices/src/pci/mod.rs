@@ -1,0 +1,260 @@
+//! Bus PCI : accès à la configuration par les ports 0xCF8/0xCFC et aiguillage
+//! des accès mémoire vers les BAR des périphériques.
+
+mod config;
+pub(crate) mod msi;
+mod msix;
+
+use std::sync::{Arc, Mutex};
+
+pub use config::PciConfig;
+pub use msi::Msi;
+pub use msix::Msix;
+
+use crate::BusDevice;
+
+/// Un périphérique PCI à une fonction et au plus un BAR mémoire.
+pub trait PciDevice: Send {
+    fn config(&mut self) -> &mut PciConfig;
+    /// Appelé après chaque écriture de l'invité dans la configuration.
+    fn config_written(&mut self) {}
+    fn bar_read(&mut self, _offset: u64, data: &mut [u8]) {
+        data.fill(0xFF);
+    }
+    fn bar_write(&mut self, _offset: u64, _data: &[u8]) {}
+}
+
+struct HostBridge(PciConfig);
+
+impl PciDevice for HostBridge {
+    fn config(&mut self) -> &mut PciConfig {
+        &mut self.0
+    }
+}
+
+pub struct PciBus {
+    /// Registre 0xCF8 : adresse de configuration sélectionnée.
+    address: u32,
+    /// L'indice est le numéro d'emplacement ; tout est sur le bus 0.
+    slots: Vec<Box<dyn PciDevice>>,
+}
+
+impl PciBus {
+    const MAX_SLOTS: usize = 32;
+
+    pub fn new() -> Self {
+        // Linux ne fait confiance au bus que s'il y trouve un pont hôte ; le
+        // firmware UEFI reconnaît à celui-ci une machine Cloud Hypervisor.
+        let bridge = HostBridge(PciConfig::new(0x8086, 0x0D57, 0x06_0000));
+        Self {
+            address: 0,
+            slots: vec![Box::new(bridge)],
+        }
+    }
+
+    /// Ajoute un périphérique, ou le refuse si le bus est plein. `bar` est
+    /// l'adresse initiale de son BAR, que l'invité peut changer.
+    pub fn add(&mut self, mut device: Box<dyn PciDevice>, bar: u32) -> bool {
+        if self.slots.len() == Self::MAX_SLOTS {
+            return false;
+        }
+        device.config().set_bar_address(bar);
+        self.slots.push(device);
+        true
+    }
+
+    /// Nombre d'emplacements occupés.
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Périphérique et registre visés par un accès à 0xCFC + `offset`.
+    fn selected(&mut self, offset: usize) -> Option<(&mut dyn PciDevice, usize)> {
+        const ENABLE: u32 = 1 << 31;
+        let bus_and_function = self.address & 0x00FF_0700;
+        if self.address & ENABLE == 0 || bus_and_function != 0 {
+            return None;
+        }
+        let slot = (self.address >> 11 & 0x1F) as usize;
+        let register = (self.address & 0xFC) as usize + offset;
+        Some((self.slots.get_mut(slot)?.as_mut(), register))
+    }
+
+    fn device_at(&mut self, addr: u64) -> Option<(&mut Box<dyn PciDevice>, u64)> {
+        self.slots.iter_mut().find_map(|device| {
+            let (start, len) = device.config().bar_range()?;
+            let offset = addr.checked_sub(start).filter(|&offset| offset < len)?;
+            Some((device, offset))
+        })
+    }
+}
+
+impl Default for PciBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Ports de configuration, de 0xCF8 à 0xCFF.
+pub struct PciConfigPorts(pub Arc<Mutex<PciBus>>);
+
+impl PciConfigPorts {
+    pub const BASE: u16 = 0xCF8;
+    pub const LEN: u64 = 8;
+}
+
+impl BusDevice for PciConfigPorts {
+    fn read(&mut self, offset: u64, data: &mut [u8]) {
+        let mut bus = self.0.lock().unwrap();
+        data.fill(0xFF);
+        if let Some(offset) = offset.checked_sub(4) {
+            if let Some((device, register)) = bus.selected(offset as usize) {
+                device.config().read(register, data);
+            }
+        } else if let (0, Ok(data)) = (offset, <&mut [u8; 4]>::try_from(data)) {
+            *data = bus.address.to_le_bytes();
+        }
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) {
+        let mut bus = self.0.lock().unwrap();
+        if let Some(offset) = offset.checked_sub(4) {
+            if let Some((device, register)) = bus.selected(offset as usize) {
+                device.config().write(register, data);
+                device.config_written();
+            }
+        } else if let (0, Ok(address)) = (offset, data.try_into()) {
+            bus.address = u32::from_le_bytes(address);
+        }
+    }
+}
+
+/// Fenêtre mémoire où l'invité place les BAR ; elle commence à `base`.
+pub struct PciWindow {
+    pub bus: Arc<Mutex<PciBus>>,
+    pub base: u64,
+}
+
+impl BusDevice for PciWindow {
+    fn read(&mut self, offset: u64, data: &mut [u8]) {
+        let mut bus = self.bus.lock().unwrap();
+        let addr = self.base + offset;
+        if let Some((device, offset)) = bus.device_at(addr) {
+            device.bar_read(offset, data);
+        } else {
+            data.fill(0xFF);
+            let mut devices = bus.slots.iter_mut();
+            devices.any(|device| device.config().read_rom(addr, data));
+        }
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) {
+        let mut bus = self.bus.lock().unwrap();
+        if let Some((device, offset)) = bus.device_at(self.base + offset) {
+            device.bar_write(offset, data);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: u64 = 0xC000_0000;
+
+    struct Probe(PciConfig);
+
+    impl PciDevice for Probe {
+        fn config(&mut self) -> &mut PciConfig {
+            &mut self.0
+        }
+
+        fn bar_read(&mut self, offset: u64, data: &mut [u8]) {
+            data.fill(offset as u8);
+        }
+    }
+
+    fn setup() -> (PciConfigPorts, PciWindow) {
+        let mut config = PciConfig::new(0x1234, 0x5678, 0xFF_0000);
+        config.set_bar_size(0x1000);
+        let mut bus = PciBus::new();
+        assert!(bus.add(Box::new(Probe(config)), WINDOW as u32));
+        let bus = Arc::new(Mutex::new(bus));
+        let window = PciWindow {
+            bus: bus.clone(),
+            base: WINDOW,
+        };
+        (PciConfigPorts(bus), window)
+    }
+
+    fn select(ports: &mut PciConfigPorts, slot: u32, register: u32) {
+        let address = 1 << 31 | slot << 11 | register;
+        ports.write(0, &address.to_le_bytes());
+    }
+
+    fn read_u32(device: &mut impl BusDevice, offset: u64) -> u32 {
+        let mut data = [0; 4];
+        device.read(offset, &mut data);
+        u32::from_le_bytes(data)
+    }
+
+    #[test]
+    fn enumerates_present_slots_only() {
+        let (mut ports, _) = setup();
+        for (slot, id) in [(0, 0x0D57_8086), (1, 0x5678_1234), (2, 0xFFFF_FFFF)] {
+            select(&mut ports, slot, 0);
+            assert_eq!(read_u32(&mut ports, 4), id);
+        }
+        // Accès partiel : identifiant de périphérique seul.
+        select(&mut ports, 1, 0);
+        let mut id = [0; 2];
+        ports.read(6, &mut id);
+        assert_eq!(id, [0x78, 0x56]);
+    }
+
+    #[test]
+    fn bar_is_sized_enabled_and_moved() {
+        let (mut ports, mut window) = setup();
+        assert_eq!(read_u32(&mut window, 0x42), 0xFFFF_FFFF, "BAR inactif");
+
+        select(&mut ports, 1, 0x04);
+        ports.write(4, &0b10u16.to_le_bytes());
+        assert_eq!(read_u32(&mut window, 0x42), 0x4242_4242);
+
+        select(&mut ports, 1, 0x10);
+        ports.write(4, &0xFFFF_FFFFu32.to_le_bytes());
+        assert_eq!(read_u32(&mut ports, 4), 0xFFFF_F000);
+
+        ports.write(4, &0xC010_0000u32.to_le_bytes());
+        assert_eq!(read_u32(&mut window, 0x42), 0xFFFF_FFFF);
+        assert_eq!(read_u32(&mut window, 0x10_0042), 0x4242_4242);
+    }
+
+    #[test]
+    fn rom_is_sized_then_readable_once_enabled() {
+        let mut config = PciConfig::new(0x1234, 0x5678, 0xFF_0000);
+        config.set_rom((0..3000u32).map(|i| (i / 256) as u8).collect());
+        let mut bus = PciBus::new();
+        assert!(bus.add(Box::new(Probe(config)), 0));
+        let bus = Arc::new(Mutex::new(bus));
+        let mut window = PciWindow {
+            bus: bus.clone(),
+            base: WINDOW,
+        };
+        let mut ports = PciConfigPorts(bus);
+
+        select(&mut ports, 1, 0x30);
+        ports.write(4, &0xFFFF_FFFEu32.to_le_bytes());
+        assert_eq!(read_u32(&mut ports, 4), 0xFFFF_F000);
+        ports.write(4, &(WINDOW as u32 | 1).to_le_bytes());
+        assert_eq!(
+            read_u32(&mut window, 0x200),
+            0xFFFF_FFFF,
+            "mémoire inactive"
+        );
+        select(&mut ports, 1, 0x04);
+        ports.write(4, &0b10u16.to_le_bytes());
+        assert_eq!(read_u32(&mut window, 0x200), 0x0202_0202);
+        assert_eq!(read_u32(&mut window, 0x1000), 0xFFFF_FFFF, "après la ROM");
+    }
+}
