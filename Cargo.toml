@@ -1,39 +1,36 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
-    "crates/kernos-core",
-    "crates/kernos-hypervisor",
-    "crates/kernos-devices",
-    "crates/kernos-vmm",
-    "crates/kernos-ui",
+    "crates/vmm-cli",
+    "crates/vmm-core",
+    "crates/vmm-devices",
+    "crates/vmm-gui",
+    "crates/vmm-hypervisor",
+    "crates/vmm-net",
 ]
 
 [workspace.package]
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+publish = false
 license = "MIT"
 repository = "https://github.com/ayoubhry/kernos"
 authors = ["ayoubhry"]
 
 [workspace.dependencies]
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-toml = "0.8"
-thiserror = "2.0"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1.10", features = ["v4", "serde"] }
-eframe = "0.29"
-egui = "0.29"
+vmm-cli = { path = "crates/vmm-cli" }
+vmm-core = { path = "crates/vmm-core" }
+vmm-devices = { path = "crates/vmm-devices" }
+vmm-hypervisor = { path = "crates/vmm-hypervisor" }
+vmm-net = { path = "crates/vmm-net" }
+# `rawfd`, actif par défaut, n'existe que sous Unix.
+vm-memory = { version = "0.18.0", default-features = false, features = ["backend-mmap"] }
 
-# Crates internes
-kernos-core = { path = "crates/kernos-core" }
-kernos-hypervisor = { path = "crates/kernos-hypervisor" }
-kernos-devices = { path = "crates/kernos-devices" }
-kernos-vmm = { path = "crates/kernos-vmm" }
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
 
-[profile.release]
-lto = "thin"
-codegen-units = 1
-strip = "symbols"
-opt-level = 3
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.dev.package."*"]
+opt-level = 1

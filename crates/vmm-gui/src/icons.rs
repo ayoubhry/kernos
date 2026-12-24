@@ -1,0 +1,62 @@
+//! Icônes vectorielles, blanches et teintées au dessin.
+
+use eframe::egui::{Color32, Image, ImageSource, Rect, Ui, Vec2, include_image};
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Machines,
+    Components,
+    Network,
+    Storage,
+    GitHub,
+    New,
+    Import,
+    Settings,
+    Start,
+    Stop,
+    Console,
+    Info,
+}
+
+impl Icon {
+    fn source(self) -> ImageSource<'static> {
+        match self {
+            Self::Machines => include_image!("../assets/machines.svg"),
+            Self::Components => include_image!("../assets/composants.svg"),
+            Self::Network => include_image!("../assets/reseau.svg"),
+            Self::Storage => include_image!("../assets/stockage.svg"),
+            Self::GitHub => include_image!("../assets/github.svg"),
+            Self::New => include_image!("../assets/nouvelle.svg"),
+            Self::Import => include_image!("../assets/importer.svg"),
+            Self::Settings => include_image!("../assets/configuration.svg"),
+            Self::Start => include_image!("../assets/demarrer.svg"),
+            Self::Stop => include_image!("../assets/arreter.svg"),
+            Self::Console => include_image!("../assets/console.svg"),
+            Self::Info => include_image!("../assets/details.svg"),
+        }
+    }
+
+    pub fn image(self, size: f32, color: Color32) -> Image<'static> {
+        Image::new(self.source())
+            .fit_to_exact_size(Vec2::splat(size))
+            .tint(color)
+    }
+
+    /// Dessine l'icône au centre de `rect`.
+    pub fn paint(self, ui: &Ui, rect: Rect, size: f32, color: Color32) {
+        let rect = Rect::from_center_size(rect.center(), Vec2::splat(size));
+        self.image(size, color).paint_at(ui, rect);
+    }
+}
+
+pub fn logo() -> Image<'static> {
+    Image::new(include_image!("../assets/kernos.svg"))
+}
+
+/// Logo d'Alpine, ou un disque pour une VM créée depuis une ISO.
+pub fn system(uefi: bool) -> Image<'static> {
+    Image::new(match uefi {
+        true => include_image!("../assets/iso.svg"),
+        false => include_image!("../assets/alpine.svg"),
+    })
+}
