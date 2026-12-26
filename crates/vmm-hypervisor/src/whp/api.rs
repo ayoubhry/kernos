@@ -57,6 +57,7 @@ api! {
     delete_vp = PLATFORM_DLL::WHvDeleteVirtualProcessor(Handle, u32);
     run_vp = PLATFORM_DLL::WHvRunVirtualProcessor(Handle, u32, *mut c_void, u32);
     cancel_run_vp = PLATFORM_DLL::WHvCancelRunVirtualProcessor(Handle, u32, u32);
+    get_vp_counters = PLATFORM_DLL::WHvGetVirtualProcessorCounters(Handle, u32, WHV_PROCESSOR_COUNTER_SET, *mut c_void, u32, *mut u32);
     get_registers = PLATFORM_DLL::WHvGetVirtualProcessorRegisters(Handle, u32, *const WHV_REGISTER_NAME, u32, *mut WHV_REGISTER_VALUE);
     set_registers = PLATFORM_DLL::WHvSetVirtualProcessorRegisters(Handle, u32, *const WHV_REGISTER_NAME, u32, *const WHV_REGISTER_VALUE);
     request_interrupt = PLATFORM_DLL::WHvRequestInterrupt(Handle, *const WHV_INTERRUPT_CONTROL, u32);

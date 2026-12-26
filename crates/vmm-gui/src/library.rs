@@ -1,5 +1,9 @@
 //! Bibliothèque de VM : un dossier par VM, avec sa configuration et son disque.
 
+mod networks;
+mod snapshots;
+
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
@@ -9,11 +13,24 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
+use eframe::egui::{Context, ViewportId};
 use serde::{Deserialize, Serialize};
 use vmm_core::DiskImage;
+use vmm_core::net::Mac;
 
+use crate::journal::Journal;
+use crate::monitor::{self, History, Space};
+use crate::network_view::card_text;
 use crate::screen::Screen;
 use crate::session::{Exit, Repaint, Session, SharedTerminal, hide_console};
+use crate::widgets::{duration_text, size_text};
+use crate::window::{Request, Shown, Window};
+
+use networks::read_cards;
+pub use networks::replace_file;
+use snapshots::Snapshot;
+
+pub use networks::{Card, Link, MAX_CARDS, Network, NetworkForm, Networks, Rule};
 
 const CONFIG_FILE: &str = "vm.toml";
 const DISK_FILE: &str = "disque.img";
@@ -36,14 +53,38 @@ const INSTALL_STEPS: [(&str, &str); 4] = [
 pub struct Config {
     pub name: String,
     pub memory_mib: u64,
-    pub network: bool,
+    /// Absent des VM créées avant ce réglage.
+    #[serde(default = "one_cpu")]
+    pub cpus: u32,
     /// Relatif au dossier de la VM.
     disk: PathBuf,
     /// Faux tant que l'installation automatique d'Alpine n'est pas finie.
     installed: bool,
+    #[serde(rename = "network", deserialize_with = "read_cards")]
+    pub cards: Vec<Card>,
     /// Présent pour une VM créée depuis une ISO ; sinon, c'est Alpine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uefi: Option<Uefi>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<Share>,
+    /// Du plus ancien au plus récent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<Snapshot>,
+}
+
+fn one_cpu() -> u32 {
+    1
+}
+
+impl Config {
+    pub fn is_windows(&self) -> bool {
+        self.uefi.as_ref().is_some_and(|uefi| uefi.windows)
+    }
+
+    /// Windows lit le dossier partagé par le réseau, à travers une carte NAT.
+    pub fn can_share(&self) -> bool {
+        !self.is_windows() || self.cards.iter().any(|card| card.link == Link::Nat)
+    }
 }
 
 /// Réglages d'une VM démarrée par le firmware UEFI, avec un écran.
@@ -58,6 +99,13 @@ pub struct Uefi {
     pub windows: bool,
 }
 
+/// Dossier de l'ordinateur visible depuis la VM.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Share {
+    pub folder: PathBuf,
+    pub read_only: bool,
+}
+
 /// Résolutions proposées, au format de l'aperçu.
 pub const RESOLUTIONS: [(u32, u32); 3] = [(1280, 720), (1600, 900), (1920, 1080)];
 
@@ -66,8 +114,10 @@ pub const RESOLUTIONS: [(u32, u32); 3] = [(1280, 720), (1600, 900), (1920, 1080)
 pub struct NewMachine {
     pub name: String,
     pub memory_mib: u64,
+    pub cpus: u32,
     pub disk_mib: u64,
-    pub network: bool,
+    /// `None` : sans carte réseau.
+    pub network: Option<Link>,
     /// ISO à démarrer ; sinon, Alpine est installé automatiquement.
     pub iso: Option<PathBuf>,
     pub windows: bool,
@@ -79,6 +129,8 @@ enum Activity {
     Downloading(Receiver<Result<(), String>>),
     Installing(Session),
     Running(Session),
+    /// Libère la place d'anciens instantanés.
+    Tidying(Receiver<Result<(), String>>),
 }
 
 /// État résumé, pour l'affichage.
@@ -92,15 +144,19 @@ pub enum Status {
     /// Numéro de l'étape en cours, parmi [`Machine::install_step_count`].
     Installing(usize),
     Running,
+    Tidying,
 }
 
 pub struct Machine {
     dir: PathBuf,
     pub config: Config,
+    pub journal: Journal,
     activity: Activity,
     /// Dernier écran, conservé après l'arrêt.
     pub terminal: Option<SharedTerminal>,
     pub screen: Option<Arc<Screen>>,
+    /// Fenêtre de la VM, si elle est ouverte.
+    window: Option<Window>,
     /// La VM a demandé à redémarrer, mais son ISO est encore insérée.
     pub restart_pending: bool,
     pub error: Option<String>,
@@ -119,11 +175,13 @@ impl Machine {
 
     fn new(dir: PathBuf, config: Config) -> Self {
         Self {
+            journal: Journal::open(&dir),
             dir,
             config,
             activity: Activity::Off,
             terminal: None,
             screen: None,
+            window: None,
             restart_pending: false,
             error: None,
             unsaved: false,
@@ -133,10 +191,7 @@ impl Machine {
 
     fn save(&self) -> Result<(), String> {
         let text = toml::to_string(&self.config).map_err(|e| e.to_string())?;
-        // Un fichier complet remplace l'ancien : jamais de configuration à moitié écrite.
-        let temporary = self.dir.join("vm.toml.nouveau");
-        fs::write(&temporary, text)
-            .and_then(|()| fs::rename(&temporary, self.dir.join(CONFIG_FILE)))
+        replace_file(&self.dir.join(CONFIG_FILE), &text)
             .map_err(|e| format!("enregistrement des réglages impossible : {e}"))
     }
 
@@ -154,8 +209,8 @@ impl Machine {
     fn has_windows_on_disk(&self) -> bool {
         const SMALLEST_WINDOWS: u64 = 2 << 30;
         let is_windows = self.config.uefi.as_ref().is_some_and(|uefi| uefi.windows);
-        let used = DiskImage::usage(&self.disk()).map_or(0, |(_, used)| used);
-        is_windows && used > SMALLEST_WINDOWS
+        let used = || snapshots::allocated_by_content(&self.disk()).unwrap_or(0);
+        is_windows && used() > SMALLEST_WINDOWS
     }
 
     fn eject(&mut self) -> Result<(), String> {
@@ -165,18 +220,18 @@ impl Machine {
         self.save()
     }
 
-    /// Montre le disque dans l'explorateur de fichiers.
-    pub fn reveal_disk(&self) -> Result<(), String> {
+    /// Montre un fichier dans l'explorateur.
+    pub fn reveal(file: &Path) -> Result<(), String> {
         // Sans les « .. », que l'explorateur ne comprend pas ici.
-        let disk = std::path::absolute(self.disk()).map_err(|e| e.to_string())?;
+        let file = std::path::absolute(file).map_err(|e| e.to_string())?;
         let mut command = Command::new("explorer.exe");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.raw_arg(format!("/select,\"{}\"", disk.display()));
+            command.raw_arg(format!("/select,\"{}\"", file.display()));
         }
         #[cfg(not(windows))]
-        command.arg(disk);
+        command.arg(file);
         let shown = command.spawn().map(|_| ());
         shown.map_err(|e| format!("ouverture du dossier impossible : {e}"))
     }
@@ -193,6 +248,7 @@ impl Machine {
                 Status::Installing(INSTALL_STEPS.iter().rposition(reached).unwrap_or(0))
             }
             Activity::Running(_) => Status::Running,
+            Activity::Tidying(_) => Status::Tidying,
         }
     }
 
@@ -219,19 +275,78 @@ impl Machine {
         self.session().map(|session| session.started.elapsed())
     }
 
-    /// Envoie une saisie à la VM ; l'installateur, lui, n'attend rien.
-    pub fn send(&self, bytes: &[u8]) {
-        if let Activity::Running(session) = &self.activity {
-            session.send(bytes);
+    /// Ce que la VM consomme, tant qu'elle tourne.
+    pub fn history(&self) -> Option<&History> {
+        self.session().map(|session| &session.history)
+    }
+
+    /// Vrai si la VM tourne avec une carte sur ce réseau.
+    fn uses_network(&self, id: u32) -> bool {
+        let mut cards = self.config.cards.iter();
+        self.session().is_some() && cards.any(|card| card.link == Link::Network(id))
+    }
+
+    fn uses_card(&self, mac: Mac) -> bool {
+        let mut cards = self.config.cards.iter();
+        self.session().is_some() && cards.any(|card| card.mac == mac)
+    }
+
+    fn window_id(&self) -> ViewportId {
+        ViewportId::from_hash_of(&self.dir)
+    }
+
+    /// Vrai s'il y a un écran ou une console à montrer, même éteints.
+    pub fn has_display(&self) -> bool {
+        self.screen.is_some() || self.terminal.is_some()
+    }
+
+    /// Ouvre la fenêtre de la VM, ou la met devant les autres.
+    pub fn open_window(&mut self, ctx: &Context) {
+        match &self.window {
+            Some(window) => window.bring_to_front(ctx),
+            None if self.has_display() => self.window = Some(Window::new(self.window_id())),
+            None => {}
         }
     }
 
-    /// Capacité du disque et place réellement occupée, en octets.
+    pub fn close_window(&mut self) {
+        self.window = None;
+    }
+
+    /// À appeler à chaque image, sans quoi la fenêtre se ferme.
+    pub fn show_window(&mut self, ctx: &Context) -> Vec<Request> {
+        let Some(window) = &mut self.window else {
+            return Vec::new();
+        };
+        let uefi = self.config.uefi.as_ref();
+        let keys = match &self.activity {
+            Activity::Running(session) => Some(session.keys()),
+            // L'installateur, lui, n'attend rien.
+            _ => None,
+        };
+        let shown = Shown {
+            name: self.config.name.clone(),
+            running: keys.is_some(),
+            is_windows: uefi.is_some_and(|uefi| uefi.windows),
+            restart_pending: self.restart_pending,
+            resolution: uefi.map(|uefi| uefi.resolution),
+            screen: self.screen.clone(),
+            terminal: self.terminal.clone(),
+            keys,
+        };
+        window.show(ctx, shown)
+    }
+
+    /// Capacité du disque et place réellement occupée, instantanés compris, en
+    /// octets.
     pub fn disk_usage(&mut self) -> Option<(u64, u64)> {
         match self.usage {
             Some((when, ..)) if when.elapsed() < USAGE_REFRESH => {}
             _ => {
-                self.usage = DiskImage::usage(&self.disk())
+                let disk = self.disk();
+                let usage = DiskImage::usage(&disk)
+                    .and_then(|(capacity, _)| Ok((capacity, snapshots::allocated(&disk)?)));
+                self.usage = usage
                     .ok()
                     .map(|(capacity, used)| (Instant::now(), capacity, used));
             }
@@ -240,42 +355,94 @@ impl Machine {
     }
 
     /// Démarre la VM ou, si elle est incomplète, reprend son installation.
-    pub fn start(&mut self, files: &Files, repaint: &Repaint) {
+    pub fn start(&mut self, files: &Files, networks: &mut Networks, repaint: &Repaint) {
         if self.is_active() {
             return;
         }
         self.error = None;
         self.restart_pending = false;
         let result = if files.are_present(self.config.uefi.is_some()) {
-            self.launch(files, repaint)
+            self.launch(files, networks, repaint)
         } else {
             self.terminal = None;
             self.screen = None;
+            self.window = None;
             let result = files.download(self.config.uefi.is_some(), repaint.clone());
             self.activity = Activity::Downloading(result);
             Ok(())
         };
         if let Err(error) = result {
-            self.error = Some(error);
+            self.report(error);
         }
     }
 
-    fn launch(&mut self, files: &Files, repaint: &Repaint) -> Result<(), String> {
-        if self.config.installed {
-            self.boot(files, repaint)
-        } else {
-            self.install(files, repaint)
+    fn report(&mut self, error: String) {
+        self.journal.write(&format!("Erreur : {error}"));
+        self.error = Some(error);
+    }
+
+    /// Réglages avec lesquels la VM démarre, pour le journal.
+    fn summary(&self, networks: &Networks) -> String {
+        let config = &self.config;
+        let memory = size_text(config.memory_mib << 20);
+        let plural = if config.cpus > 1 { "s" } else { "" };
+        let mut text = format!(
+            "Démarrage : {memory} de mémoire, {} processeur{plural}",
+            config.cpus
+        );
+        if let Some(iso) = self.iso() {
+            text += &format!("\nISO : {}", iso.display());
         }
+        for card in &config.cards {
+            text += &format!(
+                "\nCarte réseau {} : {}",
+                card.mac,
+                card_text(card, networks)
+            );
+            for rule in &card.rules {
+                text += &format!("\nPort redirigé : {rule}");
+            }
+        }
+        if let Some(share) = &config.share {
+            text += &format!("\nDossier partagé : {}", share.folder.display());
+            if !config.can_share() {
+                text += " (inaccessible, faute de carte réseau « Internet (NAT) »)";
+            }
+        }
+        text
+    }
+
+    fn launch(
+        &mut self,
+        files: &Files,
+        networks: &mut Networks,
+        repaint: &Repaint,
+    ) -> Result<(), String> {
+        if !self.config.installed {
+            return self.install(files, repaint);
+        }
+        self.boot(files, networks, repaint)?;
+        let id = self.window_id();
+        self.window.get_or_insert_with(|| Window::new(id));
+        Ok(())
     }
 
     pub fn stop(&mut self) {
         match &mut self.activity {
             Activity::Installing(session) | Activity::Running(session) => session.stop(),
-            Activity::Off | Activity::Importing(_) | Activity::Downloading(_) => {}
+            Activity::Off
+            | Activity::Importing(_)
+            | Activity::Downloading(_)
+            | Activity::Tidying(_) => {}
         }
     }
 
-    fn boot(&mut self, files: &Files, repaint: &Repaint) -> Result<(), String> {
+    fn boot(
+        &mut self,
+        files: &Files,
+        networks: &mut Networks,
+        repaint: &Repaint,
+    ) -> Result<(), String> {
         let mut options = match &self.config.uefi {
             Some(uefi) => files.uefi_options(uefi, &self.config, &self.disk())?,
             None => {
@@ -284,12 +451,22 @@ impl Machine {
                 options
             }
         };
-        if self.config.network {
-            options.push("--net".into());
+        for card in &self.config.cards {
+            options.extend(["--nic".into(), card.option(networks)?.into()]);
         }
+        if let Some(share) = self
+            .config
+            .share
+            .as_ref()
+            .filter(|_| self.config.can_share())
+        {
+            options.extend(files.share_options(share)?);
+        }
+        self.journal.write(&self.summary(networks));
         let has_screen = self.config.uefi.is_some();
-        let session =
-            Session::start(options, has_screen, repaint.clone()).map_err(|e| e.to_string())?;
+        let repaint = repaint.with_window(self.window_id());
+        let session = Session::start(options, has_screen, self.journal.clone(), repaint)
+            .map_err(|e| e.to_string())?;
         self.terminal = Some(session.terminal.clone());
         self.screen = session.screen.clone();
         self.activity = Activity::Running(session);
@@ -311,20 +488,23 @@ impl Machine {
             "--init-script".into(),
             files.install_script.clone().into(),
         ]);
-        let session = Session::start(options, false, repaint.clone()).map_err(|e| e.to_string())?;
+        let repaint = repaint.with_window(self.window_id());
+        self.journal.write("Installation d'Alpine Linux");
+        let session = Session::start(options, false, self.journal.clone(), repaint)
+            .map_err(|e| e.to_string())?;
         self.terminal = Some(session.terminal.clone());
         self.activity = Activity::Installing(session);
         Ok(())
     }
 
     /// Prend acte de ce qui s'est terminé depuis le dernier appel.
-    pub fn update(&mut self, files: &Files, repaint: &Repaint) {
+    fn update(&mut self, files: &Files, networks: &mut Networks, repaint: &Repaint) {
         let result = match &mut self.activity {
             // La bibliothèque suit les importations, qui peuvent retirer la VM.
             Activity::Off | Activity::Importing(_) => return,
             Activity::Downloading(result) => match result.try_recv() {
                 Err(TryRecvError::Empty) => return,
-                Ok(Ok(())) => self.launch(files, repaint),
+                Ok(Ok(())) => self.launch(files, networks, repaint),
                 Ok(Err(error)) => {
                     self.activity = Activity::Off;
                     Err(error)
@@ -334,6 +514,16 @@ impl Machine {
                     Err("le téléchargement s'est interrompu".into())
                 }
             },
+            Activity::Tidying(result) => {
+                let result = match result.try_recv() {
+                    Err(TryRecvError::Empty) => return,
+                    Ok(result) => result,
+                    Err(TryRecvError::Disconnected) => Err("rangement du disque interrompu".into()),
+                };
+                self.activity = Activity::Off;
+                self.usage = None;
+                result
+            }
             Activity::Installing(session) => {
                 let Some(exit) = session.poll() else { return };
                 let screen = session.terminal.lock().unwrap().text();
@@ -341,6 +531,7 @@ impl Machine {
                 match exit {
                     Exit::PoweredOff if screen.contains(INSTALL_SUCCESS) => {
                         self.config.installed = true;
+                        self.journal.write("Installation réussie");
                         self.save()
                     }
                     Exit::Stopped => Err("installation interrompue".into()),
@@ -350,31 +541,45 @@ impl Machine {
             }
             Activity::Running(session) => {
                 let Some(exit) = session.poll() else { return };
+                let end = match exit {
+                    Exit::PoweredOff => "La VM s'est éteinte",
+                    Exit::Reboot => "La VM redémarre",
+                    Exit::Stopped => "Arrêt forcé",
+                    Exit::Failed(_) => "La VM s'est arrêtée brutalement",
+                };
+                let uptime = duration_text(session.started.elapsed());
+                self.journal.write(&format!("{end}, après {uptime}"));
                 self.activity = Activity::Off;
                 match exit {
-                    Exit::Reboot if self.has_windows_on_disk() => {
-                        self.eject().and_then(|()| self.boot(files, repaint))
-                    }
+                    Exit::Reboot if self.has_windows_on_disk() => self
+                        .eject()
+                        .and_then(|()| self.boot(files, networks, repaint)),
                     // L'ISO relancerait l'installation : l'utilisateur décide.
                     Exit::Reboot if self.iso().is_some() => {
                         self.restart_pending = true;
                         Ok(())
                     }
-                    Exit::Reboot => self.boot(files, repaint),
-                    Exit::PoweredOff | Exit::Stopped => Ok(()),
+                    Exit::Reboot => self.boot(files, networks, repaint),
+                    Exit::PoweredOff | Exit::Stopped => {
+                        self.window = None;
+                        Ok(())
+                    }
                     Exit::Failed(error) => Err(error),
                 }
             }
         };
         if let Err(error) = result {
             self.activity = Activity::Off;
-            self.error = Some(error);
+            self.window = None;
+            self.report(error);
         }
     }
 }
 
 /// Fichiers partagés par toutes les VM.
 pub struct Files {
+    /// Dossiers des données et du programme, qu'une VM ne doit pas modifier.
+    own: [PathBuf; 2],
     alpine: PathBuf,
     firmware: PathBuf,
     download_script: PathBuf,
@@ -383,14 +588,7 @@ pub struct Files {
 }
 
 impl Files {
-    fn kernel(&self) -> PathBuf {
-        self.alpine.join("vmlinuz-virt")
-    }
-
-    fn initrd(&self) -> PathBuf {
-        self.alpine.join("initramfs-virt")
-    }
-
+    /// ISO d'Alpine, qui contient aussi le noyau de toutes ses VM.
     fn iso(&self) -> PathBuf {
         let is_iso = |path: &PathBuf| path.extension().is_some_and(|e| e == "iso");
         let entries = fs::read_dir(&self.alpine).into_iter().flatten().flatten();
@@ -403,19 +601,21 @@ impl Files {
         if uefi {
             return self.firmware.is_file();
         }
-        [self.kernel(), self.initrd(), self.iso()]
-            .iter()
-            .all(|path| path.is_file())
+        self.iso().is_file()
     }
 
     fn boot_options(&self, config: &Config, disk: &Path) -> Vec<OsString> {
         vec![
+            "--kernel-iso".into(),
+            self.iso().into(),
             "--kernel".into(),
-            self.kernel().into(),
+            "boot/vmlinuz-virt".into(),
             "--initrd".into(),
-            self.initrd().into(),
+            "boot/initramfs-virt".into(),
             "--memory".into(),
             config.memory_mib.to_string().into(),
+            "--cpus".into(),
+            config.cpus.to_string().into(),
             "--disk".into(),
             disk.into(),
         ]
@@ -434,6 +634,8 @@ impl Files {
             format!("--display={width}x{height}").into(),
             "--memory".into(),
             config.memory_mib.to_string().into(),
+            "--cpus".into(),
+            config.cpus.to_string().into(),
             "--disk".into(),
             disk.into(),
         ];
@@ -453,16 +655,44 @@ impl Files {
         Ok(options)
     }
 
+    fn share_options(&self, share: &Share) -> Result<Vec<OsString>, String> {
+        let folder = &share.folder;
+        let advice = "dans « Configuration »";
+        let Ok(real) = fs::canonicalize(folder) else {
+            return Err(format!(
+                "le dossier partagé {} est introuvable ; choisissez-en un autre ou retirez-le \
+                 {advice}",
+                folder.display()
+            ));
+        };
+        // Sinon, la VM pourrait changer ses propres réglages, donc son partage.
+        let mut own = self.own.iter().filter_map(|own| fs::canonicalize(own).ok());
+        if !share.read_only && own.any(|own| own.starts_with(&real) || real.starts_with(&own)) {
+            return Err(format!(
+                "{} contient des fichiers de Kernos, que la VM pourrait modifier ; cochez « Lecture \
+                 seule » ou choisissez un autre dossier {advice}",
+                folder.display()
+            ));
+        }
+        let mut options = vec!["--share".into(), folder.into()];
+        if share.read_only {
+            options.push("--share-read-only".into());
+        }
+        Ok(options)
+    }
+
     /// Télécharge et vérifie le firmware UEFI, ou Alpine, en arrière-plan.
     fn download(&self, uefi: bool, repaint: Repaint) -> Receiver<Result<(), String>> {
-        let (script, what) = match uefi {
-            true => (&self.firmware_script, "du firmware UEFI"),
-            false => (&self.download_script, "d'Alpine"),
+        let firmware = self.firmware.parent().unwrap_or(&self.firmware);
+        let (script, folder, what) = match uefi {
+            true => (&self.firmware_script, firmware, "du firmware UEFI"),
+            false => (&self.download_script, self.alpine.as_path(), "d'Alpine"),
         };
         let mut command = Command::new("powershell.exe");
         command
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(script);
+            .arg(script)
+            .arg(folder);
         hide_console(&mut command);
         let (tx, rx) = channel();
         thread::spawn(move || {
@@ -476,7 +706,7 @@ impl Files {
             };
             // Échoue si l'interface s'est fermée entre-temps.
             let _ = tx.send(result);
-            repaint();
+            repaint.request();
         });
         rx
     }
@@ -485,26 +715,33 @@ impl Files {
 pub struct Library {
     dir: PathBuf,
     pub files: Files,
+    pub networks: Networks,
     pub machines: Vec<Machine>,
     /// VM illisibles au chargement.
     pub error: Option<String>,
 }
 
 impl Library {
-    /// `root` est le dossier du projet, qui contient `images` et `scripts`.
-    pub fn open(root: &Path) -> Self {
+    /// `data` contient les VM et les téléchargements.
+    pub fn open(data: &Path, scripts: &Path) -> Self {
         let mut library = Self {
-            dir: root.join("images").join("vms"),
+            dir: data.join("vms"),
             files: Files {
-                alpine: root.join("images").join("alpine"),
-                firmware: root.join("images").join("firmware").join("CLOUDHV.fd"),
-                firmware_script: root.join("scripts").join("fetch-firmware.ps1"),
-                download_script: root.join("scripts").join("fetch-alpine.ps1"),
-                install_script: root.join("scripts").join("alpine-install.sh"),
+                own: [
+                    data.to_owned(),
+                    scripts.parent().unwrap_or(scripts).to_owned(),
+                ],
+                alpine: data.join("alpine"),
+                firmware: data.join("firmware").join("CLOUDHV.fd"),
+                firmware_script: scripts.join("fetch-firmware.ps1"),
+                download_script: scripts.join("fetch-alpine.ps1"),
+                install_script: scripts.join("alpine-install.sh"),
             },
+            networks: Networks::open(data),
             machines: Vec::new(),
             error: None,
         };
+        library.error = library.networks.error();
         let entries = fs::read_dir(&library.dir).into_iter().flatten().flatten();
         for dir in entries.map(|entry| entry.path()).filter(|dir| dir.is_dir()) {
             if discard_partial_import(&dir) {
@@ -519,7 +756,22 @@ impl Library {
             library.error = Some(error);
         }
         library.sort();
+        library.separate_cards();
         library
+    }
+
+    /// Deux cartes d'un même réseau ne peuvent pas avoir la même adresse, comme
+    /// celles des VM d'avant ces réglages ou d'un dossier copié à la main.
+    fn separate_cards(&mut self) {
+        let mut seen = HashSet::new();
+        for machine in &mut self.machines {
+            for card in &mut machine.config.cards {
+                while !seen.insert(card.mac) {
+                    card.mac = Mac::random();
+                    machine.unsaved = true;
+                }
+            }
+        }
     }
 
     /// Ajoute la VM installée par `start-alpine.ps1`, sans déplacer son disque.
@@ -532,10 +784,13 @@ impl Library {
         let config = Config {
             name: "Alpine Linux".into(),
             memory_mib: 512,
-            network: true,
+            cpus: 1,
             disk,
             installed: true,
+            cards: vec![Card::new(Link::Nat)],
             uefi: None,
+            share: None,
+            snapshots: Vec::new(),
         };
         self.add(config).map(|_| ())
     }
@@ -589,14 +844,17 @@ impl Library {
         let index = self.add(Config {
             name: new.name.trim().to_owned(),
             memory_mib: new.memory_mib,
-            network: new.network,
+            cpus: new.cpus,
             disk: DISK_FILE.into(),
             installed: new.iso.is_some(),
+            cards: new.network.map(Card::new).into_iter().collect(),
             uefi: new.iso.map(|iso| Uefi {
                 iso: Some(iso),
                 resolution: RESOLUTIONS[0],
                 windows: new.windows,
             }),
+            share: None,
+            snapshots: Vec::new(),
         })?;
         let machine = &self.machines[index];
         if let Err(e) = DiskImage::create(&machine.disk(), new.disk_mib << 20) {
@@ -604,13 +862,15 @@ impl Library {
             let _ = fs::remove_dir_all(machine.dir);
             return Err(format!("création du disque impossible : {e}"));
         }
+        machine.journal.write("VM créée");
         let dir = machine.dir.clone();
         self.sort();
         let position = self.machines.iter().position(|m| m.dir == dir);
         Ok(position.expect("la VM vient d'être ajoutée"))
     }
 
-    /// Copie dans la bibliothèque la VM décrite par ce `vm.toml`, disque compris.
+    /// Copie dans la bibliothèque la VM décrite par ce `vm.toml`, disque compris mais
+    /// sans ses instantanés.
     pub fn import(&mut self, file: &Path, repaint: &Repaint) -> Result<usize, String> {
         let source = file.parent().ok_or("fichier introuvable")?;
         let text = fs::read_to_string(file).map_err(|e| format!("{} : {e}", file.display()))?;
@@ -621,6 +881,17 @@ impl Library {
         }
         let from = source.join(&config.disk);
         config.disk = DISK_FILE.into();
+        config.snapshots.clear();
+        // Une VM venue d'ailleurs ne choisit ni ce qu'elle voit de ce PC, ni ses
+        // ports ouverts ; et ses réseaux n'existent peut-être pas ici.
+        config.share = None;
+        for card in &mut config.cards {
+            let link = match card.link {
+                Link::Network(_) | Link::Lab => Link::Unplugged,
+                link => link,
+            };
+            *card = Card::new(link);
+        }
         if let Some(uefi) = &mut config.uefi {
             // Une ISO restée sur l'autre PC empêcherait la VM de démarrer.
             uefi.iso = uefi.iso.take().filter(|iso| iso.is_file());
@@ -638,7 +909,7 @@ impl Library {
                 .map_err(|e| format!("copie de {} impossible : {e}", from.display()));
             // Échoue si l'interface s'est fermée entre-temps.
             let _ = tx.send(result);
-            repaint();
+            repaint.request();
         });
         // `vm.toml` ne sera écrit qu'une fois le disque entièrement copié.
         let mut machine = Machine::new(dir.clone(), config);
@@ -661,25 +932,24 @@ impl Library {
                 Err(TryRecvError::Disconnected) => Err("importation interrompue".into()),
             };
             machine.activity = Activity::Off;
-            if let Err(error) = result.and_then(|()| machine.save()) {
-                let machine = self.machines.remove(index);
-                let _ = fs::remove_dir_all(machine.dir);
-                self.error = Some(error);
+            match result.and_then(|()| machine.save()) {
+                Ok(()) => machine.journal.write("VM importée"),
+                Err(error) => {
+                    let machine = self.machines.remove(index);
+                    let _ = fs::remove_dir_all(machine.dir);
+                    self.error = Some(error);
+                }
             }
         }
     }
 
-    /// Supprime définitivement une VM éteinte et son disque.
+    /// Supprime définitivement une VM éteinte, son disque et ses instantanés.
     pub fn delete(&mut self, index: usize) -> Result<(), String> {
         let machine = &self.machines[index];
         if machine.is_active() {
             return Err("arrêtez d'abord cette VM".into());
         }
-        let remove_disk = match fs::remove_file(machine.disk()) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-        remove_disk
+        snapshots::remove(&machine.disk())
             .and_then(|()| fs::remove_dir_all(&machine.dir))
             .map_err(|e| format!("suppression impossible : {e}"))?;
         self.machines.remove(index);
@@ -699,19 +969,108 @@ impl Library {
     pub fn update(&mut self, repaint: &Repaint) {
         self.finish_imports();
         for machine in &mut self.machines {
-            machine.update(&self.files, repaint);
+            machine.update(&self.files, &mut self.networks, repaint);
         }
+        let machines = &self.machines;
+        self.networks
+            .unplug_unused(|mac| machines.iter().any(|m| m.uses_card(mac)));
+        let is_used = |id| machines.iter().any(|m| m.uses_network(id));
+        if let Err(error) = self.networks.stop_unused(is_used) {
+            self.error = Some(error);
+        }
+    }
+
+    /// VM qui a cette carte, et place de la carte parmi les siennes.
+    pub fn card_owner(&self, mac: Mac) -> Option<(usize, usize)> {
+        let place = |m: &Machine| m.config.cards.iter().position(|card| card.mac == mac);
+        let mut machines = self.machines.iter().enumerate();
+        machines.find_map(|(index, machine)| Some((index, place(machine)?)))
+    }
+
+    /// Carte par laquelle poser cette VM dans un labo : l'une de celles qui y sont
+    /// destinées, si elle n'est pas parmi `taken`, ou une nouvelle.
+    pub fn lab_card(&mut self, index: usize, taken: &[Mac]) -> Result<Mac, String> {
+        let machine = &mut self.machines[index];
+        let active = machine.is_active();
+        let cards = &mut machine.config.cards;
+        let free = |card: &&Card| card.link == Link::Lab && !taken.contains(&card.mac);
+        if let Some(card) = cards.iter().find(free) {
+            return Ok(card.mac);
+        }
+        let name = &machine.config.name;
+        if active {
+            return Err(format!(
+                "éteignez d'abord « {name} » : Kernos doit lui ajouter une carte réseau"
+            ));
+        }
+        if cards.len() >= MAX_CARDS {
+            return Err(format!(
+                "« {name} » a déjà {MAX_CARDS} cartes : reliez l'une d'elles au labo dans la page \
+                 « Réseau »"
+            ));
+        }
+        let card = Card::new(Link::Lab);
+        let mac = card.mac;
+        cards.push(card);
+        machine.unsaved = true;
+        Ok(mac)
+    }
+
+    pub fn start(&mut self, index: usize, repaint: &Repaint) {
+        self.machines[index].start(&self.files, &mut self.networks, repaint);
+    }
+
+    /// Vrai si une VM en marche est branchée sur ce réseau, qui ne peut alors ni
+    /// changer ni disparaître.
+    pub fn is_network_busy(&self, id: u32) -> bool {
+        self.machines.iter().any(|m| m.uses_network(id))
+    }
+
+    /// Crée ou modifie un réseau.
+    pub fn store_network(&mut self, form: &NetworkForm) -> Result<(), String> {
+        if form.id.is_some_and(|id| self.is_network_busy(id)) {
+            return Err("éteignez d'abord les VM de ce réseau".into());
+        }
+        self.networks.store(form)
+    }
+
+    /// Supprime un réseau et débranche les cartes qui y étaient reliées.
+    pub fn delete_network(&mut self, id: u32) -> Result<(), String> {
+        if self.is_network_busy(id) {
+            return Err("éteignez d'abord les VM de ce réseau".into());
+        }
+        self.networks.remove(id)?;
+        for machine in &mut self.machines {
+            for card in &mut machine.config.cards {
+                if card.link == Link::Network(id) {
+                    card.link = Link::Unplugged;
+                    machine.unsaved = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Place du disque du PC où sont rangées les VM.
+    pub fn disk_space(&self) -> io::Result<Space> {
+        monitor::disk_space(self.dir.parent().unwrap_or(&self.dir))
     }
 
     pub fn active_count(&self) -> usize {
         self.machines.iter().filter(|m| m.is_active()).count()
     }
+
+    /// Vrai si les seules VM actives rangent leur disque.
+    pub fn is_only_tidying(&self) -> bool {
+        let mut active = self.machines.iter().filter(|m| m.is_active());
+        active.all(|m| m.status() == Status::Tidying)
+    }
 }
 
 /// Copie un disque sans écrire ses zones vides : la copie reste creuse.
 fn copy_disk(from: &Path, to: &Path) -> io::Result<()> {
-    let mut source = DiskImage::open(from, true)?;
-    let size = source.sectors() * 512;
+    let mut source = DiskImage::open_frozen(from)?;
+    let size = source.size();
     DiskImage::create(to, size)?;
     let mut target = DiskImage::open(to, false)?;
     let mut buffer = vec![0; 1 << 20];
@@ -787,18 +1146,24 @@ fn folder_name(name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    struct TempRoot(PathBuf);
+    pub struct TempRoot(pub PathBuf);
 
     impl TempRoot {
-        fn new(name: &str) -> Self {
+        pub fn new(name: &str) -> Self {
             let name = format!("vmstudio-{}-{name}", std::process::id());
-            let root = std::env::temp_dir().join(name);
+            let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp");
+            let root = std::path::absolute(tests).unwrap().join(name);
             fs::create_dir_all(root.join("images").join("alpine")).unwrap();
             Self(root)
         }
+    }
+
+    /// Bibliothèque d'un dossier de projet.
+    pub fn open(root: &Path) -> Library {
+        Library::open(&root.join("images"), &root.join("scripts"))
     }
 
     impl Drop for TempRoot {
@@ -807,12 +1172,17 @@ mod tests {
         }
     }
 
-    fn new_machine(name: &str) -> NewMachine {
+    pub fn repaint() -> Repaint {
+        Repaint::default()
+    }
+
+    pub fn new_machine(name: &str) -> NewMachine {
         NewMachine {
             name: name.into(),
             memory_mib: 1024,
+            cpus: 3,
             disk_mib: 64,
-            network: false,
+            network: None,
             iso: None,
             windows: false,
         }
@@ -821,16 +1191,17 @@ mod tests {
     #[test]
     fn machines_survive_a_restart_until_deleted() {
         let root = TempRoot::new("bibliotheque");
-        let mut library = Library::open(&root.0);
+        let mut library = open(&root.0);
         library.create(new_machine(" Été / test ")).unwrap();
         library.create(new_machine("Été / test")).unwrap();
 
-        let mut library = Library::open(&root.0);
+        let mut library = open(&root.0);
         assert!(library.error.is_none());
         assert_eq!(library.machines.len(), 2);
         let machine = &mut library.machines[0];
         assert_eq!(machine.config.name, "Été / test");
         assert_eq!(machine.config.memory_mib, 1024);
+        assert_eq!(machine.config.cpus, 3);
         assert!(machine.status() == Status::Incomplete);
         let (capacity, used) = machine.disk_usage().unwrap();
         assert_eq!(capacity, 64 << 20);
@@ -838,8 +1209,70 @@ mod tests {
 
         library.delete(1).unwrap();
         library.delete(0).unwrap();
-        assert_eq!(Library::open(&root.0).machines.len(), 0);
+        assert_eq!(open(&root.0).machines.len(), 0);
         assert_eq!(fs::read_dir(&library.dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn older_machines_are_still_read() {
+        let root = TempRoot::new("anciennes");
+        let mut library = open(&root.0);
+        for (name, network) in [("a", true), ("b", true), ("c", false)] {
+            let text = format!(
+                "name = '{name}'\nmemory_mib = 512\nnetwork = {network}\ndisk = 'd'\ninstalled = true"
+            );
+            let dir = library.create_dir(name).unwrap();
+            fs::write(dir.join(CONFIG_FILE), text).unwrap();
+        }
+        library = open(&root.0);
+        assert!(library.error.is_none());
+        library.save_changes();
+        let library = open(&root.0);
+        let cards = |index: usize| &library.machines[index].config.cards;
+        assert_eq!(library.machines[0].config.cpus, 1);
+        assert!(cards(0)[0].link == Link::Nat && cards(1)[0].link == Link::Nat);
+        assert_ne!(cards(0)[0].mac, cards(1)[0].mac);
+        assert!(cards(2).is_empty());
+        assert!(library.machines.iter().all(|m| !m.unsaved));
+    }
+
+    #[test]
+    fn deleted_networks_leave_unplugged_cards() {
+        let root = TempRoot::new("reseau-supprime");
+        let mut library = open(&root.0);
+        library
+            .store_network(&library.networks.suggestion())
+            .unwrap();
+        let link = Link::Network(library.networks.list[0].id);
+        let new = NewMachine {
+            network: Some(link),
+            ..new_machine("Reliée")
+        };
+        let index = library.create(new).unwrap();
+        let mut second = Card::new(Link::Nat);
+        second.rules = vec![Rule::suggest(&[], String::new())];
+        let config = &mut library.machines[index].config;
+        config.cards.push(second);
+        config.installed = true;
+        library.machines[index].save().unwrap();
+
+        // Une VM importée n'ouvre aucun port et ne rejoint aucun réseau.
+        let mut library = open(&root.0);
+        assert!(library.machines[0].config.cards[0].link == link);
+        assert_eq!(library.machines[0].config.cards[1].rules.len(), 1);
+        let file = library.machines[0].dir.join(CONFIG_FILE);
+        let copy = library.import(&file, &repaint()).unwrap();
+        let cards = &library.machines[copy].config.cards;
+        assert!(cards[0].link == Link::Unplugged && cards[1].link == Link::Nat);
+        assert!(cards[1].rules.is_empty());
+        wait_until_idle(&mut library);
+
+        library.delete_network(1).unwrap();
+        library.save_changes();
+        let library = open(&root.0);
+        assert!(library.networks.list.is_empty());
+        let cards = library.machines.iter().map(|m| &m.config.cards);
+        assert!(cards.into_iter().all(|c| c[0].link == Link::Unplugged));
     }
 
     #[test]
@@ -848,19 +1281,18 @@ mod tests {
         let disk = root.0.join("images").join("alpine").join("alpine.img");
         DiskImage::create(&disk, 1 << 20).unwrap();
         for _ in 0..2 {
-            let mut library = Library::open(&root.0);
+            let mut library = open(&root.0);
             assert_eq!(library.machines.len(), 1);
             assert!(library.machines[0].status() == Status::Off);
             assert_eq!(library.machines[0].disk_usage().unwrap().0, 1 << 20);
         }
     }
 
-    fn wait_for_imports(library: &mut Library) {
-        let repaint: Repaint = std::sync::Arc::new(|| ());
+    pub fn wait_until_idle(library: &mut Library) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while library.active_count() > 0 {
-            assert!(Instant::now() < deadline, "importation bloquée");
-            library.update(&repaint);
+            assert!(Instant::now() < deadline, "tâche bloquée");
+            library.update(&repaint());
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -868,23 +1300,22 @@ mod tests {
     #[test]
     fn imported_machine_is_an_independent_copy() {
         let root = TempRoot::new("importation");
-        let repaint: Repaint = std::sync::Arc::new(|| ());
-        let mut library = Library::open(&root.0);
+        let mut library = open(&root.0);
         library.create(new_machine("Source")).unwrap();
         let file = library.machines[0].dir.join(CONFIG_FILE);
-        assert!(library.import(&file, &repaint).is_err(), "VM incomplète");
+        assert!(library.import(&file, &repaint()).is_err(), "VM incomplète");
 
         library.machines[0].config.installed = true;
         library.machines[0].save().unwrap();
         let mut disk = DiskImage::open(&library.machines[0].disk(), false).unwrap();
         disk.write_at(5 << 20, b"kernos").unwrap();
         drop(disk);
-        library.import(&file, &repaint).unwrap();
-        wait_for_imports(&mut library);
+        library.import(&file, &repaint()).unwrap();
+        wait_until_idle(&mut library);
         assert!(library.error.is_none());
 
         library.delete(0).unwrap();
-        let mut library = Library::open(&root.0);
+        let mut library = open(&root.0);
         assert_eq!(library.machines.len(), 1);
         let machine = &mut library.machines[0];
         assert!(machine.status() == Status::Off);
@@ -901,22 +1332,21 @@ mod tests {
     #[test]
     fn failed_and_interrupted_imports_leave_nothing() {
         let root = TempRoot::new("importation-ratee");
-        let repaint: Repaint = std::sync::Arc::new(|| ());
-        let mut library = Library::open(&root.0);
+        let mut library = open(&root.0);
         library.create(new_machine("Source")).unwrap();
         let machine = &mut library.machines[0];
         machine.config.installed = true;
         machine.save().unwrap();
         fs::remove_file(machine.disk()).unwrap();
         let file = machine.dir.join(CONFIG_FILE);
-        library.import(&file, &repaint).unwrap();
-        wait_for_imports(&mut library);
+        library.import(&file, &repaint()).unwrap();
+        wait_until_idle(&mut library);
         assert!(library.error.is_some());
         assert_eq!(library.machines.len(), 1);
 
         let cut = library.create_dir("coupée").unwrap();
         fs::write(cut.join(PARTIAL_DISK_FILE), b"debut").unwrap();
-        assert!(Library::open(&root.0).error.is_none());
+        assert!(open(&root.0).error.is_none());
         assert!(!cut.exists());
     }
 
@@ -935,7 +1365,7 @@ mod tests {
         assert_eq!(check_iso(&iso), Ok(true));
         assert_eq!(name_from_iso(&iso), "Debian");
 
-        let mut library = Library::open(&root.0);
+        let mut library = open(&root.0);
         let new = NewMachine {
             iso: Some(iso.clone()),
             ..new_machine("Debian")
@@ -943,7 +1373,7 @@ mod tests {
         library.create(new).unwrap();
         assert_eq!(library.free_name("Debian"), "Debian 2");
 
-        let mut library = Library::open(&root.0);
+        let mut library = open(&root.0);
         let options = |library: &Library| {
             let config = &library.machines[0].config;
             let uefi = config.uefi.as_ref().unwrap();
@@ -958,6 +1388,54 @@ mod tests {
         assert!(options(&library).is_err(), "ISO disparue");
         library.machines[0].config.uefi.as_mut().unwrap().iso = None;
         assert!(options(&library).is_ok());
+    }
+
+    #[test]
+    fn shared_folder_is_checked_before_booting() {
+        let root = TempRoot::new("partage");
+        let folder = TempRoot::new("partage-dossier");
+        let mut library = open(&root.0);
+        let index = library.create(new_machine("Partage")).unwrap();
+        let share = |folder: &Path, read_only| Share {
+            folder: folder.into(),
+            read_only,
+        };
+        let options = |folder: &Path, read_only| {
+            let options = library.files.share_options(&share(folder, read_only));
+            options.map(|options| options.len())
+        };
+        assert_eq!(options(&folder.0, false), Ok(2));
+        assert_eq!(options(&folder.0, true), Ok(3));
+        assert!(options(&folder.0.join("absent"), true).is_err());
+        for own in [&root.0, &library.dir, root.0.parent().unwrap()] {
+            assert!(options(own, false).is_err(), "{}", own.display());
+            assert_eq!(options(own, true), Ok(3));
+        }
+
+        let config = &mut library.machines[index].config;
+        config.cards = vec![Card::new(Link::Unplugged)];
+        assert!(config.can_share());
+        config.uefi = Some(Uefi {
+            iso: None,
+            resolution: RESOLUTIONS[0],
+            windows: true,
+        });
+        assert!(!config.can_share());
+        config.cards[0].link = Link::Nat;
+        assert!(config.can_share());
+
+        // Une VM importée arrive sans partage.
+        let machine = &mut library.machines[index];
+        machine.config.share = Some(share(&folder.0, false));
+        machine.config.installed = true;
+        machine.save().unwrap();
+        let mut library = open(&root.0);
+        assert!(library.machines[0].config.share.is_some());
+        let file = library.machines[0].dir.join(CONFIG_FILE);
+        library.import(&file, &repaint()).unwrap();
+        wait_until_idle(&mut library);
+        let shares = library.machines.iter().filter(|m| m.config.share.is_some());
+        assert_eq!((library.machines.len(), shares.count()), (2, 1));
     }
 
     #[test]

@@ -49,7 +49,8 @@ fn guest_uses_the_screen_keyboard_and_pointer() {
 
     let serial = SerialBuffer::default();
     let hypervisor = platform_hypervisor().unwrap();
-    let mut machine = Machine::new_pc(hypervisor.as_ref(), 512, Box::new(serial.clone())).unwrap();
+    let mut machine =
+        Machine::new_pc(hypervisor.as_ref(), 2, 512, Box::new(serial.clone())).unwrap();
     machine
         .attach_disk(DiskImage::open(&iso, true).unwrap())
         .unwrap();

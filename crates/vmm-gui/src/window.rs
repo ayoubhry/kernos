@@ -1,0 +1,296 @@
+//! Fenêtre d'une VM : son écran, ou sa console. Elle se redessine sans attendre
+//! la fenêtre principale, qui lui transmet l'état de la VM et exécute ses
+//! demandes.
+
+use std::sync::{Arc, Mutex};
+
+use eframe::egui::{
+    self, Align, CentralPanel, Context, Frame, Id, Label, Layout, Margin, Modal, Panel, RichText,
+    Sense, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId, vec2,
+};
+
+use crate::screen::Screen;
+use crate::session::{Keys, SharedTerminal};
+use crate::theme::{self, danger_button, palette};
+use crate::{keyboard, machine_view, titlebar};
+
+/// Barre de boutons et marges, autour de l'image.
+const SURROUNDINGS: Vec2 = vec2(16.0, titlebar::HEIGHT + 60.0);
+const CONSOLE_SIZE: Vec2 = vec2(900.0, 600.0);
+const MIN_SIZE: Vec2 = vec2(640.0, 420.0);
+
+/// Ce que la fenêtre montre, renouvelé par la fenêtre principale.
+#[derive(Clone, Default)]
+pub struct Shown {
+    pub name: String,
+    pub running: bool,
+    /// Proposer Ctrl+Alt+Suppr.
+    pub is_windows: bool,
+    pub restart_pending: bool,
+    pub resolution: Option<(u32, u32)>,
+    pub screen: Option<Arc<Screen>>,
+    pub terminal: Option<SharedTerminal>,
+    /// Présent si la VM accepte une saisie.
+    pub keys: Option<Keys>,
+}
+
+/// Demande faite dans la fenêtre, exécutée par la fenêtre principale.
+pub enum Request {
+    Close,
+    Stop,
+    Restart { eject: bool },
+}
+
+#[derive(Default)]
+struct State {
+    shown: Shown,
+    /// Montre le port série d'une VM qui a un écran.
+    serial: bool,
+    /// Donner le clavier à la VM, dès que la fenêtre l'a.
+    take_focus: bool,
+    has_titlebar: bool,
+    confirm_close: bool,
+    /// La fenêtre peut se redessiner une dernière fois : elle ne doit pas
+    /// reprendre le clavier.
+    closed: bool,
+    requests: Vec<Request>,
+}
+
+pub struct Window {
+    id: ViewportId,
+    /// Taille à l'ouverture ; l'utilisateur la change ensuite librement.
+    size: Option<Vec2>,
+    state: Arc<Mutex<State>>,
+}
+
+impl Window {
+    pub fn new(id: ViewportId) -> Self {
+        let state = State {
+            take_focus: true,
+            ..State::default()
+        };
+        Self {
+            id,
+            size: None,
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
+
+    /// Garde la fenêtre ouverte jusqu'au prochain appel, et renvoie ce que
+    /// l'utilisateur y a demandé.
+    pub fn show(&mut self, ctx: &Context, shown: Shown) -> Vec<Request> {
+        let size = *self.size.get_or_insert_with(|| match shown.resolution {
+            // L'image à sa vraie taille.
+            Some((width, height)) => {
+                vec2(width as f32, height as f32) / ctx.pixels_per_point() + SURROUNDINGS
+            }
+            None => CONSOLE_SIZE,
+        });
+        let builder = ViewportBuilder::default()
+            .with_title(format!("{} - Kernos", shown.name))
+            .with_inner_size(size)
+            .with_min_inner_size(MIN_SIZE)
+            .with_clamp_size_to_monitor_size(true);
+        let requests = {
+            let mut state = self.state.lock().unwrap();
+            state.shown = shown;
+            std::mem::take(&mut state.requests)
+        };
+        let state = self.state.clone();
+        ctx.show_viewport_deferred(self.id, builder, move |ui, _| {
+            let state = &mut *state.lock().unwrap();
+            content(ui, state);
+            if !state.requests.is_empty() {
+                ui.ctx().request_repaint_of(ViewportId::ROOT);
+            }
+        });
+        requests
+    }
+
+    /// Met la fenêtre devant les autres.
+    pub fn bring_to_front(&self, ctx: &Context) {
+        self.state.lock().unwrap().take_focus = true;
+        ctx.send_viewport_cmd_to(self.id, ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(self.id, ViewportCommand::Focus);
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        if let Some(screen) = &state.shown.screen {
+            keyboard::release(screen);
+        }
+    }
+}
+
+fn content(ui: &mut Ui, state: &mut State) {
+    if !state.has_titlebar {
+        titlebar::install_on_new_windows();
+        state.has_titlebar = true;
+    }
+    if ui.input(|i| i.viewport().close_requested()) {
+        if state.shown.running {
+            state.confirm_close = true;
+        } else {
+            state.requests.push(Request::Close);
+        }
+    }
+    state.confirm_close &= state.shown.running;
+
+    let colors = palette(ui.ctx());
+    let name = state.shown.name.clone();
+    Panel::top("titre")
+        .exact_size(titlebar::HEIGHT)
+        .frame(Frame::NONE.fill(colors.chrome))
+        .show(ui, |ui| titlebar::show(ui, &name));
+    let frame = Frame::NONE
+        .fill(colors.background)
+        .inner_margin(Margin::same(8));
+    CentralPanel::no_frame().frame(frame).show(ui, |ui| {
+        if state.shown.restart_pending
+            && let Some(eject) = machine_view::restart_prompt(ui)
+        {
+            state.requests.push(Request::Restart { eject });
+        }
+        match state.shown.screen.clone() {
+            Some(screen) if !state.serial => show_screen(ui, state, &screen),
+            _ => show_console(ui, state),
+        }
+    });
+    if state.confirm_close {
+        confirm_close(ui.ctx(), state);
+    }
+}
+
+/// `egui` oublie une demande faite avant que la fenêtre ait le clavier.
+fn take_focus(ui: &Ui, state: &mut State) -> bool {
+    ui.input(|i| i.focused) && std::mem::take(&mut state.take_focus)
+}
+
+/// Explication à gauche, boutons à droite.
+fn toolbar(ui: &mut Ui, help: &str, buttons: impl FnOnce(&mut Ui)) {
+    let help = RichText::new(help).small().color(palette(ui.ctx()).muted);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            buttons(ui);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(help).truncate());
+            });
+        });
+    });
+}
+
+fn show_screen(ui: &mut Ui, state: &mut State, screen: &Arc<Screen>) {
+    let running = state.shown.running;
+    let id = ui.scope_id().with("ecran");
+    let help = match (running, ui.memory(|m| m.has_focus(id))) {
+        (false, _) => "Dernière image de la VM.",
+        (true, true) => "La VM a le clavier. Cliquez hors de son écran pour le reprendre.",
+        (true, false) => "Cliquez dans l'écran pour donner le clavier à la VM.",
+    };
+    toolbar(ui, help, |ui| {
+        if ui.button("Console série").clicked() {
+            state.serial = true;
+            state.take_focus = true;
+        }
+        if running && state.shown.is_windows && ui.button("Ctrl+Alt+Suppr").clicked() {
+            screen.ctrl_alt_delete();
+            state.take_focus = true;
+        }
+    });
+    let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let image = screen.paint(ui, area, 4.0);
+    let mut captured = false;
+    if running && !state.serial && !state.confirm_close {
+        let response = ui.interact(image, id, Sense::click_and_drag());
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, "Écran de la VM"));
+        // Une tape de pavé tactile peut commencer et finir dans la même image.
+        let clicked = response.is_pointer_button_down_on() || response.clicked();
+        if take_focus(ui, state) || clicked {
+            response.request_focus();
+        }
+        screen.interact(ui, &response, image);
+        captured = !state.closed && response.has_focus() && ui.input(|i| i.focused);
+    }
+    if captured {
+        keyboard::capture(Some(screen.clone()));
+    } else {
+        keyboard::release(screen);
+    }
+}
+
+fn show_console(ui: &mut Ui, state: &mut State) {
+    if let Some(screen) = &state.shown.screen {
+        keyboard::release(screen);
+    }
+    let Some(terminal) = state.shown.terminal.clone() else {
+        return;
+    };
+    let mut terminal = terminal.lock().unwrap();
+    let has_screen = state.shown.screen.is_some();
+    let editable = state.shown.keys.is_some() && !state.confirm_close;
+    let help = match (state.shown.keys.is_some(), has_screen) {
+        (true, true) => "Port série de la VM : beaucoup de systèmes n'y affichent rien.",
+        (true, false) => {
+            "« poweroff » éteint la VM. Ctrl+V colle, la molette remonte l'historique."
+        }
+        (false, _) => "Affichage seul : la VM n'attend pas de saisie.",
+    };
+    toolbar(ui, help, |ui| {
+        if ui.button("Copier le texte").clicked() {
+            ui.ctx().copy_text(terminal.text());
+            state.take_focus = true;
+        }
+        if has_screen && ui.button("Écran").clicked() {
+            state.serial = false;
+            state.take_focus = true;
+        }
+    });
+    // Après un clic sur « Écran », le clavier est pour l'écran.
+    let leaving = has_screen && !state.serial;
+    let take_focus = editable && !leaving && take_focus(ui, state);
+    let input = terminal.show(ui, editable, take_focus);
+    drop(terminal);
+    if let Some(keys) = state.shown.keys.as_ref().filter(|_| !input.is_empty()) {
+        keys.send(&input);
+    }
+}
+
+fn confirm_close(ctx: &Context, state: &mut State) {
+    let frame = Frame::window(&ctx.global_style()).inner_margin(24);
+    let response = Modal::new(Id::unique("fermeture"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(460.0);
+            let title = format!("« {} » est en marche", state.shown.name);
+            ui.label(RichText::new(title).font(theme::strong(18.0)));
+            ui.label(
+                "Vous pouvez fermer la fenêtre et laisser la VM tourner : « Afficher », dans la \
+                 fenêtre principale, la rouvrira. Forcer l'arrêt fait perdre le travail non \
+                 enregistré dans la VM.",
+            );
+            ui.add_space(16.0);
+            let size = vec2(ui.available_width(), 36.0);
+            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                let button = |text| egui::Button::new(text).min_size(vec2(0.0, 36.0));
+                if ui.add(danger_button(ui.ctx(), "Forcer l'arrêt")).clicked() {
+                    state.requests.push(Request::Stop);
+                    state.confirm_close = false;
+                }
+                if ui.add(button("Laisser tourner")).clicked() {
+                    state.requests.push(Request::Close);
+                    state.confirm_close = false;
+                }
+                if ui.add(button("Annuler")).clicked() {
+                    state.confirm_close = false;
+                }
+            });
+        });
+    if response.should_close() {
+        state.confirm_close = false;
+    }
+    state.take_focus |= !state.confirm_close;
+}

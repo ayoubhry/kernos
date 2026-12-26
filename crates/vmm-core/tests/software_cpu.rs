@@ -1,22 +1,30 @@
 //! Valide le moteur sans hyperviseur, avec un faux processeur.
 //!
-//! Il n'interprète que les instructions de la démo 16 bits : c'est une doublure
-//! de test, qui ne prouve rien sur le backend matériel (voir `whp.rs`).
+//! Le premier interprète les instructions de la démo 16 bits, les autres attendent un
+//! réveil qui ne vient jamais : cette doublure ne prouve rien sur le backend matériel (voir `whp.rs`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use vmm_core::{Demo, Error, Machine, SerialBuffer, StopReason};
+use vmm_core::{Demo, Error, MAX_CPUS, Machine, SerialBuffer, StopReason};
 use vmm_hypervisor::*;
 
 struct SoftwareHypervisor;
 struct SoftwareVm;
+struct NoInterrupts;
 #[derive(Default)]
 struct SoftwareCpu {
     regs: Regs,
     special: SpecialRegs,
+    /// Attente d'un vCPU que l'invité n'a pas réveillé.
+    sleep: Option<Arc<Sleep>>,
 }
 struct NoCancel;
+#[derive(Default)]
+struct Sleep {
+    canceled: Mutex<bool>,
+    wake: Condvar,
+}
 
 impl Hypervisor for SoftwareHypervisor {
     fn name(&self) -> &'static str {
@@ -24,7 +32,10 @@ impl Hypervisor for SoftwareHypervisor {
     }
 
     fn clock_frequencies(&self) -> Result<ClockFrequencies> {
-        unimplemented!("machine sans interruptions")
+        Ok(ClockFrequencies {
+            tsc_hz: 1_000_000_000,
+            apic_hz: 1_000_000,
+        })
     }
 
     fn create_vm(&self, _: VmConfig) -> Result<Box<dyn Vm>> {
@@ -37,19 +48,44 @@ impl Vm for SoftwareVm {
         Ok(())
     }
 
-    fn create_vcpu(&self, _: u32) -> Result<Box<dyn Vcpu>> {
-        Ok(Box::new(SoftwareCpu::default()))
+    fn create_vcpu(&self, index: u32) -> Result<Box<dyn Vcpu>> {
+        Ok(Box::new(SoftwareCpu {
+            sleep: (index > 0).then(Arc::default),
+            ..Default::default()
+        }))
     }
 
     fn interrupt_controller(&self) -> Arc<dyn InterruptController> {
-        unimplemented!("machine sans interruptions")
+        Arc::new(NoInterrupts)
     }
 }
 
-impl VcpuCanceller for NoCancel {
+impl InterruptController for NoInterrupts {
+    fn request(&self, _: Interrupt) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl VcpuHandle for Sleep {
+    fn cancel(&self) -> Result<()> {
+        *self.canceled.lock().unwrap() = true;
+        self.wake.notify_all();
+        Ok(())
+    }
+
+    fn runtime(&self) -> Result<Duration> {
+        Ok(Duration::ZERO)
+    }
+}
+
+impl VcpuHandle for NoCancel {
     // Chaque instruction rend déjà la main : rien à interrompre.
     fn cancel(&self) -> Result<()> {
         Ok(())
+    }
+
+    fn runtime(&self) -> Result<Duration> {
+        Ok(Duration::ZERO)
     }
 }
 
@@ -72,12 +108,20 @@ impl Vcpu for SoftwareCpu {
         Ok(())
     }
 
-    fn canceller(&self) -> Arc<dyn VcpuCanceller> {
-        Arc::new(NoCancel)
+    fn handle(&self) -> Arc<dyn VcpuHandle> {
+        match &self.sleep {
+            Some(sleep) => sleep.clone(),
+            None => Arc::new(NoCancel),
+        }
     }
 
     fn run(&mut self, bus: &dyn ExitHandler) -> Result<VcpuExit> {
         const ZERO_FLAG: u64 = 1 << 6;
+        if let Some(sleep) = &self.sleep {
+            let canceled = sleep.canceled.lock().unwrap();
+            drop(sleep.wake.wait_while(canceled, |canceled| !*canceled));
+            return Ok(VcpuExit::Canceled);
+        }
         let r = &mut self.regs;
         let mut code = [0; 3];
         bus.mem_read(r.rip, &mut code);
@@ -146,6 +190,31 @@ fn guest_crash_is_reported() {
         machine.start().unwrap().join().unwrap(),
         StopReason::Crashed
     );
+}
+
+fn machine_with(cpus: u32) -> std::result::Result<Machine, Error> {
+    Machine::new_pc(&SoftwareHypervisor, cpus, 16, Box::new(std::io::sink()))
+}
+
+#[test]
+fn one_stopping_cpu_stops_the_others() {
+    let mut machine = machine_with(4).unwrap();
+    machine.load_real_mode(&[0x0F, 0x0B]).unwrap(); // ud2
+    let running = machine.start().unwrap();
+    assert_eq!(running.join().unwrap(), StopReason::Crashed);
+
+    let mut machine = machine_with(4).unwrap();
+    machine.load_real_mode(&[0xEB, 0xFE]).unwrap(); // jmp $
+    let running = machine.start().unwrap();
+    running.stop().unwrap();
+    assert_eq!(running.join().unwrap(), StopReason::Stopped);
+}
+
+#[test]
+fn rejects_impossible_cpu_counts() {
+    for cpus in [0, MAX_CPUS + 1] {
+        assert!(matches!(machine_with(cpus), Err(Error::InvalidCpuCount(n)) if n == cpus));
+    }
 }
 
 #[test]

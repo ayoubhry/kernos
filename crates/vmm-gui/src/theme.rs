@@ -25,6 +25,8 @@ pub struct Palette {
     /// Bleu du logo.
     pub accent: Color32,
     pub on_accent: Color32,
+    /// Seconde courbe d'un graphique, que les daltoniens distinguent de l'accent.
+    pub second: Color32,
     pub running: Color32,
     pub danger: Color32,
 }
@@ -42,6 +44,7 @@ const DARK: Palette = Palette {
     muted: Color32::from_rgb(0x9A, 0xA7, 0xBF),
     accent: Color32::from_rgb(0x4C, 0x97, 0xFF),
     on_accent: Color32::from_rgb(0x04, 0x10, 0x26),
+    second: Color32::from_rgb(0xE7, 0x66, 0x24),
     running: Color32::from_rgb(0x4F, 0xCB, 0x6B),
     danger: Color32::from_rgb(0xF4, 0x80, 0x80),
 };
@@ -59,6 +62,7 @@ const LIGHT: Palette = Palette {
     muted: Color32::from_rgb(0x55, 0x60, 0x7C),
     accent: Color32::from_rgb(0x0B, 0x6B, 0xF5),
     on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    second: Color32::from_rgb(0xF4, 0x72, 0x30),
     running: Color32::from_rgb(0x16, 0x8A, 0x2C),
     danger: Color32::from_rgb(0xC0, 0x2B, 0x2B),
 };
@@ -102,9 +106,9 @@ pub fn install(ctx: &Context) {
     });
 }
 
-/// Polices de Windows si elles sont là, celles d'egui sinon.
+/// Polices de Windows : le programme n'en contient aucune.
 fn fonts() -> FontDefinitions {
-    let mut fonts = FontDefinitions::default();
+    let mut fonts = FontDefinitions::empty();
     let dir = std::env::var_os("SystemRoot")
         .map(|root| std::path::PathBuf::from(root).join("Fonts"))
         .unwrap_or_default();
@@ -119,7 +123,7 @@ fn fonts() -> FontDefinitions {
     let strong = load("ui-strong", "seguisb.ttf");
     let mono = load("ui-mono", "consola.ttf");
 
-    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    let fallback: Vec<_> = load("ui-symbols", "seguisym.ttf").into_iter().collect();
     let mut set = |family: FontFamily, font: Option<String>, fallback: Vec<String>| {
         fonts
             .families
@@ -131,11 +135,7 @@ fn fonts() -> FontDefinitions {
         fallback.clone(),
     );
     set(FontFamily::Proportional, regular, fallback.clone());
-    set(
-        FontFamily::Monospace,
-        mono,
-        ["Hack".to_owned()].into_iter().chain(fallback).collect(),
-    );
+    set(FontFamily::Monospace, mono, fallback);
     fonts
 }
 

@@ -6,7 +6,9 @@ mod emulator;
 use std::any::Any;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use windows_sys::Win32::System::Hypervisor::*;
 
@@ -14,8 +16,8 @@ use self::api::{Api, check};
 use self::emulator::Emulator;
 use crate::{
     ClockFrequencies, CpuidResult, Error, ExitHandler, GuestRam, Hypervisor, Interrupt,
-    InterruptController, Regs, Result, Segment, SpecialRegs, Table, Vcpu, VcpuCanceller, VcpuExit,
-    Vm, VmConfig,
+    InterruptController, Regs, Result, Segment, SpecialRegs, Table, Vcpu, VcpuExit, VcpuHandle, Vm,
+    VmConfig,
 };
 
 /// Bits `X64CpuidExit` et `X64MsrExit` de `WHV_EXTENDED_VM_EXITS`.
@@ -265,12 +267,29 @@ impl VpId {
     }
 }
 
-impl VcpuCanceller for VpId {
+impl VcpuHandle for VpId {
     fn cancel(&self) -> Result<()> {
         // SAFETY: appel autorisé depuis n'importe quel thread.
         check("WHvCancelRunVirtualProcessor", unsafe {
             (self.partition.api.cancel_run_vp)(self.partition.handle, self.index, 0)
         })
+    }
+
+    fn runtime(&self) -> Result<Duration> {
+        let mut counters = WHV_PROCESSOR_RUNTIME_COUNTERS::default();
+        // SAFETY: le tampon et sa taille viennent de la même structure ; appel
+        // autorisé depuis n'importe quel thread.
+        check("WHvGetVirtualProcessorCounters", unsafe {
+            (self.partition.api.get_vp_counters)(
+                self.partition.handle,
+                self.index,
+                WHvProcessorCounterSetRuntime,
+                (&raw mut counters).cast(),
+                size_of_val(&counters) as u32,
+                null_mut(),
+            )
+        })?;
+        Ok(Duration::from_nanos(counters.TotalRuntime100ns * 100))
     }
 }
 
@@ -473,7 +492,7 @@ impl Vcpu for WhpVcpu {
         }
     }
 
-    fn canceller(&self) -> Arc<dyn VcpuCanceller> {
+    fn handle(&self) -> Arc<dyn VcpuHandle> {
         Arc::new(self.id.clone())
     }
 }
@@ -510,7 +529,12 @@ impl WhpVcpu {
             ecx: access.DefaultResultRcx as u32,
             edx: access.DefaultResultRdx as u32,
         };
-        handler.cpuid(access.Rax as u32, access.Rcx as u32, &mut result);
+        handler.cpuid(
+            self.id.index,
+            access.Rax as u32,
+            access.Rcx as u32,
+            &mut result,
+        );
 
         let next_rip = next_rip(vp);
 

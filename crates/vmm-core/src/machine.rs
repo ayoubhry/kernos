@@ -1,26 +1,30 @@
-//! Assemblage d'une machine et exécution de son vCPU dans un thread dédié.
+//! Assemblage d'une machine et exécution de ses vCPU, chacun dans son thread.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_devices::{
-    Block, DiskImage, Input, IntelNet, IoApic, IrqLine, KeyboardReset, Net, PciBus, PciConfigPorts,
-    PciDevice, PciWindow, PmTimer, PowerControl, PowerEvent, Rtc, Sata, SataDrive, SerialPort, Usb,
-    VirtioDevice, VirtioPci,
+    Block, DiskImage, Fs, Input, IntelNet, IoApic, IrqLine, KeyboardReset, Metered, Net, PciBus,
+    PciConfigPorts, PciDevice, PciWindow, PmTimer, PowerControl, PowerEvent, Rtc, Sata, SataDrive,
+    SerialPort, SharedFolder, Traffic, Usb, VirtioDevice, VirtioPci,
 };
 use vmm_hypervisor::{
-    ClockFrequencies, CpuidResult, ExitHandler, GuestRam, Hypervisor, Vcpu, VcpuCanceller,
-    VcpuExit, Vm, VmConfig,
+    ClockFrequencies, CpuidResult, ExitHandler, GuestRam, Hypervisor, Vcpu, VcpuExit, VcpuHandle,
+    Vm, VmConfig,
 };
-use vmm_net::UserNetwork;
+use vmm_net::{Mac, NetBackend};
 
 use crate::bus::{Bus, BusError};
 use crate::demo::{self, Demo, HYPERVISOR_SIGNATURE};
 use crate::display::{Display, Framebuffer};
-use crate::{acpi, boot, firmware, linux, memory};
+use crate::{acpi, boot, firmware, linux, memory, topology};
+
+/// Au-delà, rien n'a été essayé.
+pub const MAX_CPUS: u32 = 16;
 
 const CPUID_FEATURES: u32 = 1;
 const CPUID_POWER: u32 = 6;
@@ -39,6 +43,8 @@ pub enum Error {
     Bus(#[from] BusError),
     #[error("taille de mémoire invalide : {0} Mio")]
     InvalidMemorySize(u64),
+    #[error("nombre de processeurs invalide : {0} (de 1 à {MAX_CPUS})")]
+    InvalidCpuCount(u32),
     #[error("allocation de la RAM invité impossible : {0}")]
     Allocation(String),
     #[error("le programme invité ne tient pas en RAM")]
@@ -62,7 +68,7 @@ pub enum Error {
     Network(#[source] io::Error),
     #[error("création d'un thread de la VM impossible : {0}")]
     Thread(#[from] io::Error),
-    #[error("le thread vCPU s'est arrêté brutalement")]
+    #[error("le thread d'un vCPU s'est arrêté brutalement")]
     VcpuPanicked,
 }
 
@@ -89,10 +95,11 @@ pub struct LinuxBoot<'a> {
     pub cmdline: &'a str,
 }
 
-/// Machine à un vCPU, prête à démarrer.
+/// Machine prête à démarrer.
 pub struct Machine {
-    // Ordre de destruction : le vCPU avant la VM.
-    vcpu: Box<dyn Vcpu>,
+    // Ordre de destruction : les vCPU avant la VM.
+    /// Le premier démarre la machine ; l'invité réveille les autres.
+    vcpus: Vec<Box<dyn Vcpu>>,
     vm: Box<dyn Vm>,
     system: SystemBus,
     pci: Option<Arc<Mutex<PciBus>>>,
@@ -100,10 +107,13 @@ pub struct Machine {
     next_bar: u32,
     serial: Arc<Mutex<SerialPort>>,
     power: PowerControl,
+    disks: Vec<Arc<Traffic>>,
+    /// Commun à toutes les cartes réseau.
+    network: Arc<Traffic>,
 }
 
 impl Machine {
-    /// Machine nue, sans interruptions : `HLT` y met fin à l'exécution.
+    /// Machine nue à un processeur, sans interruptions : `HLT` y met fin à l'exécution.
     ///
     /// `serial_output` reçoit ce que l'invité écrit sur COM1.
     pub fn new(
@@ -111,18 +121,26 @@ impl Machine {
         memory_mib: u64,
         serial_output: Box<dyn Write + Send>,
     ) -> Result<Self, Error> {
-        Self::build(hypervisor, memory_mib, serial_output, None, false)
+        Self::build(hypervisor, 1, memory_mib, serial_output, None, false)
     }
 
     /// Machine capable de démarrer Linux ou un firmware UEFI : APIC, IOAPIC,
     /// bus PCI et arrêt par ACPI.
     pub fn new_pc(
         hypervisor: &dyn Hypervisor,
+        cpus: u32,
         memory_mib: u64,
         serial_output: Box<dyn Write + Send>,
     ) -> Result<Self, Error> {
         let clocks = hypervisor.clock_frequencies()?;
-        Self::build(hypervisor, memory_mib, serial_output, Some(clocks), false)
+        Self::build(
+            hypervisor,
+            cpus,
+            memory_mib,
+            serial_output,
+            Some(clocks),
+            false,
+        )
     }
 
     /// Même machine que [`Self::new_pc`], faite de matériel dont Windows a déjà
@@ -130,24 +148,36 @@ impl Machine {
     /// Intel. Ses disques se branchent avec [`Self::attach_sata`].
     pub fn new_windows_pc(
         hypervisor: &dyn Hypervisor,
+        cpus: u32,
         memory_mib: u64,
         serial_output: Box<dyn Write + Send>,
     ) -> Result<Self, Error> {
         let clocks = hypervisor.clock_frequencies()?;
-        Self::build(hypervisor, memory_mib, serial_output, Some(clocks), true)
+        Self::build(
+            hypervisor,
+            cpus,
+            memory_mib,
+            serial_output,
+            Some(clocks),
+            true,
+        )
     }
 
     /// `clocks` n'est fourni que pour une machine dotée d'interruptions.
     fn build(
         hypervisor: &dyn Hypervisor,
+        cpus: u32,
         memory_mib: u64,
         serial_output: Box<dyn Write + Send>,
         clocks: Option<ClockFrequencies>,
         windows: bool,
     ) -> Result<Self, Error> {
+        if !(1..=MAX_CPUS).contains(&cpus) {
+            return Err(Error::InvalidCpuCount(cpus));
+        }
         let memory = memory::allocate(memory_mib)?;
         let vm = hypervisor.create_vm(VmConfig {
-            vcpu_count: 1,
+            vcpu_count: cpus,
             local_apic: clocks.is_some(),
             hyper_v: windows,
         })?;
@@ -207,12 +237,15 @@ impl Machine {
             Box::new(serial.clone()),
         )?;
         Ok(Self {
-            vcpu: vm.create_vcpu(0)?,
+            vcpus: (0..cpus)
+                .map(|index| vm.create_vcpu(index))
+                .collect::<Result<_, _>>()?,
             vm,
             system: SystemBus {
                 memory,
                 ports,
                 mmio,
+                cpus,
                 clocks,
                 windows,
             },
@@ -220,6 +253,8 @@ impl Machine {
             next_bar: memory::MMIO_HOLE_START as u32,
             serial,
             power,
+            disks: Vec::new(),
+            network: Arc::default(),
         })
     }
 
@@ -231,21 +266,30 @@ impl Machine {
     /// Branche un disque VirtIO, visible comme `/dev/vda` puis `/dev/vdb`, etc.
     /// La machine doit venir de [`Self::new_pc`].
     pub fn attach_disk(&mut self, disk: DiskImage) -> Result<(), Error> {
+        self.disks.push(disk.traffic());
         self.attach(Block::new(disk))
     }
 
-    /// Branche une carte réseau reliée à Internet par un NAT logiciel, voir
-    /// [`UserNetwork`]. La machine doit venir de [`Self::new_pc`].
-    pub fn attach_network(&mut self) -> Result<(), Error> {
-        // Chaque VM est seule sur son réseau : l'adresse peut être la même.
-        const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
-        let network = UserNetwork::new().map_err(Error::Network)?;
+    /// Branche une carte réseau sur `network`, voir [`crate::net`]. La machine
+    /// doit venir de [`Self::new_pc`].
+    pub fn attach_network(
+        &mut self,
+        Mac(mac): Mac,
+        network: Box<dyn NetBackend>,
+    ) -> Result<(), Error> {
+        let network = Metered::new(network, self.network.clone());
         if self.system.windows {
             let controller = self.vm.interrupt_controller();
-            let card = IntelNet::new(MAC, network, &self.system.memory, controller)?;
+            let card = IntelNet::new(mac, network, &self.system.memory, controller)?;
             return self.plug(Box::new(card), IntelNet::BAR_SIZE);
         }
-        self.attach(Net::new(MAC, network))
+        self.attach(Net::new(mac, network))
+    }
+
+    /// Partage un dossier de l'hôte, que l'invité monte avec
+    /// `mount -t virtiofs partage /mnt`. La machine doit venir de [`Self::new_pc`].
+    pub fn attach_share(&mut self, folder: SharedFolder) -> Result<(), Error> {
+        self.attach(Fs::new(folder))
     }
 
     /// Branche un écran, un clavier et un pointeur. La machine doit venir de
@@ -305,6 +349,10 @@ impl Machine {
         if drives.len() > Sata::MAX_DRIVES {
             return Err(Error::NoPciSlot);
         }
+        for drive in &drives {
+            let (SataDrive::Disk(image) | SataDrive::Dvd(image)) = drive;
+            self.disks.push(image.traffic());
+        }
         let controller = self.vm.interrupt_controller();
         let sata = Sata::new(drives, &self.system.memory, controller)?;
         self.plug(Box::new(sata), Sata::BAR_SIZE)
@@ -318,7 +366,7 @@ impl Machine {
             Demo::LongMode => {
                 self.write_image(demo::LONG_MODE_ENTRY, &demo::long_mode_program())?;
                 boot::enter_long_mode(
-                    self.vcpu.as_mut(),
+                    self.vcpus[0].as_mut(),
                     &self.system.memory,
                     demo::LONG_MODE_ENTRY,
                     0,
@@ -331,24 +379,33 @@ impl Machine {
     /// Prépare un noyau Linux ; la machine doit venir de [`Self::new_pc`].
     pub fn load_linux(&mut self, boot: LinuxBoot) -> Result<(), Error> {
         let memory = &self.system.memory;
-        let entry = linux::load(memory, boot.kernel, boot.initrd, boot.cmdline)?;
-        boot::enter_long_mode(self.vcpu.as_mut(), memory, entry, linux::BOOT_PARAMS_ADDR)
+        let entry = linux::load(memory, self.cpus(), boot)?;
+        boot::enter_long_mode(
+            self.vcpus[0].as_mut(),
+            memory,
+            entry,
+            linux::BOOT_PARAMS_ADDR,
+        )
     }
 
     /// Prépare un firmware UEFI, qui cherchera un système sur les disques dans
     /// l'ordre où ils sont branchés ; la machine doit venir de [`Self::new_pc`].
     pub fn load_firmware(&mut self, image: &[u8]) -> Result<(), Error> {
-        let entry = firmware::load(&self.system.memory, image)?;
+        let entry = firmware::load(&self.system.memory, self.cpus(), image)?;
         let start_info = firmware::START_INFO_ADDR as u32;
-        boot::enter_protected_mode(self.vcpu.as_mut(), entry, start_info)?;
+        boot::enter_protected_mode(self.vcpus[0].as_mut(), entry, start_info)?;
         Ok(())
     }
 
-    /// Charge un programme 16 bits à 0x1000 et y place le vCPU en mode réel.
+    /// Charge un programme 16 bits à 0x1000 et y place le premier vCPU en mode réel.
     pub fn load_real_mode(&mut self, program: &[u8]) -> Result<(), Error> {
         self.write_image(demo::REAL_MODE_ENTRY.into(), program)?;
-        boot::enter_real_mode(self.vcpu.as_mut(), demo::REAL_MODE_ENTRY)?;
+        boot::enter_real_mode(self.vcpus[0].as_mut(), demo::REAL_MODE_ENTRY)?;
         Ok(())
+    }
+
+    fn cpus(&self) -> u32 {
+        self.vcpus.len() as u32
     }
 
     fn write_image(&self, addr: u64, image: &[u8]) -> Result<(), Error> {
@@ -359,50 +416,82 @@ impl Machine {
     }
 
     pub fn start(self) -> Result<RunningMachine, Error> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let finished = Arc::new(AtomicBool::new(false));
         let control = MachineControl {
-            stop: stop.clone(),
-            finished: finished.clone(),
-            canceller: self.vcpu.canceller(),
+            stop: Arc::default(),
+            finished: Arc::default(),
+            handles: self.vcpus.iter().map(|vcpu| vcpu.handle()).collect(),
             serial: self.serial.clone(),
+            disks: self.disks.as_slice().into(),
+            network: self.network.clone(),
         };
+        let shared = control.clone();
         let thread = thread::Builder::new()
             .name("vcpu0".into())
-            .spawn(move || self.run(&stop, &finished))?;
+            .spawn(move || self.run(&shared))?;
         Ok(RunningMachine {
             control,
             thread: Some(thread),
         })
     }
 
-    fn run(self, stop: &AtomicBool, finished: &AtomicBool) -> Result<StopReason, Error> {
+    /// Exécute le premier vCPU ici et les autres dans leur propre thread. Le
+    /// premier qui s'arrête donne la raison, et arrête tous les autres.
+    fn run(self, control: &MachineControl) -> Result<StopReason, Error> {
         let Self {
-            mut vcpu,
+            mut vcpus,
             vm: _vm,
             system,
             power,
             pci: _,
             next_bar: _,
             serial: _,
+            disks: _,
+            network: _,
         } = self;
-        // Déclaré après le vCPU, donc levé avant sa destruction.
-        let _finished = RaiseOnDrop(finished);
-        while !stop.load(Ordering::Acquire) {
-            match vcpu.run(&system)? {
-                // Une annulation isolée ne compte que si `stop` est levé.
-                VcpuExit::Handled | VcpuExit::Canceled => {}
-                VcpuExit::Halted => return Ok(StopReason::Halted),
-                VcpuExit::Shutdown => return Ok(StopReason::Crashed),
+        // Déclaré après les vCPU, donc levé avant leur destruction.
+        let _finished = RaiseOnDrop(&control.finished);
+        let outcome = OnceLock::new();
+        let run = |vcpu: &mut dyn Vcpu| {
+            let _others = StopOnDrop(control);
+            // Seule la première raison compte : les autres en découlent.
+            let _ = outcome.set(run_vcpu(vcpu, &system, &power, &control.stop));
+        };
+        let (first, others) = vcpus.split_first_mut().expect("au moins un vCPU");
+        thread::scope(|scope| {
+            for (i, vcpu) in others.iter_mut().enumerate() {
+                let thread = thread::Builder::new().name(format!("vcpu{}", i + 1));
+                if let Err(error) = thread.spawn_scoped(scope, || run(vcpu.as_mut())) {
+                    let _others = StopOnDrop(control);
+                    let _ = outcome.set(Err(error.into()));
+                    return;
+                }
             }
-            match power.event() {
-                Some(PowerEvent::PowerOff) => return Ok(StopReason::PoweredOff),
-                Some(PowerEvent::Reset) => return Ok(StopReason::Rebooting),
-                None => {}
-            }
-        }
-        Ok(StopReason::Stopped)
+            run(first.as_mut());
+        });
+        outcome.into_inner().expect("chaque vCPU donne sa raison")
     }
+}
+
+fn run_vcpu(
+    vcpu: &mut dyn Vcpu,
+    system: &SystemBus,
+    power: &PowerControl,
+    stop: &AtomicBool,
+) -> Result<StopReason, Error> {
+    while !stop.load(Ordering::Acquire) {
+        match vcpu.run(system)? {
+            // Une annulation isolée ne compte que si `stop` est levé.
+            VcpuExit::Handled | VcpuExit::Canceled => {}
+            VcpuExit::Halted => return Ok(StopReason::Halted),
+            VcpuExit::Shutdown => return Ok(StopReason::Crashed),
+        }
+        match power.event() {
+            Some(PowerEvent::PowerOff) => return Ok(StopReason::PoweredOff),
+            Some(PowerEvent::Reset) => return Ok(StopReason::Rebooting),
+            None => {}
+        }
+    }
+    Ok(StopReason::Stopped)
 }
 
 /// Lève un drapeau en fin de portée, quelle que soit la sortie.
@@ -414,13 +503,36 @@ impl Drop for RaiseOnDrop<'_> {
     }
 }
 
+/// Arrête tous les vCPU en fin de portée, même si le thread panique.
+struct StopOnDrop<'a>(&'a MachineControl);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.stop();
+    }
+}
+
 /// Télécommande d'une machine, utilisable depuis n'importe quel thread.
 #[derive(Clone)]
 pub struct MachineControl {
     stop: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
-    canceller: Arc<dyn VcpuCanceller>,
+    handles: Arc<[Arc<dyn VcpuHandle>]>,
     serial: Arc<Mutex<SerialPort>>,
+    disks: Arc<[Arc<Traffic>]>,
+    network: Arc<Traffic>,
+}
+
+/// Ce qu'une machine a consommé depuis son démarrage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Temps d'exécution cumulé de tous ses processeurs.
+    pub cpu: Duration,
+    /// Octets.
+    pub disk_read: u64,
+    pub disk_written: u64,
+    pub net_received: u64,
+    pub net_sent: u64,
 }
 
 impl MachineControl {
@@ -428,11 +540,31 @@ impl MachineControl {
     /// sur une machine déjà terminée.
     pub fn stop(&self) -> Result<(), Error> {
         self.stop.store(true, Ordering::Release);
-        match self.canceller.cancel() {
-            // Le vCPU n'existe plus : il n'y a rien à interrompre.
+        // Un échec n'empêche pas d'interrompre les vCPU suivants.
+        let mut result = Ok(());
+        for vcpu in self.handles.iter() {
+            result = result.and(vcpu.cancel());
+        }
+        match result {
+            // Les vCPU n'existent plus : il n'y a rien à interrompre.
             Err(_) if self.finished.load(Ordering::Acquire) => Ok(()),
             result => Ok(result?),
         }
+    }
+
+    /// Échoue une fois la machine terminée.
+    pub fn usage(&self) -> Result<Usage, Error> {
+        let mut cpu = Duration::ZERO;
+        for vcpu in self.handles.iter() {
+            cpu += vcpu.runtime()?;
+        }
+        Ok(Usage {
+            cpu,
+            disk_read: self.disks.iter().map(|disk| disk.received()).sum(),
+            disk_written: self.disks.iter().map(|disk| disk.sent()).sum(),
+            net_received: self.network.received(),
+            net_sent: self.network.sent(),
+        })
     }
 
     /// Envoie une saisie sur COM1.
@@ -501,6 +633,7 @@ struct SystemBus {
     memory: GuestMemoryMmap,
     ports: Bus,
     mmio: Bus,
+    cpus: u32,
     clocks: Option<ClockFrequencies>,
     /// Matériel de [`Machine::new_windows_pc`].
     windows: bool,
@@ -529,7 +662,8 @@ impl ExitHandler for SystemBus {
         }
     }
 
-    fn cpuid(&self, leaf: u32, _subleaf: u32, result: &mut CpuidResult) {
+    fn cpuid(&self, cpu: u32, leaf: u32, subleaf: u32, result: &mut CpuidResult) {
+        topology::describe(cpu, self.cpus, leaf, subleaf, result);
         if let Some(clocks) = &self.clocks {
             match leaf {
                 CPUID_POWER => result.eax |= CPUID_ALWAYS_RUNNING_APIC_TIMER,

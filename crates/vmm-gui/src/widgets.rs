@@ -9,6 +9,8 @@ use eframe::egui::{
     Sense, Slider, Ui, vec2,
 };
 
+use vmm_core::MAX_CPUS;
+
 use crate::icons::Icon;
 use crate::library::{Machine, Status};
 use crate::theme::{self, palette};
@@ -25,7 +27,9 @@ pub fn status_color(ctx: &Context, status: Status) -> Color32 {
     match status {
         Status::Off => colors.muted.gamma_multiply(0.7),
         Status::Incomplete => colors.danger,
-        Status::Importing | Status::Downloading | Status::Installing(_) => colors.accent,
+        Status::Importing | Status::Downloading | Status::Installing(_) | Status::Tidying => {
+            colors.accent
+        }
         Status::Running => colors.running,
     }
 }
@@ -37,6 +41,7 @@ pub fn status_text(machine: &Machine) -> String {
         Status::Importing => "Importation…".into(),
         Status::Downloading => "Téléchargement…".into(),
         Status::Installing(_) => "Installation…".into(),
+        Status::Tidying => "Rangement du disque…".into(),
         Status::Running => {
             let uptime = machine.uptime().unwrap_or_default();
             format!("En marche depuis {}", duration_text(uptime))
@@ -44,7 +49,7 @@ pub fn status_text(machine: &Machine) -> String {
     }
 }
 
-fn duration_text(duration: Duration) -> String {
+pub fn duration_text(duration: Duration) -> String {
     let seconds = duration.as_secs();
     match (seconds / 3600, seconds / 60 % 60) {
         (0, 0) => format!("{seconds} s"),
@@ -64,16 +69,14 @@ pub fn size_text(bytes: u64) -> String {
     }
 }
 
-/// Choix d'une ISO ; renvoie vrai si l'utilisateur veut en choisir une.
-pub fn iso_row(ui: &mut Ui, iso: Option<&Path>, eject: impl FnOnce(&mut Ui)) -> bool {
+/// Fichier ou dossier choisi ; renvoie vrai si l'utilisateur veut en changer.
+pub fn pick_row(ui: &mut Ui, choice: &str, others: impl FnOnce(&mut Ui)) -> bool {
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let choose = ui.button("Choisir…").clicked();
-            if iso.is_some() {
-                eject(ui);
-            }
+            others(ui);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(Label::new(iso_text(iso)).truncate());
+                ui.add(Label::new(choice).truncate());
             });
             choose
         })
@@ -184,8 +187,28 @@ pub fn field_label(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(theme::strong(14.5)));
 }
 
-pub fn memory_slider(ui: &mut Ui, memory_mib: &mut u64) -> bool {
-    size_slider(ui, memory_mib, MEMORY_RANGE, 256.0)
+/// Mémoire et processeurs, côte à côte. Renvoie vrai si l'un a changé.
+pub fn resource_sliders(ui: &mut Ui, memory_mib: &mut u64, cpus: &mut u32) -> bool {
+    ui.columns_const(|[left, right]| {
+        for column in [&mut *left, &mut *right] {
+            column.spacing_mut().slider_width = 100.0;
+        }
+        field_label(left, "Mémoire vive");
+        field_label(right, "Processeurs");
+        size_slider(left, memory_mib, MEMORY_RANGE, 256.0) | cpu_slider(right, cpus)
+    })
+}
+
+/// Processeurs que l'hôte peut réellement donner à une VM.
+pub fn host_cpus() -> u32 {
+    let count = std::thread::available_parallelism().map_or(1, usize::from);
+    (count as u32).min(MAX_CPUS)
+}
+
+fn cpu_slider(ui: &mut Ui, cpus: &mut u32) -> bool {
+    // Une VM venue d'un plus gros PC garde sa valeur tant qu'on n'y touche pas.
+    let most = host_cpus().max(*cpus);
+    ui.add(Slider::new(cpus, 1..=most)).changed()
 }
 
 pub fn size_slider(ui: &mut Ui, mib: &mut u64, range: RangeInclusive<u64>, step: f64) -> bool {

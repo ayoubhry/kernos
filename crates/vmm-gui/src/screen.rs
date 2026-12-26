@@ -88,7 +88,7 @@ impl Screen {
                 if seen && next != image {
                     *self.next_image.lock().unwrap() = Some(convert(size, &next));
                     image.clone_from(&next);
-                    repaint();
+                    repaint.request();
                 }
                 thread::sleep(if seen { REFRESH } else { UNSEEN_POLL });
             }

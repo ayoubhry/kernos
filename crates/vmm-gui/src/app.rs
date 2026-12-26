@@ -1,25 +1,29 @@
 //! Fenêtre principale : barre latérale, liste des VM et volet de la VM choisie.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
     self, Align, CentralPanel, Color32, Context, CursorIcon, Frame, Layout, Margin, OpenUrl, Panel,
-    Rect, Response, RichText, ScrollArea, Sense, Theme, Ui, Vec2, ViewportCommand, pos2, vec2,
+    Rect, Response, RichText, ScrollArea, Sense, Theme, Ui, Vec2, ViewportCommand, ViewportId,
+    pos2, vec2,
 };
 use vmm_hypervisor::platform_hypervisor;
 
 use crate::dialogs::{self, Creation, Dialog};
 use crate::icons::{self, Icon};
-use crate::library::{Library, Machine, NewMachine, Status, check_iso, name_from_iso};
-use crate::machine_view::View;
+use crate::lab::LabPage;
+use crate::library::{
+    Library, Link, Machine, NetworkForm, NewMachine, Share, Status, check_iso, name_from_iso,
+};
+use crate::machine_view::Tab;
+use crate::monitor::{self, History};
 use crate::picker::{self, Picker, Purpose};
-use crate::screen::Screen;
 use crate::session::Repaint;
 use crate::theme::{self, palette};
 use crate::widgets::{banner, dot, status_color, status_text, text_row, tool_button};
-use crate::{keyboard, machine_view, pages, titlebar};
+use crate::window::Request;
+use crate::{machine_view, network_view, pages, snapshot_view, titlebar, usage_view};
 
 const GITHUB_URL: &str = "https://github.com/ayoubhry/kernos";
 const RAIL_WIDTH: f32 = 69.0;
@@ -29,19 +33,23 @@ enum Page {
     Machines,
     Components,
     Network,
+    Lab,
     Storage,
+    Usage,
 }
 
 /// Décision prise pendant le dessin, appliquée ensuite. Les nombres sont des
 /// indices de VM.
 pub enum Action {
     Select(usize),
-    Open(View),
+    /// Ouvre la fenêtre de la VM, ou la met devant.
+    Open(usize),
     Show(Dialog),
     Close,
     Create(NewMachine),
     /// Pour la fenêtre ouverte : création ou réglages.
     PickIso,
+    PickShare,
     SuggestName,
     Import,
     Start(usize),
@@ -51,18 +59,40 @@ pub enum Action {
     },
     Stop(usize),
     Delete(usize),
+    TakeSnapshot {
+        index: usize,
+        name: String,
+    },
+    RestoreSnapshot {
+        index: usize,
+        snapshot: usize,
+    },
+    DeleteSnapshot {
+        index: usize,
+        snapshot: usize,
+    },
+    StoreNetwork(NetworkForm),
+    /// Numéro du réseau.
+    DeleteNetwork(u32),
+    /// Le labo réseau ouvert.
+    DeleteLab,
+    /// Fait d'un appareil du labo ouvert l'une des VM.
+    JoinLab {
+        index: usize,
+        device: u32,
+    },
     Quit,
 }
 
 pub struct App {
     library: Library,
     page: Page,
+    tab: Tab,
     selected: usize,
-    view: View,
-    /// Donne le clavier à la VM à la prochaine image.
-    focus_view: bool,
-    /// Écran qui reçoit le clavier, décidé à chaque image.
-    keyboard: Option<Arc<Screen>>,
+    /// Nom tapé pour le prochain instantané.
+    snapshot_name: Option<String>,
+    host: History,
+    lab: LabPage,
     dialog: Option<Dialog>,
     picker: Option<Picker>,
     hypervisor: Result<&'static str, String>,
@@ -72,24 +102,22 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &Context, root: &Path) -> Self {
+    pub fn new(ctx: &Context, data: &Path, scripts: &Path) -> Self {
         theme::install(ctx);
-        let repaint = {
-            let ctx = ctx.clone();
-            Arc::new(move || ctx.request_repaint())
-        };
+        let mut lab = LabPage::new(data);
         Self {
-            library: Library::open(root),
+            error: lab.take_error(),
+            lab,
+            library: Library::open(data, scripts),
             page: Page::Machines,
+            tab: Tab::Details,
+            snapshot_name: None,
+            host: monitor::watch_host(),
             selected: 0,
-            view: View::Overview,
-            focus_view: false,
-            keyboard: None,
             dialog: None,
             picker: None,
             hypervisor: check_hypervisor(),
-            error: None,
-            repaint,
+            repaint: Repaint::new(ctx),
             quitting: false,
         }
     }
@@ -98,15 +126,11 @@ impl App {
         let result = match action {
             Action::Select(index) => {
                 self.selected = index;
-                if self.view != View::Overview {
-                    self.view = View::main(&self.library.machines[index]);
-                    self.focus_view = true;
-                }
+                self.snapshot_name = None;
                 Ok(())
             }
-            Action::Open(view) => {
-                self.view = view;
-                self.focus_view = true;
+            Action::Open(index) => {
+                self.library.machines[index].open_window(ctx);
                 Ok(())
             }
             Action::Show(dialog) => {
@@ -123,6 +147,10 @@ impl App {
             }
             Action::PickIso => {
                 self.pick(Purpose::Iso, frame);
+                Ok(())
+            }
+            Action::PickShare => {
+                self.pick(Purpose::Share, frame);
                 Ok(())
             }
             Action::SuggestName => {
@@ -153,9 +181,41 @@ impl App {
             }
             Action::Delete(index) => {
                 self.dialog = None;
-                self.view = View::Overview;
                 self.selected = self.selected.min(index.saturating_sub(1));
                 self.library.delete(index)
+            }
+            Action::TakeSnapshot { index, name } => {
+                self.snapshot_name = None;
+                self.library.machines[index].take_snapshot(&name, &self.repaint)
+            }
+            Action::RestoreSnapshot { index, snapshot } => {
+                let machine = &mut self.library.machines[index];
+                self.dialog = None;
+                machine.restore_snapshot(snapshot, &self.repaint)
+            }
+            Action::DeleteSnapshot { index, snapshot } => {
+                let machine = &mut self.library.machines[index];
+                self.dialog = None;
+                machine.delete_snapshot(snapshot, &self.repaint)
+            }
+            Action::StoreNetwork(form) => {
+                self.dialog = None;
+                self.library.store_network(&form)
+            }
+            Action::DeleteNetwork(id) => {
+                self.dialog = None;
+                self.library.delete_network(id)
+            }
+            Action::DeleteLab => {
+                self.dialog = None;
+                self.lab.delete_current()
+            }
+            Action::JoinLab { index, device } => {
+                let taken = self.lab.taken_cards();
+                self.library.lab_card(index, &taken).map(|card| {
+                    let name = &self.library.machines[index].config.name;
+                    self.lab.set_vm(device, card, name);
+                })
             }
             Action::Quit => {
                 self.dialog = None;
@@ -170,14 +230,30 @@ impl App {
     fn start(&mut self, index: usize) {
         // Vérifié à chaque fois : l'hyperviseur a pu changer d'état.
         self.hypervisor = check_hypervisor();
+        self.snapshot_name = None;
         self.selected = index;
-        let machine = &mut self.library.machines[index];
-        machine.start(&self.library.files, &self.repaint);
-        self.view = match machine.status() {
-            Status::Running => View::main(machine),
-            _ => View::Overview,
-        };
-        self.focus_view = true;
+        self.library.start(index, &self.repaint);
+    }
+
+    /// Dessine les fenêtres des VM et relève ce qui y a été demandé.
+    fn show_windows(&mut self, ctx: &Context) -> Vec<Action> {
+        let mut actions = Vec::new();
+        for (index, machine) in self.library.machines.iter_mut().enumerate() {
+            for request in machine.show_window(ctx) {
+                match request {
+                    Request::Close => machine.close_window(),
+                    Request::Stop => machine.stop(),
+                    Request::Restart { eject } => actions.push(Action::Restart { index, eject }),
+                }
+            }
+        }
+        actions
+    }
+
+    /// Met la fenêtre principale devant, pour une question ou une erreur.
+    fn bring_to_front(ctx: &Context) {
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
     }
 
     fn pick(&mut self, purpose: Purpose, frame: &eframe::Frame) {
@@ -201,10 +277,20 @@ impl App {
             Purpose::Import => match self.library.import(&file, &self.repaint) {
                 Ok(index) => {
                     self.selected = index;
-                    self.view = View::Overview;
                 }
                 Err(error) => self.error = Some(error),
             },
+            Purpose::Share => {
+                if let Some(Dialog::Settings(index)) = self.dialog {
+                    let machine = &mut self.library.machines[index];
+                    let old = machine.config.share.take();
+                    machine.config.share = Some(Share {
+                        folder: file,
+                        read_only: old.is_some_and(|share| share.read_only),
+                    });
+                    machine.unsaved = true;
+                }
+            }
         }
     }
 
@@ -250,9 +336,7 @@ impl App {
         if closing && !self.quitting && self.library.active_count() > 0 {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.dialog = Some(Dialog::Quit);
-            // La question doit être visible.
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            Self::bring_to_front(ctx);
         }
     }
 
@@ -262,7 +346,9 @@ impl App {
             (Page::Machines, Icon::Machines, "Machines"),
             (Page::Components, Icon::Components, "Composants"),
             (Page::Network, Icon::Network, "Réseau"),
+            (Page::Lab, Icon::Lab, "Labo réseau"),
             (Page::Storage, Icon::Storage, "Stockage"),
+            (Page::Usage, Icon::Usage, "Utilisation du PC"),
         ] {
             if rail_button(ui, icon, name, self.page == page).clicked() {
                 self.page = page;
@@ -352,14 +438,16 @@ impl App {
                 if tool_button(right, Icon::Stop, colors.danger, stop, true).clicked() {
                     action = Some(Action::Show(Dialog::Stop(index)));
                 }
-                let main = machine.map_or(View::Overview, View::main);
-                let (icon, name) = match main {
-                    View::Screen => (Icon::Machines, "Écran"),
-                    _ => (Icon::Console, "Console"),
+                let has_screen = machine.is_some_and(|m| m.config.uefi.is_some());
+                let icon = match has_screen {
+                    true => Icon::Machines,
+                    false => Icon::Console,
                 };
-                let closed = self.view != main;
-                if tool_button(right, icon, colors.accent, name, closed).clicked() {
-                    action = Some(Action::Open(main));
+                if tool_button(right, icon, colors.accent, "Afficher", true)
+                    .on_hover_text("Ouvrir la fenêtre de la VM, ou la mettre devant")
+                    .clicked()
+                {
+                    action = Some(Action::Open(index));
                 }
             }
             _ => {
@@ -385,8 +473,9 @@ impl App {
             machine: NewMachine {
                 name,
                 memory_mib: 512,
+                cpus: 1,
                 disk_mib: 4096,
-                network: true,
+                network: Some(Link::Nat),
                 iso: None,
                 windows: false,
             },
@@ -429,20 +518,26 @@ impl App {
             machine.error = None;
         }
         let answer = match machine.restart_pending {
-            true => machine_view::restart_prompt(ui, index),
+            true => machine_view::restart_prompt(ui),
             false => None,
         };
-        let take_focus = std::mem::take(&mut self.focus_view);
-        let action = match self.view.available(machine) {
-            View::Overview => machine_view::overview(ui, machine),
-            View::Console => machine_view::console(ui, machine, take_focus),
-            View::Screen => {
-                let (action, keyboard) = machine_view::screen(ui, machine, take_focus);
-                self.keyboard = keyboard;
-                action
+        let restart = answer.map(|eject| Action::Restart { index, eject });
+        if let Some(tab) = machine_view::tab_bar(ui, self.tab) {
+            self.tab = tab;
+        }
+        let action = match self.tab {
+            Tab::Details => machine_view::overview(ui, machine, index, &self.library.networks),
+            Tab::Snapshots => snapshot_view::snapshots(ui, machine, index, &mut self.snapshot_name),
+            Tab::Usage => {
+                usage_view::machine_usage(ui, machine);
+                None
+            }
+            Tab::Journal => {
+                machine_view::journal(ui, machine);
+                None
             }
         };
-        answer.or(action)
+        restart.or(action)
     }
 
     fn machines_page(&mut self, ui: &mut Ui) -> Vec<Action> {
@@ -453,19 +548,12 @@ impl App {
             .frame(Frame::NONE.fill(colors.background))
             .show(ui, |ui| self.toolbar(ui, list_width))
             .inner;
-        let selected = self.library.machines.get(self.selected);
-        // L'écran d'une VM a besoin de toute la largeur.
-        let wide = selected.is_some_and(|m| self.view.available(m) == View::Screen);
-        let list = if wide {
-            None
-        } else {
-            Panel::left("liste")
-                .exact_size(list_width)
-                .resizable(false)
-                .frame(Frame::NONE.fill(colors.background).inner_margin(8))
-                .show(ui, |ui| self.list(ui))
-                .inner
-        };
+        let list = Panel::left("liste")
+            .exact_size(list_width)
+            .resizable(false)
+            .frame(Frame::NONE.fill(colors.background).inner_margin(8))
+            .show(ui, |ui| self.list(ui))
+            .inner;
         let pane = CentralPanel::no_frame()
             .frame(
                 Frame::NONE
@@ -477,19 +565,36 @@ impl App {
         [toolbar, list, pane].into_iter().flatten().collect()
     }
 
-    fn other_page(&mut self, ui: &mut Ui) {
+    fn lab_page(&mut self, ui: &mut Ui) -> Option<Action> {
+        if self.error.is_some() || self.hypervisor.is_err() {
+            let frame = Frame::NONE
+                .fill(palette(ui.ctx()).background)
+                .inner_margin(Margin::symmetric(10, 6));
+            Panel::top("avis-labo")
+                .frame(frame)
+                .show(ui, |ui| self.banners(ui));
+        }
+        let (action, result) = self.lab.show(ui, self.dialog.is_some(), &self.library);
+        self.error = result.err().or(self.error.take());
+        action
+    }
+
+    fn other_page(&mut self, ui: &mut Ui) -> Option<Action> {
         let frame = Frame::NONE
             .fill(palette(ui.ctx()).background)
             .inner_margin(Margin::symmetric(24, 18));
-        CentralPanel::no_frame().frame(frame).show(ui, |ui| {
+        let page = CentralPanel::no_frame().frame(frame).show(ui, |ui| {
             self.banners(ui);
             match self.page {
                 Page::Components => pages::components(ui, &self.library, &self.hypervisor),
-                Page::Network => pages::network(ui, &mut self.library),
+                Page::Network => return network_view::network_page(ui, &self.library),
                 Page::Storage => pages::storage(ui, &mut self.library),
-                Page::Machines => {}
+                Page::Usage => usage_view::host_usage(ui, &self.library, &self.host),
+                Page::Machines | Page::Lab => {}
             }
+            None
         });
+        page.inner
     }
 }
 
@@ -498,11 +603,20 @@ impl eframe::App for App {
     /// pouvoir redémarrer, et la fermeture rester gardée.
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let count = self.library.machines.len();
+        let failures = |library: &Library| {
+            let failed = library.machines.iter().filter(|m| m.error.is_some());
+            failed.count()
+        };
+        let failed = failures(&self.library);
         self.library.update(&self.repaint);
+        self.lab.follow(&self.library.networks);
+        if failures(&self.library) > failed {
+            // La fenêtre de la VM vient de se fermer : l'explication est ici.
+            Self::bring_to_front(ctx);
+        }
         if self.library.machines.len() != count {
             // Importation échouée : les indices ont changé.
             self.selected = 0;
-            self.view = View::Overview;
             self.dialog = None;
         }
         self.error = self.library.error.take().or(self.error.take());
@@ -522,7 +636,7 @@ impl eframe::App for App {
         Panel::top("titre")
             .exact_size(titlebar::HEIGHT)
             .frame(chrome)
-            .show(ui, titlebar::show);
+            .show(ui, |ui| titlebar::show(ui, "Kernos"));
         Panel::bottom("etat")
             .exact_size(26.0)
             .frame(chrome.inner_margin(Margin::symmetric(12, 0)))
@@ -533,21 +647,21 @@ impl eframe::App for App {
             .frame(chrome)
             .show(ui, |ui| self.rail(ui));
 
-        self.keyboard = None;
-        let mut actions = Vec::new();
-        if self.page == Page::Machines {
-            actions = self.machines_page(ui);
-        } else {
-            self.other_page(ui);
+        let mut actions = self.show_windows(&ctx);
+        match self.page {
+            Page::Machines => actions.extend(self.machines_page(ui)),
+            Page::Lab => actions.extend(self.lab_page(ui)),
+            _ => actions.extend(self.other_page(ui)),
         }
         if let Some(dialog) = &mut self.dialog {
             actions.extend(dialogs::show(&ctx, dialog, &mut self.library));
         }
-        let focused = ctx.input(|i| i.focused) && self.dialog.is_none();
-        keyboard::capture(self.keyboard.take().filter(|_| focused));
         // Un curseur qu'on fait glisser change à chaque image : on attend la fin.
         if !ctx.input(|i| i.pointer.any_down()) {
             self.library.save_changes();
+            if let Err(error) = self.lab.save_changes(&ctx) {
+                self.error = Some(error);
+            }
         }
         for action in actions {
             self.apply(action, &ctx, frame);

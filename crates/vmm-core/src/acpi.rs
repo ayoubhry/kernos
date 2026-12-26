@@ -12,8 +12,9 @@ pub const COM1_IRQ: u8 = 4;
 const LOCAL_APIC_ADDR: u32 = 0xFEE0_0000;
 const HEADER_LEN: usize = 36;
 
-/// Construit les tables à charger d'un bloc à [`RSDP_ADDR`].
-pub fn build_tables() -> Vec<u8> {
+/// Construit les tables à charger d'un bloc à [`RSDP_ADDR`], pour une machine à
+/// `cpus` processeurs.
+pub fn build_tables(cpus: u32) -> Vec<u8> {
     let mut blob = vec![0; 64]; // place du RSDP, écrit en dernier
     let mut append = |table: Vec<u8>| {
         let addr = RSDP_ADDR + blob.len() as u64;
@@ -23,7 +24,7 @@ pub fn build_tables() -> Vec<u8> {
     };
     let dsdt = append(table(b"DSDT", 2, &dsdt_body()));
     let fadt = append(table(b"FACP", 6, &fadt_body(dsdt)));
-    let madt = append(table(b"APIC", 5, &madt_body()));
+    let madt = append(table(b"APIC", 5, &madt_body(cpus)));
     let xsdt = append(table(
         b"XSDT",
         1,
@@ -97,11 +98,13 @@ fn io_register(port: u16) -> [u8; 12] {
     [1, 8, 0, 1, low, high, 0, 0, 0, 0, 0, 0]
 }
 
-fn madt_body() -> Vec<u8> {
+fn madt_body(cpus: u32) -> Vec<u8> {
     let mut m = Vec::new();
     m.extend(LOCAL_APIC_ADDR.to_le_bytes());
     m.extend(0u32.to_le_bytes()); // aucun PIC 8259
-    m.extend([0, 8, 0, 0, 1, 0, 0, 0]); // APIC local 0, actif
+    for id in 0..cpus as u8 {
+        m.extend([0, 8, id, id, 1, 0, 0, 0]); // APIC local `id`, actif
+    }
     m.extend([1, 12, 0, 0]); // IOAPIC 0
     m.extend(IoApic::BASE.to_le_bytes());
     m.extend(0u32.to_le_bytes()); // première interruption globale
@@ -227,7 +230,7 @@ mod tests {
 
     #[test]
     fn tables_are_linked_and_checksummed() {
-        let blob = build_tables();
+        let blob = build_tables(3);
         assert_eq!(sum(&blob[..20]), 0);
         assert_eq!(sum(&blob[..36]), 0);
 
@@ -245,6 +248,8 @@ mod tests {
             assert_eq!(sum(table), 0);
         }
         assert_eq!(fadt.len(), 276);
+        let cpus = madt[44..].chunks(8).take_while(|entry| entry[0] == 0);
+        assert_eq!(cpus.map(|entry| entry[3]).collect::<Vec<_>>(), [0, 1, 2]);
     }
 
     #[test]

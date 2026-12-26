@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::Shutdown;
+use std::net::{Shutdown, SocketAddrV4};
 use std::time::Duration;
 
 use mio::event::Event;
@@ -17,16 +17,19 @@ use smoltcp::socket::tcp::{Socket, SocketBuffer, State};
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpCidr, IpListenEndpoint};
 
-use crate::frame::Endpoints;
+use crate::forward::FIRST_PORT;
+use crate::frame::{self, Endpoints};
 use crate::host::Host;
 use crate::nat::Link;
-use crate::{DNS, GATEWAY, GATEWAY_MAC, PREFIX_LEN};
+use crate::settings::Subnet;
 
 const MAX_FLOWS: usize = 256;
 const BUFFER_LEN: usize = 256 * 1024;
 /// Un invité redémarré ne répond plus : sa connexion doit finir par se fermer.
 const KEEP_ALIVE: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(60);
 const DEAD_AFTER: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(300);
+/// Délai laissé à une VM pour accepter une connexion redirigée vers elle.
+const CONNECT_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(20);
 
 enum Stage {
     /// L'hôte se connecte ; la demande de l'invité attend.
@@ -49,14 +52,17 @@ struct Flow {
 }
 
 pub struct TcpNat {
+    subnet: Subnet,
+    /// Port de la passerelle pour la prochaine connexion redirigée.
+    next_port: u16,
     interface: Interface,
     sockets: SocketSet<'static>,
     flows: HashMap<Token, Flow>,
 }
 
 impl TcpNat {
-    pub fn new(link: &mut Link) -> Self {
-        let mut config = Config::new(HardwareAddress::Ethernet(GATEWAY_MAC));
+    pub fn new(link: &mut Link, subnet: Subnet) -> Self {
+        let mut config = Config::new(HardwareAddress::Ethernet(frame::router_mac(subnet)));
         // Rend les numéros de séquence imprévisibles d'une VM à l'autre.
         config.random_seed = std::hash::BuildHasher::hash_one(
             &std::collections::hash_map::RandomState::new(),
@@ -64,9 +70,9 @@ impl TcpNat {
         );
         let mut interface = Interface::new(config, link, Instant::now());
         interface.update_ip_addrs(|addrs| {
-            for ip in [GATEWAY, DNS] {
+            for ip in [subnet.gateway(), subnet.dns()] {
                 addrs
-                    .push(IpCidr::new(ip.into(), PREFIX_LEN))
+                    .push(IpCidr::new(ip.into(), subnet.prefix_len()))
                     .expect("deux adresses au plus");
             }
         });
@@ -74,9 +80,11 @@ impl TcpNat {
         interface.set_any_ip(true);
         interface
             .routes_mut()
-            .add_default_ipv4_route(GATEWAY)
+            .add_default_ipv4_route(subnet.gateway())
             .expect("table de routage vide");
         Self {
+            subnet,
+            next_port: FIRST_PORT,
             interface,
             sockets: SocketSet::new(vec![]),
             flows: HashMap::new(),
@@ -117,10 +125,7 @@ impl TcpNat {
         if self.flows.len() >= MAX_FLOWS {
             return false;
         }
-        let Some(target) = host.target(endpoints.remote) else {
-            return false;
-        };
-        let Ok(mut stream) = TcpStream::connect(target) else {
+        let Some(mut stream) = host.connect(endpoints.remote) else {
             return false;
         };
         let interest = Interest::READABLE | Interest::WRITABLE;
@@ -138,6 +143,44 @@ impl TcpNat {
         };
         self.flows.insert(token, flow);
         true
+    }
+
+    /// Relie à une VM une connexion arrivée sur un port redirigé.
+    pub fn accept(
+        &mut self,
+        mut stream: TcpStream,
+        guest: SocketAddrV4,
+        token: Token,
+        registry: &Registry,
+    ) {
+        let interest = Interest::READABLE | Interest::WRITABLE;
+        if self.flows.len() >= MAX_FLOWS || registry.register(&mut stream, token, interest).is_err()
+        {
+            return;
+        }
+        let _ = stream.set_nodelay(true);
+        let remote = SocketAddrV4::new(self.subnet.gateway(), self.next_port);
+        self.next_port = self.next_port.checked_add(1).unwrap_or(FIRST_PORT);
+        let mut socket = new_socket();
+        socket.set_timeout(Some(CONNECT_TIMEOUT));
+        let local = (*remote.ip(), remote.port());
+        let target = (*guest.ip(), guest.port());
+        if socket
+            .connect(self.interface.context(), target, local)
+            .is_err()
+        {
+            return;
+        }
+        let flow = Flow {
+            endpoints: Endpoints { guest, remote },
+            stage: Stage::Open(self.sockets.add(socket)),
+            stream,
+            readable: false,
+            writable: false,
+            host_finished: false,
+            guest_finished: false,
+        };
+        self.flows.insert(token, flow);
     }
 
     /// `false` si la socket n'est pas à TCP.
@@ -236,7 +279,7 @@ impl TcpNat {
     }
 }
 
-fn listening_socket(endpoints: Endpoints) -> Socket<'static> {
+fn new_socket() -> Socket<'static> {
     let buffer = || SocketBuffer::new(vec![0; BUFFER_LEN]);
     let mut socket = Socket::new(buffer(), buffer());
     // Les deux bouts sont dans la même machine : rien à gagner à temporiser.
@@ -244,6 +287,11 @@ fn listening_socket(endpoints: Endpoints) -> Socket<'static> {
     socket.set_ack_delay(None);
     socket.set_keep_alive(Some(KEEP_ALIVE));
     socket.set_timeout(Some(DEAD_AFTER));
+    socket
+}
+
+fn listening_socket(endpoints: Endpoints) -> Socket<'static> {
+    let mut socket = new_socket();
     let endpoint = IpListenEndpoint {
         addr: Some((*endpoints.remote.ip()).into()),
         port: endpoints.remote.port(),
@@ -257,9 +305,13 @@ fn listening_socket(endpoints: Endpoints) -> Socket<'static> {
 impl Flow {
     /// Copie tout ce qui peut l'être, dans les deux sens.
     fn transfer(&mut self, guest: &mut Socket) {
-        if matches!(guest.state(), State::Listen | State::SynReceived) {
+        if matches!(
+            guest.state(),
+            State::Listen | State::SynReceived | State::SynSent
+        ) {
             return;
         }
+        guest.set_timeout(Some(DEAD_AFTER));
         while self.readable && !self.host_finished && guest.can_send() {
             match guest.send(|buffer| counted(self.stream.read(buffer))) {
                 Ok(Ok(0)) => self.host_finished = true,

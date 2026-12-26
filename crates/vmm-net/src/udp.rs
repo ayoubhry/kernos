@@ -25,20 +25,20 @@ struct Flow {
 }
 
 pub struct UdpNat {
+    router: EthernetAddress,
     flows: HashMap<Token, Flow>,
     buffer: Vec<u8>,
 }
 
-impl Default for UdpNat {
-    fn default() -> Self {
+impl UdpNat {
+    pub fn new(router: EthernetAddress) -> Self {
         Self {
+            router,
             flows: HashMap::new(),
             buffer: vec![0; 1 << 16],
         }
     }
-}
 
-impl UdpNat {
     /// `token` identifiera la socket s'il faut en ouvrir une.
     pub fn guest_datagram(
         &mut self,
@@ -91,7 +91,8 @@ impl UdpNat {
                     flow.last_used = Instant::now();
                     let Endpoints { guest, remote } = flow.endpoints;
                     let payload = &self.buffer[..len];
-                    if let Some(frame) = frame::build_udp(flow.mac, remote, guest, payload) {
+                    let frame = frame::build_udp(self.router, flow.mac, remote, guest, payload);
+                    if let Some(frame) = frame {
                         link.send(frame);
                     }
                 }

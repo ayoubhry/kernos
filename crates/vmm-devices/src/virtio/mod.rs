@@ -5,6 +5,7 @@
 //! disque lent ne bloque pas le vCPU.
 
 mod block;
+mod fs;
 mod input;
 mod net;
 mod queue;
@@ -19,6 +20,7 @@ use vm_memory::GuestMemoryMmap;
 use vmm_hypervisor::InterruptController;
 
 pub use self::block::Block;
+pub use self::fs::{Fs, SHARE_TAG};
 pub use self::input::Input;
 pub use self::net::{MAX_FRAME_LEN, Net, NetBackend};
 use self::queue::{Chain, InvalidQueue, NO_VECTOR, Queue};

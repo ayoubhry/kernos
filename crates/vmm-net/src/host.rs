@@ -1,35 +1,59 @@
 //! Règles de sortie : où mène chaque adresse demandée par l'invité.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{DNS, GATEWAY, dns, frame};
+use crate::Service;
+use crate::dns;
+use crate::settings::{NetworkSettings, Subnet};
 
 const DNS_PORT: u16 = 53;
 /// L'hôte peut changer de réseau pendant que la VM tourne.
 const DNS_REFRESH: Duration = Duration::from_secs(10);
 
 pub struct Host {
+    subnet: Subnet,
+    internet: bool,
     gateway_target: Option<IpAddr>,
     dns: Option<(Instant, Option<SocketAddr>)>,
+    /// Service rendu à l'invité, et son port sur la passerelle.
+    pub service: Option<(u16, Service)>,
 }
 
 impl Host {
-    pub fn new(gateway_target: Option<IpAddr>) -> Self {
+    /// `gateway_target` est l'hôte joint derrière la passerelle, s'il y en a un.
+    pub fn new(settings: &NetworkSettings, gateway_target: Option<IpAddr>) -> Self {
         Self {
+            subnet: settings.subnet,
+            internet: settings.internet,
             gateway_target,
             dns: None,
+            service: None,
         }
+    }
+
+    /// Se connecte pour l'invité. `None` si c'est interdit ou impossible.
+    pub fn connect(&mut self, remote: SocketAddrV4) -> Option<mio::net::TcpStream> {
+        if let Some((port, service)) = &self.service
+            && remote == SocketAddrV4::new(self.subnet.gateway(), *port)
+        {
+            return serve(service.clone()).ok();
+        }
+        mio::net::TcpStream::connect(self.target(remote)?).ok()
     }
 
     /// Adresse à contacter depuis l'hôte, ou `None` si c'est interdit.
     pub fn target(&mut self, remote: SocketAddrV4) -> Option<SocketAddr> {
         let port = remote.port();
         match *remote.ip() {
-            _ if port == 0 => None,
-            DNS if port == DNS_PORT => self.dns_server(),
-            GATEWAY => self.gateway_target.map(|ip| SocketAddr::new(ip, port)),
-            ip if frame::is_virtual(ip) || !is_routable(ip) => None,
+            _ if port == 0 || !self.internet => None,
+            ip if ip == self.subnet.dns() && port == DNS_PORT => self.dns_server(),
+            ip if ip == self.subnet.gateway() => {
+                self.gateway_target.map(|ip| SocketAddr::new(ip, port))
+            }
+            ip if self.subnet.contains(ip) || !is_routable(ip) => None,
             _ => Some(remote.into()),
         }
     }
@@ -46,6 +70,24 @@ impl Host {
     }
 }
 
+/// Ouvre une connexion dont `service` tient l'autre bout, dans son propre thread.
+/// Aucun autre programme de l'hôte ne peut s'y glisser.
+fn serve(service: Service) -> io::Result<mio::net::TcpStream> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let ours = TcpStream::connect(listener.local_addr()?)?;
+    let theirs = loop {
+        let (stream, from) = listener.accept()?;
+        if from == ours.local_addr()? {
+            break stream;
+        }
+    };
+    ours.set_nonblocking(true)?;
+    theirs.set_nodelay(true)?;
+    let builder = thread::Builder::new().name("partage".into());
+    builder.spawn(move || service(theirs))?;
+    Ok(mio::net::TcpStream::from_std(ours))
+}
+
 /// Exclut l'hôte lui-même (127.0.0.0/8, 0.0.0.0/8), le lien local, la diffusion
 /// et les plages réservées.
 fn is_routable(ip: Ipv4Addr) -> bool {
@@ -58,7 +100,7 @@ mod tests {
 
     #[test]
     fn host_only_services_stay_out_of_reach() {
-        let mut host = Host::new(None);
+        let mut host = Host::new(&NetworkSettings::private(Vec::new()), None);
         for ip in [
             "127.0.0.1",
             "127.8.9.1",

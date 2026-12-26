@@ -4,12 +4,12 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
-    EthernetAddress, EthernetFrame, EthernetProtocol, EthernetRepr, IpProtocol, Ipv4Packet,
-    Ipv4Repr, TcpPacket, UdpPacket, UdpRepr,
+    ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
+    EthernetRepr, IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket, UdpPacket, UdpRepr,
 };
 use vmm_devices::MAX_FRAME_LEN;
 
-use crate::{DNS, GATEWAY, GATEWAY_MAC};
+use crate::settings::Subnet;
 
 const ETHERNET_HEADER: usize = 14;
 const IPV4_HEADER: usize = 20;
@@ -29,15 +29,30 @@ pub struct Datagram<'a> {
     pub payload: &'a [u8],
 }
 
-/// L'adresse peut-elle être celle de l'invité ? Il peut s'en choisir une autre
-/// que celle du DHCP, dans le même réseau.
-pub fn is_guest(addr: Ipv4Addr) -> bool {
-    is_virtual(addr) && !matches!(addr, GATEWAY | DNS) && !matches!(addr.octets()[3], 0 | 255)
+/// Carte réseau du routeur, qui répond pour la passerelle et le DNS.
+pub fn router_mac(subnet: Subnet) -> EthernetAddress {
+    let [a, b, c, d] = subnet.gateway().octets();
+    EthernetAddress([0x52, 0x55, a, b, c, d])
 }
 
-/// L'adresse appartient-elle au réseau privé de la VM ?
-pub fn is_virtual(addr: Ipv4Addr) -> bool {
-    addr.octets()[..3] == GATEWAY.octets()[..3]
+/// Demande à qui appartient l'adresse `target`.
+pub fn build_arp_request(mac: EthernetAddress, source: Ipv4Addr, target: Ipv4Addr) -> Vec<u8> {
+    let arp = ArpRepr::EthernetIpv4 {
+        operation: ArpOperation::Request,
+        source_hardware_addr: mac,
+        source_protocol_addr: source,
+        target_hardware_addr: EthernetAddress([0; 6]),
+        target_protocol_addr: target,
+    };
+    let ethernet = EthernetRepr {
+        src_addr: mac,
+        dst_addr: EthernetAddress::BROADCAST,
+        ethertype: EthernetProtocol::Arp,
+    };
+    let mut frame = vec![0; ETHERNET_HEADER + arp.buffer_len()];
+    ethernet.emit(&mut EthernetFrame::new_unchecked(&mut frame));
+    arp.emit(&mut ArpPacket::new_unchecked(&mut frame[ETHERNET_HEADER..]));
+    frame
 }
 
 /// Extrémités, si le segment TCP demande une nouvelle connexion.
@@ -69,6 +84,7 @@ pub fn parse_udp<'a>(ip: &Ipv4Repr, segment: &'a [u8]) -> Option<Datagram<'a>> {
 
 /// Trame UDP venant du routeur ; `None` si elle dépasse la taille permise.
 pub fn build_udp(
+    router: EthernetAddress,
     mac: EthernetAddress,
     source: SocketAddrV4,
     destination: SocketAddrV4,
@@ -90,7 +106,7 @@ pub fn build_udp(
         hop_limit: 64,
     };
     let ethernet = EthernetRepr {
-        src_addr: GATEWAY_MAC,
+        src_addr: router,
         dst_addr: mac,
         ethertype: EthernetProtocol::Ipv4,
     };

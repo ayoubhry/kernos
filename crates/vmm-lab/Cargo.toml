@@ -1,0 +1,17 @@
+[package]
+name = "vmm-lab"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+
+[dev-dependencies]
+toml = "1.2.3"

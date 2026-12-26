@@ -4,13 +4,17 @@
 //! l'« option ROM » de la nôtre, comme sur un vrai PC. Il publie le protocole
 //! « Graphics Output », que le chargeur puis le système reprennent.
 //!
+//! Il corrige aussi un défaut du firmware : voir [`repair_page_faults`].
+//!
 //! `build.rs` compile ce fichier à part ; il ne dépend que de `core`.
 #![no_std]
 #![no_main]
 
+use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 type Status = usize;
 type Handle = *mut c_void;
@@ -188,8 +192,92 @@ fn info() -> ModeInfo {
     unsafe { (*DRIVER.0.get()).info }
 }
 
+/// Entrée de la table des interruptions, en mode 64 bits.
+#[repr(C)]
+struct Gate {
+    offset_low: u16,
+    selector: u16,
+    flags: u16,
+    offset_middle: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+/// Opérande de `sidt`.
+#[repr(C, packed)]
+struct TableRegister {
+    limit: u16,
+    base: *mut Gate,
+}
+
+/// Gestionnaire d'origine des fautes de page.
+static PAGE_FAULT_HANDLER: AtomicUsize = AtomicUsize::new(0);
+
+/// Fait passer les fautes de page du firmware par [`page_fault`].
+///
+/// Après un démarrage interrompu, le chargeur de Windows rend la main au
+/// gestionnaire de démarrage pour lancer la réparation, mais en coupant
+/// `EFER.NXE`. Les pages « non exécutables » du firmware deviennent alors
+/// invalides, et il se bloque au premier accès.
+///
+/// Un système d'exploitation a sa propre table : il n'est pas concerné.
+fn repair_page_faults() {
+    const PAGE_FAULT: usize = 14;
+    let mut table = TableRegister {
+        limit: 0,
+        base: null_mut(),
+    };
+    // SAFETY: `sidt` ne fait que remplir `table`, de la taille attendue.
+    unsafe { asm!("sidt [{}]", in(reg) &raw mut table, options(nostack, preserves_flags)) };
+    if usize::from(table.limit) < (PAGE_FAULT + 1) * size_of::<Gate>() - 1 {
+        return;
+    }
+    let handler = page_fault as *const () as usize;
+    // SAFETY: l'entrée existe, vérifié ci-dessus. Aucune faute de page n'est
+    // attendue pendant qu'elle change.
+    unsafe {
+        let gate = table.base.add(PAGE_FAULT);
+        let original = usize::from((*gate).offset_low)
+            | usize::from((*gate).offset_middle) << 16
+            | ((*gate).offset_high as usize) << 32;
+        PAGE_FAULT_HANDLER.store(original, Ordering::Relaxed);
+        (*gate).offset_low = handler as u16;
+        (*gate).offset_middle = (handler >> 16) as u16;
+        (*gate).offset_high = (handler >> 32) as u32;
+    }
+}
+
+/// Rallume `EFER.NXE` et recommence l'instruction ; s'il l'était déjà, la faute
+/// a une autre cause et revient au gestionnaire d'origine.
+#[unsafe(naked)]
+extern "C" fn page_fault() {
+    naked_asm!(
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "mov ecx, 0xC0000080",
+        "rdmsr",
+        "bts eax, 11",
+        "jc 2f",
+        "wrmsr",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        // Le code d'erreur, que `iretq` n'attend pas.
+        "add rsp, 8",
+        "iretq",
+        "2:",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "jmp qword ptr [rip + {original}]",
+        original = sym PAGE_FAULT_HANDLER,
+    )
+}
+
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> Status {
+    repair_page_faults();
     let driver = DRIVER.0.get();
     // SAFETY: le firmware fournit une table valide ; `driver` est statique.
     unsafe {

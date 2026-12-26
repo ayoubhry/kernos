@@ -13,7 +13,7 @@ use crate::theme::{self, palette};
 pub const HEIGHT: f32 = 36.0;
 const BUTTON_WIDTH: f32 = 48.0;
 
-pub fn show(ui: &mut Ui) {
+pub fn show(ui: &mut Ui, title: &str) {
     let colors = palette(ui.ctx());
     let ctx = ui.ctx().clone();
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -29,10 +29,13 @@ pub fn show(ui: &mut Ui) {
 
     let logo = Rect::from_center_size(pos2(bar.left() + 30.0, bar.center().y), Vec2::splat(25.0));
     icons::logo().paint_at(ui, logo);
-    ui.painter().text(
-        pos2(bar.left() + 51.0, bar.center().y),
+    // Un nom de VM trop long s'arrête avant les boutons.
+    let start = bar.left() + 51.0;
+    let space = Rect::from_x_y_ranges(start..=bar.right() - 3.0 * BUTTON_WIDTH, bar.y_range());
+    ui.painter_at(space).text(
+        pos2(start, bar.center().y),
         Align2::LEFT_CENTER,
-        "Kernos",
+        title,
         theme::strong(15.5),
         colors.text,
     );
@@ -91,37 +94,73 @@ pub fn show(ui: &mut Ui) {
 #[cfg(windows)]
 pub fn install(window: &impl raw_window_handle::HasWindowHandle) {
     use raw_window_handle::RawWindowHandle;
-    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    };
 
     let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) else {
         return;
     };
-    let hwnd = handle.hwnd.get() as *mut core::ffi::c_void;
-    let flags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
-    // SAFETY: la fenêtre existe et appartient à ce thread ; `frame` ne garde
-    // aucune donnée, et Windows l'oublie avec la fenêtre.
-    unsafe {
-        if SetWindowSubclass(hwnd, Some(native::frame), 1, 0) != 0 {
-            SetWindowPos(hwnd, core::ptr::null_mut(), 0, 0, 0, 0, flags);
-        }
-    }
+    // SAFETY: la fenêtre existe et appartient à ce thread.
+    unsafe { native::install(handle.hwnd.get() as *mut core::ffi::c_void) };
+}
+
+/// Fait de même pour les fenêtres ouvertes depuis, qu'`egui` ne donne pas.
+#[cfg(windows)]
+pub fn install_on_new_windows() {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
+
+    // SAFETY: `visit` ne reçoit que des fenêtres de ce thread, qui existent.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(native::visit), 0) };
 }
 
 #[cfg(not(windows))]
 pub fn install<T>(_: &T) {}
 
+#[cfg(not(windows))]
+pub fn install_on_new_windows() {}
+
 #[cfg(windows)]
 mod native {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-    use windows_sys::Win32::UI::Shell::DefSubclassProc;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS,
-        SM_CXPADDEDBORDER, SM_CYSIZEFRAME, WM_NCCALCSIZE, WM_NCHITTEST,
+        GCW_ATOM, GetClassLongW, GetWindowRect, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed,
+        NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_NCCALCSIZE, WM_NCHITTEST,
     };
+    use windows_sys::core::BOOL;
+
+    /// Classe de la fenêtre principale, que les autres partagent.
+    static CLASS: AtomicU32 = AtomicU32::new(0);
+
+    /// # Safety
+    ///
+    /// La fenêtre doit exister et appartenir à ce thread.
+    pub unsafe fn install(hwnd: HWND) {
+        let flags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+        // SAFETY: garanti par l'appelant ; `frame` ne garde aucune donnée, et
+        // Windows l'oublie avec la fenêtre.
+        unsafe {
+            CLASS.store(GetClassLongW(hwnd, GCW_ATOM), Ordering::Relaxed);
+            if SetWindowSubclass(hwnd, Some(frame), 1, 0) != 0 {
+                SetWindowPos(hwnd, core::ptr::null_mut(), 0, 0, 0, 0, flags);
+            }
+        }
+    }
+
+    pub unsafe extern "system" fn visit(hwnd: HWND, _: LPARAM) -> BOOL {
+        // SAFETY: Windows donne une fenêtre valide de ce thread.
+        unsafe {
+            // Sans effet sur une fenêtre déjà traitée. `GetWindowSubclass` le dirait,
+            // mais elle manque à la version de comctl32 chargée sans manifeste.
+            if GetClassLongW(hwnd, GCW_ATOM) == CLASS.load(Ordering::Relaxed) {
+                install(hwnd);
+            }
+        }
+        1
+    }
 
     /// Épaisseur du bord qui sert à redimensionner, en pixels.
     fn border(hwnd: HWND) -> i32 {

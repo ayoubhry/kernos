@@ -3,10 +3,11 @@
 use eframe::egui::{self, Align, Context, Frame, Id, Layout, Modal, RichText, TextEdit, Ui, vec2};
 
 use crate::app::Action;
-use crate::library::{Library, Machine, NewMachine, RESOLUTIONS};
+use crate::library::{Config, Library, Machine, NetworkForm, Networks, NewMachine, RESOLUTIONS};
 use crate::machine_view::resolution_text;
+use crate::network_view::{cards_dialog, cards_text, link_choice, network_dialog};
 use crate::theme::{self, danger_button, palette, primary_button};
-use crate::widgets::{field_label, iso_row, memory_slider, size_slider};
+use crate::widgets::{field_label, host_cpus, iso_text, pick_row, resource_sliders, size_slider};
 
 const DISK_RANGE: std::ops::RangeInclusive<u64> = 1024..=131_072;
 
@@ -16,6 +17,21 @@ pub enum Dialog {
     Settings(usize),
     Stop(usize),
     Delete(usize),
+    RestoreSnapshot {
+        index: usize,
+        snapshot: usize,
+    },
+    DeleteSnapshot {
+        index: usize,
+        snapshot: usize,
+    },
+    /// Cartes réseau d'une VM.
+    Cards(usize),
+    Network(NetworkForm),
+    /// Numéro du réseau.
+    DeleteNetwork(u32),
+    /// Nom du labo réseau ouvert.
+    DeleteLab(String),
     Quit,
 }
 
@@ -51,12 +67,13 @@ impl Creation {
 
     fn suggest_size(&mut self) {
         // Un bureau demande bien plus qu'Alpine en console, et Windows plus encore.
-        let (memory_mib, disk_mib) = match (self.from_iso, self.machine.windows) {
-            (false, _) => (512, 4096),
-            (true, false) => (2048, 20480),
-            (true, true) => (4096, 65536),
+        let (memory_mib, cpus, disk_mib) = match (self.from_iso, self.machine.windows) {
+            (false, _) => (512, 1, 4096),
+            (true, false) => (2048, 2, 20480),
+            (true, true) => (4096, 2, 65536),
         };
         self.machine.memory_mib = memory_mib;
+        self.machine.cpus = host_cpus().min(cpus);
         self.machine.disk_mib = disk_mib;
     }
 }
@@ -66,7 +83,8 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, library: &mut Library) -> Option
     let response = Modal::new(Id::unique("dialogue"))
         .frame(frame)
         .show(ctx, |ui| {
-            ui.set_width(420.0);
+            let wide = matches!(dialog, Dialog::Cards(_) | Dialog::Network(_));
+            ui.set_width(if wide { 480.0 } else { 420.0 });
             content(ui, dialog, library)
         });
     let close = response.should_close();
@@ -77,9 +95,32 @@ fn content(ui: &mut Ui, dialog: &mut Dialog, library: &mut Library) -> Option<Ac
     match dialog {
         Dialog::New(new) => {
             let download = !library.files.are_present(new.from_iso);
-            creation_form(ui, new, download)
+            creation_form(ui, new, download, &library.networks)
         }
-        Dialog::Settings(index) => settings(ui, &mut library.machines[*index], *index),
+        Dialog::Settings(index) => {
+            let machine = &mut library.machines[*index];
+            settings(ui, machine, *index, &library.networks)
+        }
+        Dialog::Cards(index) => cards_dialog(ui, &mut library.machines[*index], &library.networks),
+        Dialog::Network(form) => network_dialog(ui, form, &library.networks),
+        Dialog::DeleteNetwork(id) => {
+            let name = library.networks.get(*id).map_or("", |n| n.name.as_str());
+            confirmation(
+                ui,
+                &format!("Supprimer le réseau « {name} » ?"),
+                "Les cartes des VM qui y sont reliées seront débranchées. Les VM elles-mêmes ne \
+                 changent pas.",
+                "Supprimer",
+                Action::DeleteNetwork(*id),
+            )
+        }
+        Dialog::DeleteLab(name) => confirmation(
+            ui,
+            &format!("Supprimer le labo « {name} » ?"),
+            "Ses appareils et leurs réglages seront effacés définitivement.",
+            "Supprimer",
+            Action::DeleteLab,
+        ),
         Dialog::Stop(index) => {
             let config = &library.machines[*index].config;
             let proper = match config.uefi {
@@ -100,9 +141,43 @@ fn content(ui: &mut Ui, dialog: &mut Dialog, library: &mut Library) -> Option<Ac
         Dialog::Delete(index) => confirmation(
             ui,
             &format!("Supprimer « {} » ?", library.machines[*index].config.name),
-            "Son disque et tous les fichiers qu'il contient seront effacés définitivement.",
+            "Son disque, ses instantanés et tous les fichiers qu'ils contiennent seront effacés \
+             définitivement.",
             "Supprimer",
             Action::Delete(*index),
+        ),
+        Dialog::RestoreSnapshot { index, snapshot } => {
+            let (index, snapshot) = (*index, *snapshot);
+            let name = &library.machines[index].config.snapshots[snapshot].name;
+            confirmation(
+                ui,
+                &format!("Revenir à « {name} » ?"),
+                "Tout ce qui a changé sur le disque depuis cet instantané sera perdu, sauf ce que \
+                 garde un autre instantané. Pour conserver l'état actuel, prenez-en d'abord un \
+                 instantané.",
+                "Revenir à cet instantané",
+                Action::RestoreSnapshot { index, snapshot },
+            )
+        }
+        Dialog::DeleteSnapshot { index, snapshot } => {
+            let (index, snapshot) = (*index, *snapshot);
+            let name = &library.machines[index].config.snapshots[snapshot].name;
+            confirmation(
+                ui,
+                &format!("Supprimer l'instantané « {name} » ?"),
+                "Vous ne pourrez plus y revenir. L'état actuel de la VM et ses autres instantanés ne \
+                 changent pas.",
+                "Supprimer",
+                Action::DeleteSnapshot { index, snapshot },
+            )
+        }
+        Dialog::Quit if library.is_only_tidying() => confirmation(
+            ui,
+            "Kernos range un disque",
+            "Il libère la place d'un ancien instantané. Quitter maintenant est sans danger pour la \
+             VM : le rangement reprendra au prochain instantané.",
+            "Quitter quand même",
+            Action::Quit,
         ),
         Dialog::Quit => {
             let title = match library.active_count() {
@@ -121,7 +196,12 @@ fn content(ui: &mut Ui, dialog: &mut Dialog, library: &mut Library) -> Option<Ac
     }
 }
 
-fn settings(ui: &mut Ui, machine: &mut Machine, index: usize) -> Option<Action> {
+fn settings(
+    ui: &mut Ui,
+    machine: &mut Machine,
+    index: usize,
+    networks: &Networks,
+) -> Option<Action> {
     let colors = palette(ui.ctx());
     let active = machine.is_active();
     ui.heading("Configuration");
@@ -135,12 +215,16 @@ fn settings(ui: &mut Ui, machine: &mut Machine, index: usize) -> Option<Action> 
         field_label(ui, "Nom");
         let edit = TextEdit::singleline(&mut config.name).desired_width(f32::INFINITY);
         changed |= ui.add(edit).changed();
-        field_label(ui, "Mémoire vive");
-        changed |= memory_slider(ui, &mut config.memory_mib);
-        field_label(ui, "Réseau");
-        changed |= ui
-            .checkbox(&mut config.network, "Accès à Internet et au réseau local")
-            .changed();
+        changed |= resource_sliders(ui, &mut config.memory_mib, &mut config.cpus);
+        field_label(ui, "Cartes réseau");
+        if pick_row(ui, &cards_text(&config.cards, networks), |_| {}) {
+            action = Some(Action::Show(Dialog::Cards(index)));
+        }
+        let (share_changed, pick) = shared_folder(ui, config);
+        changed |= share_changed;
+        if pick {
+            action = Some(Action::PickShare);
+        }
         let Some(uefi) = &mut config.uefi else { return };
         field_label(ui, "Résolution de l'écran");
         egui::ComboBox::from_id_salt("resolution")
@@ -155,8 +239,8 @@ fn settings(ui: &mut Ui, machine: &mut Machine, index: usize) -> Option<Action> 
             });
         field_label(ui, "ISO insérée");
         let mut eject = false;
-        if iso_row(ui, uefi.iso.as_deref(), |ui| {
-            eject = ui.button("Éjecter").clicked();
+        if pick_row(ui, &iso_text(uefi.iso.as_deref()), |ui| {
+            eject = uefi.iso.is_some() && ui.button("Éjecter").clicked();
         }) {
             action = Some(Action::PickIso);
         }
@@ -183,7 +267,47 @@ fn settings(ui: &mut Ui, machine: &mut Machine, index: usize) -> Option<Action> 
     action
 }
 
-fn creation_form(ui: &mut Ui, form: &mut Creation, download: bool) -> Option<Action> {
+/// Dit si le réglage a changé, et s'il faut ouvrir le choix d'un dossier.
+fn shared_folder(ui: &mut Ui, config: &mut Config) -> (bool, bool) {
+    field_label(ui, "Dossier partagé avec la VM");
+    let mut remove = false;
+    let folder = config.share.as_ref().map(|share| share.folder.display());
+    let text = folder.map_or("Aucun".into(), |folder| folder.to_string());
+    let pick = pick_row(ui, &text, |ui| {
+        remove = config.share.is_some() && ui.button("Retirer").clicked();
+    });
+    let mut changed = remove;
+    if remove {
+        config.share = None;
+    }
+    if let Some(share) = &mut config.share {
+        let text = "Lecture seule : la VM ne peut rien y modifier";
+        changed |= ui.checkbox(&mut share.read_only, text).changed();
+        let colors = palette(ui.ctx());
+        let (help, color) = if !config.can_share() {
+            let help = "Inaccessible : il faut à la VM une carte réseau « Internet (NAT) ».";
+            (help, colors.danger)
+        } else if config.is_windows() {
+            let help = "À ouvrir dans l'Explorateur de la VM : \\\\10.0.2.2\\partage\nNom \
+                        d'utilisateur et mot de passe : kernos";
+            (help, colors.muted)
+        } else if config.uefi.is_some() {
+            let help = "À taper dans la VM, en administrateur : mount -t virtiofs partage /mnt";
+            (help, colors.muted)
+        } else {
+            ("Dans la VM, il apparaît dans /mnt/partage.", colors.muted)
+        };
+        ui.label(RichText::new(help).small().color(color));
+    }
+    (changed, pick)
+}
+
+fn creation_form(
+    ui: &mut Ui,
+    form: &mut Creation,
+    download: bool,
+    networks: &Networks,
+) -> Option<Action> {
     let colors = palette(ui.ctx());
     let mut action = None;
     ui.heading("Nouvelle VM");
@@ -201,7 +325,7 @@ fn creation_form(ui: &mut Ui, form: &mut Creation, download: bool) -> Option<Act
         }
     }
     if form.from_iso {
-        if iso_row(ui, form.machine.iso.as_deref(), |_| {}) {
+        if pick_row(ui, &iso_text(form.machine.iso.as_deref()), |_| {}) {
             action = Some(Action::PickIso);
         }
         let mut windows = form.machine.windows;
@@ -225,8 +349,7 @@ fn creation_form(ui: &mut Ui, form: &mut Creation, download: bool) -> Option<Act
     ui.label(RichText::new(note).small().color(colors.muted));
     let new = &mut form.machine;
 
-    field_label(ui, "Mémoire vive");
-    memory_slider(ui, &mut new.memory_mib);
+    resource_sliders(ui, &mut new.memory_mib, &mut new.cpus);
     field_label(ui, "Taille maximale du disque");
     size_slider(ui, &mut new.disk_mib, DISK_RANGE, 1024.0);
     ui.label(
@@ -235,7 +358,7 @@ fn creation_form(ui: &mut Ui, form: &mut Creation, download: bool) -> Option<Act
             .color(colors.muted),
     );
     field_label(ui, "Réseau");
-    ui.checkbox(&mut new.network, "Accès à Internet et au réseau local");
+    link_choice(ui, "reseau", &mut new.network, None, networks);
 
     ui.add_space(16.0);
     let valid = !new.name.trim().is_empty() && (new.iso.is_some() || !form.from_iso);
@@ -275,7 +398,7 @@ fn confirmation(
 
 /// Boutons d'une fenêtre : `Some(true)` pour l'action, `Some(false)` pour
 /// « Annuler ».
-fn buttons(ui: &mut Ui, action: impl FnOnce(&mut Ui) -> bool) -> Option<bool> {
+pub fn buttons(ui: &mut Ui, action: impl FnOnce(&mut Ui) -> bool) -> Option<bool> {
     // Hauteur imposée : sinon la rangée prend toute celle de la fenêtre.
     let size = vec2(ui.available_width(), 36.0);
     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {

@@ -6,29 +6,45 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod chart;
 mod dialogs;
 mod icons;
+mod journal;
 mod keyboard;
+mod lab;
 mod library;
 mod machine_view;
+mod monitor;
+mod network_view;
 mod pages;
 mod picker;
 mod screen;
 mod session;
+mod snapshot_view;
 mod terminal;
 mod theme;
 mod titlebar;
+mod usage_view;
 mod widgets;
+mod window;
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use eframe::egui::ViewportBuilder;
 
-/// Les VM et les scripts sont rangés dans le dossier du projet, tant que le
-/// logiciel n'a pas d'installateur.
-const PROJECT_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+/// Dossiers des données et des scripts. L'installateur range les scripts à côté du
+/// programme ; sans eux, on travaille dans le dossier du projet.
+fn folders() -> anyhow::Result<(PathBuf, PathBuf)> {
+    let scripts = std::env::current_exe()?.with_file_name("scripts");
+    if scripts.is_dir() {
+        let home = std::env::home_dir().context("dossier de l'utilisateur introuvable")?;
+        return Ok((home.join("Kernos"), scripts));
+    }
+    let project = std::path::absolute(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))?;
+    Ok((project.join("images"), project.join("scripts")))
+}
 
 fn main() -> anyhow::Result<ExitCode> {
     if std::env::args_os().len() > 1 {
@@ -43,13 +59,13 @@ fn main() -> anyhow::Result<ExitCode> {
             .with_min_inner_size([980.0, 720.0]),
         ..Default::default()
     };
-    let root = std::path::absolute(Path::new(PROJECT_ROOT))?;
+    let (data, scripts) = folders()?;
     eframe::run_native(
         "Kernos",
         options,
         Box::new(move |cc| {
             titlebar::install(cc);
-            Ok(Box::new(app::App::new(&cc.egui_ctx, &root)))
+            Ok(Box::new(app::App::new(&cc.egui_ctx, &data, &scripts)))
         }),
     )
     .map_err(|e| anyhow!("ouverture de la fenêtre impossible : {e}"))?;

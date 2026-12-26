@@ -12,7 +12,8 @@ workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
-eframe = "0.38.1"
+# Direct3D 12 suffit sous Windows : les autres moteurs graphiques doublent la taille.
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "links", "system_fonts", "wgpu_no_default_features"] }
 egui_extras = { version = "0.38.1", default-features = false, features = ["svg"] }
 raw-window-handle = "0.6.2"
 rfd = "0.18.0"
@@ -21,10 +22,12 @@ toml = "1.2.3"
 vmm-cli.workspace = true
 vmm-core.workspace = true
 vmm-hypervisor.workspace = true
+vmm-lab.workspace = true
 vt100 = "0.18.1"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["dx12", "parking_lot", "std", "wgsl"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 winresource = "0.1"

@@ -1,54 +1,110 @@
-//! Volet de la VM choisie : aperçu et fiche, ou écran ou console en grand.
-
-use std::sync::Arc;
+//! Volet de la VM choisie : aperçu et fiche.
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CursorIcon, FontId, Frame, Layout, Margin, Panel, ProgressBar,
-    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, vec2,
+    self, Align, Align2, Color32, CursorIcon, FontId, Frame, Layout, Margin, ProgressBar, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, vec2,
 };
 
 use crate::app::Action;
 use crate::icons::Icon;
-use crate::library::{Machine, Status};
-use crate::screen::Screen;
+use crate::library::{Machine, Networks, Share, Status};
+use crate::network_view::card_text;
 use crate::terminal::BACKGROUND;
 use crate::theme::{self, palette, primary_button};
-use crate::widgets::{card, iso_text, property, size_text, strip, text_row, title_row};
+use crate::widgets::{card, iso_text, property, size_text, strip, title_row, tool_button};
 
 const SCREEN_RATIO: f32 = 16.0 / 9.0;
 /// Place laissée sous l'aperçu pour que la fiche tienne sans défiler.
-const DETAILS_HEIGHT: f32 = 400.0;
-/// Celle d'une VM créée depuis une ISO a une ligne de plus.
-const UEFI_DETAILS_HEIGHT: f32 = 423.0;
+const DETAILS_HEIGHT: f32 = 398.0;
+/// Hauteur d'une ligne qui n'existe pas pour toutes les VM.
+const DETAILS_ROW: f32 = 23.0;
 /// Bord clair autour de l'écran, dans l'aperçu.
 const BEZEL: f32 = 6.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum View {
-    Overview,
-    Screen,
-    /// Port série.
-    Console,
+pub enum Tab {
+    Details,
+    Snapshots,
+    Usage,
+    Journal,
 }
 
-impl View {
-    /// Vue où l'on se sert de cette VM.
-    pub fn main(machine: &Machine) -> Self {
-        match machine.config.uefi {
-            Some(_) => Self::Screen,
-            None => Self::Console,
+/// Onglets de la VM choisie. Renvoie celui qui vient d'être choisi.
+pub fn tab_bar(ui: &mut Ui, current: Tab) -> Option<Tab> {
+    let colors = palette(ui.ctx());
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().button_padding.x = 10.0;
+        for (tab, icon, name) in [
+            (Tab::Details, Icon::Info, "Détails"),
+            (Tab::Snapshots, Icon::Snapshot, "Instantanés"),
+            (Tab::Usage, Icon::Usage, "Ressources"),
+            (Tab::Journal, Icon::Journal, "Journal"),
+        ] {
+            let selected = tab == current;
+            let color = if selected {
+                colors.accent
+            } else {
+                colors.muted
+            };
+            let response = tool_button(ui, icon, color, name, true);
+            response
+                .widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, name));
+            if selected {
+                let rect = response.rect;
+                let line = Stroke::new(2.0, colors.accent);
+                ui.painter().hline(rect.x_range(), rect.bottom(), line);
+            }
+            if response.clicked() {
+                chosen = Some(tab);
+            }
         }
-    }
+    });
+    ui.add_space(4.0);
+    chosen
+}
 
-    /// Cette vue, ou l'aperçu si la VM n'a rien à y montrer.
-    pub fn available(self, machine: &Machine) -> Self {
-        let shown = match self {
-            Self::Overview => true,
-            Self::Screen => machine.screen.is_some(),
-            Self::Console => machine.terminal.is_some(),
-        };
-        if shown { self } else { Self::Overview }
+/// Onglet « Journal » : le plus récent en bas.
+pub fn journal(ui: &mut Ui, machine: &mut Machine) {
+    let colors = palette(ui.ctx());
+    let journal = machine.journal.clone();
+    let is_empty = journal.with_lines(<[String]>::is_empty);
+    ui.horizontal(|ui| {
+        let text = "Ce qui est arrivé à cette VM, vu depuis Kernos.";
+        ui.label(RichText::new(text).color(colors.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_enabled_ui(!is_empty, |ui| {
+                if ui.button("Ouvrir le dossier").clicked()
+                    && let Err(error) = Machine::reveal(journal.path())
+                {
+                    machine.error = Some(error);
+                }
+                if ui.button("Copier").clicked() {
+                    ui.ctx()
+                        .copy_text(journal.with_lines(|lines| lines.join("\n")));
+                }
+            });
+        });
+    });
+    if is_empty {
+        ui.label("Rien pour l'instant.");
+        return;
     }
+    card(ui, |ui| {
+        let row = ui.text_style_height(&egui::TextStyle::Monospace);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        journal.with_lines(|lines| {
+            ScrollArea::both()
+                .auto_shrink(false)
+                .stick_to_bottom(true)
+                .show_rows(ui, row, lines.len(), |ui, rows| {
+                    for line in &lines[rows] {
+                        let text = RichText::new(line).monospace();
+                        ui.add(egui::Label::new(text).extend());
+                    }
+                });
+        });
+    });
 }
 
 /// Plus grand écran 16:9 qui tient dans cet espace.
@@ -57,25 +113,25 @@ fn screen_size(available: Vec2) -> Vec2 {
     vec2(width, width / SCREEN_RATIO)
 }
 
-pub fn overview(ui: &mut Ui, machine: &mut Machine) -> Option<Action> {
-    let mut action = None;
-    if preview(ui, machine) {
-        action = Some(Action::Open(View::main(machine)));
-    }
+pub fn overview(
+    ui: &mut Ui,
+    machine: &mut Machine,
+    index: usize,
+    networks: &Networks,
+) -> Option<Action> {
+    let action = preview(ui, machine).then_some(Action::Open(index));
     ui.add_space(4.0);
-    ScrollArea::vertical().show(ui, |ui| details(ui, machine));
+    ScrollArea::vertical().show(ui, |ui| details(ui, machine, networks));
     action
 }
 
-/// Renvoie vrai si l'utilisateur veut ouvrir l'écran ou la console.
+/// Renvoie vrai si l'utilisateur veut ouvrir la fenêtre de la VM.
 fn preview(ui: &mut Ui, machine: &Machine) -> bool {
     let colors = palette(ui.ctx());
     let status = machine.status();
-    let main = View::main(machine);
-    let details = match main {
-        View::Screen => UEFI_DETAILS_HEIGHT,
-        _ => DETAILS_HEIGHT,
-    };
+    let more_cards = machine.config.cards.len().saturating_sub(1);
+    let rows = usize::from(machine.config.uefi.is_some()) + more_cards;
+    let details = DETAILS_HEIGHT + rows as f32 * DETAILS_ROW;
     let height = (ui.available_height() - details).clamp(170.0, 520.0);
     Frame::NONE
         .fill(colors.card)
@@ -97,14 +153,11 @@ fn preview(ui: &mut Ui, machine: &Machine) -> bool {
             );
             paint_screen(ui, machine, screen);
             install_progress(ui, machine, status);
-            main.available(machine) != View::Overview
+            machine.has_display()
                 && ui
                     .interact(screen, ui.scope_id().with("ecran"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(match main {
-                        View::Screen => "Ouvrir l'écran",
-                        _ => "Ouvrir la console",
-                    })
+                    .on_hover_text("Ouvrir la fenêtre de la VM")
                     .clicked()
         })
         .inner
@@ -157,16 +210,17 @@ fn install_progress(ui: &mut Ui, machine: &Machine, status: Status) {
     );
 }
 
-fn details(ui: &mut Ui, machine: &mut Machine) {
-    let colors = palette(ui.ctx());
+fn share_text(share: Option<&Share>) -> String {
+    match share {
+        Some(share) if share.read_only => format!("Lecture seule, {}", share.folder.display()),
+        Some(share) => share.folder.display().to_string(),
+        None => "Aucun".into(),
+    }
+}
+
+fn details(ui: &mut Ui, machine: &mut Machine, networks: &Networks) {
     card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
-        text_row(ui, |ui| {
-            ui.add_space(8.0);
-            title_row(ui, Icon::Info, colors.accent, "Détails");
-        });
-        ui.add_space(2.0);
-
         strip(ui, Icon::Info, "Général");
         property(ui, "Nom", &machine.config.name);
         if let Some(uefi) = &machine.config.uefi {
@@ -184,7 +238,7 @@ fn details(ui: &mut Ui, machine: &mut Machine) {
         strip(ui, Icon::Settings, "Système");
         let memory = size_text(machine.config.memory_mib << 20);
         property(ui, "Mémoire vive", &memory);
-        property(ui, "Processeurs", "1");
+        property(ui, "Processeurs", &machine.config.cpus.to_string());
         if let Some(uefi) = &machine.config.uefi {
             property(ui, "Écran", &resolution_text(uefi.resolution));
         }
@@ -200,21 +254,29 @@ fn details(ui: &mut Ui, machine: &mut Machine) {
         if machine.config.uefi.is_some() {
             property(ui, "ISO insérée", &iso_text(machine.iso()));
         }
+        let share = share_text(machine.config.share.as_ref());
+        property(ui, "Dossier partagé", &share);
 
         strip(ui, Icon::Network, "Réseau");
-        let network = if machine.config.network {
-            "NAT"
-        } else {
-            "Aucun"
-        };
-        property(ui, "Mode réseau", network);
+        let cards = &machine.config.cards;
+        if cards.is_empty() {
+            property(ui, "Carte", "Aucune");
+        }
+        for (index, card) in cards.iter().enumerate() {
+            let name = match cards.len() {
+                1 => "Carte".into(),
+                _ => format!("Carte {}", index + 1),
+            };
+            property(ui, &name, &card_text(card, networks));
+        }
         ui.add_space(2.0);
     });
 }
 
-/// Proposé quand la VM veut redémarrer alors que son ISO est insérée.
-pub fn restart_prompt(ui: &mut Ui, index: usize) -> Option<Action> {
-    let mut action = None;
+/// Proposé quand la VM veut redémarrer alors que son ISO est insérée. Répond s'il
+/// faut l'éjecter.
+pub fn restart_prompt(ui: &mut Ui) -> Option<bool> {
+    let mut eject = None;
     card(ui, |ui| {
         ui.label(RichText::new("La VM demande à redémarrer").font(theme::strong(15.0)));
         ui.label(
@@ -222,138 +284,22 @@ pub fn restart_prompt(ui: &mut Ui, index: usize) -> Option<Action> {
              l'ISO démarrera de nouveau.",
         );
         ui.horizontal(|ui| {
-            let eject = primary_button(ui.ctx(), "Éjecter l'ISO et redémarrer");
-            if ui.add(eject).clicked() {
-                action = Some(Action::Restart { index, eject: true });
+            let button = primary_button(ui.ctx(), "Éjecter l'ISO et redémarrer");
+            if ui.add(button).clicked() {
+                eject = Some(true);
             }
             let keep = egui::Button::new("Redémarrer sur l'ISO").min_size(vec2(0.0, 36.0));
             if ui.add(keep).clicked() {
-                action = Some(Action::Restart {
-                    index,
-                    eject: false,
-                });
+                eject = Some(false);
             }
         });
     });
     ui.add_space(4.0);
-    action
-}
-
-/// Écran en grand. Renvoie aussi l'écran qui doit recevoir le clavier.
-pub fn screen(
-    ui: &mut Ui,
-    machine: &Machine,
-    take_focus: bool,
-) -> (Option<Action>, Option<Arc<Screen>>) {
-    let colors = palette(ui.ctx());
-    let Some(screen) = &machine.screen else {
-        return (Some(Action::Open(View::Overview)), None);
-    };
-    let running = machine.status() == Status::Running;
-    let id = ui.scope_id().with("ecran");
-    let focused = running && ui.memory(|m| m.has_focus(id));
-    let windows = machine
-        .config
-        .uefi
-        .as_ref()
-        .is_some_and(|uefi| uefi.windows);
-    let mut take_focus = take_focus;
-    let mut action = None;
-    ui.horizontal(|ui| {
-        ui.add(Icon::Machines.image(18.0, colors.text));
-        ui.label(RichText::new(&machine.config.name).font(theme::strong(14.5)));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Revenir à l'aperçu").clicked() {
-                action = Some(Action::Open(View::Overview));
-            }
-            if ui.button("Console série").clicked() {
-                action = Some(Action::Open(View::Console));
-            }
-            if running && windows && ui.button("Ctrl+Alt+Suppr").clicked() {
-                screen.ctrl_alt_delete();
-                take_focus = true;
-            }
-            let help = match (running, focused) {
-                (false, _) => "Dernière image de la VM.",
-                (true, true) => "La VM a le clavier. Cliquez hors de son écran pour le reprendre.",
-                (true, false) => "Cliquez dans l'écran pour donner le clavier à la VM.",
-            };
-            let help = RichText::new(help).small().color(colors.muted);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add_space(12.0);
-                ui.add(egui::Label::new(help).truncate());
-            });
-        });
-    });
-    let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-    let image = screen.paint(ui, area, 4.0);
-    if !running {
-        return (action, None);
-    }
-    let response = ui.interact(image, id, Sense::click_and_drag());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, "Écran de la VM"));
-    // Une tape de pavé tactile peut commencer et finir dans la même image.
-    if take_focus || response.is_pointer_button_down_on() || response.clicked() {
-        response.request_focus();
-    }
-    screen.interact(ui, &response, image);
-    (action, response.has_focus().then(|| screen.clone()))
+    eject
 }
 
 pub fn resolution_text((width, height): (u32, u32)) -> String {
     format!("{width} × {height}")
-}
-
-/// Console en grand, à la place de l'aperçu et de la fiche.
-pub fn console(ui: &mut Ui, machine: &Machine, take_focus: bool) -> Option<Action> {
-    let colors = palette(ui.ctx());
-    let mut action = None;
-    ui.horizontal(|ui| {
-        title_row(ui, Icon::Console, colors.text, "Console");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Revenir à l'aperçu").clicked() {
-                action = Some(Action::Open(View::Overview));
-            }
-            if machine.screen.is_some() && ui.button("Écran").clicked() {
-                action = Some(Action::Open(View::Screen));
-            }
-        });
-    });
-    let Some(terminal) = &machine.terminal else {
-        return Some(Action::Open(View::Overview));
-    };
-    let running = machine.status() == Status::Running;
-    let mut terminal = terminal.lock().unwrap();
-    Panel::bottom("aide_console")
-        .frame(Frame::NONE)
-        .show_separator_line(false)
-        .show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Copier l'écran").clicked() {
-                        ui.ctx().copy_text(terminal.text());
-                    }
-                    let help = if running && machine.screen.is_some() {
-                        "Port série de la VM : beaucoup de systèmes n'y affichent rien."
-                    } else if running {
-                        "« poweroff » éteint la VM. Ctrl+V colle, la molette remonte l'historique."
-                    } else {
-                        "Dernier affichage de la VM."
-                    };
-                    let help = RichText::new(help).small().color(colors.muted);
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(help).truncate());
-                    });
-                });
-            });
-        });
-    let input = terminal.show(ui, running, take_focus);
-    drop(terminal);
-    if !input.is_empty() {
-        machine.send(&input);
-    }
-    action
 }
 
 #[cfg(test)]

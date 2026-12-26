@@ -91,6 +91,22 @@ fn stops_an_endless_guest() {
 
 #[test]
 #[ignore = "nécessite un hyperviseur actif"]
+fn stops_every_cpu_at_any_moment() {
+    let _whp = exclusive();
+    let hypervisor = platform_hypervisor().expect("hyperviseur requis");
+    for delay in 0..20 {
+        let mut machine =
+            Machine::new_pc(hypervisor.as_ref(), 4, 16, Box::new(std::io::sink())).unwrap();
+        machine.load_real_mode(&[0xEB, 0xFE]).unwrap(); // jmp $
+        let running = machine.start().unwrap();
+        std::thread::sleep(Duration::from_millis(delay));
+        running.stop().unwrap();
+        assert_eq!(finish(running), StopReason::Stopped);
+    }
+}
+
+#[test]
+#[ignore = "nécessite un hyperviseur actif"]
 fn stopping_a_finished_guest_is_not_an_error() {
     let _whp = exclusive();
     let mut machine = machine(&SerialBuffer::default());
@@ -133,7 +149,7 @@ fn windows_machine_has_hyper_v_clocks_and_ignores_unknown_msrs() {
     let serial = SerialBuffer::default();
     let hypervisor = platform_hypervisor().expect("hyperviseur requis");
     let mut machine =
-        Machine::new_windows_pc(hypervisor.as_ref(), 16, Box::new(serial.clone())).unwrap();
+        Machine::new_windows_pc(hypervisor.as_ref(), 1, 16, Box::new(serial.clone())).unwrap();
     #[rustfmt::skip]
     let program = [
         0x66, 0xB9, 0x22, 0x00, 0x00, 0x40, // mov ecx, 0x40000022 (fréquence du TSC)

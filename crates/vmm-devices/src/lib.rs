@@ -11,6 +11,8 @@ mod power;
 mod rtc;
 mod sata;
 mod serial;
+pub mod share;
+mod traffic;
 mod usb;
 mod virtio;
 
@@ -27,8 +29,12 @@ pub use power::{KeyboardReset, PowerControl, PowerEvent};
 pub use rtc::Rtc;
 pub use sata::{Sata, SataDrive};
 pub use serial::{IrqLine, SerialPort};
+pub use share::SharedFolder;
+pub use traffic::{Metered, Traffic};
 pub use usb::Usb;
-pub use virtio::{Block, Input, MAX_FRAME_LEN, Net, NetBackend, VirtioDevice, VirtioPci};
+pub use virtio::{
+    Block, Fs, Input, MAX_FRAME_LEN, Net, NetBackend, SHARE_TAG, VirtioDevice, VirtioPci,
+};
 
 /// Périphérique accessible par ports d'E/S ou par MMIO.
 ///
@@ -46,5 +52,16 @@ impl<T: BusDevice> BusDevice for Arc<Mutex<T>> {
 
     fn write(&mut self, offset: u64, data: &[u8]) {
         self.lock().unwrap().write(offset, data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Dossier de travail des tests, dans celui du projet.
+    pub fn temp_dir() -> std::path::PathBuf {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp");
+        let dir = std::path::absolute(dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

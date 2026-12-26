@@ -3,18 +3,11 @@
 use eframe::egui::{Align, Color32, Label, Layout, ProgressBar, RichText, ScrollArea, Ui};
 
 use crate::icons::Icon;
-use crate::library::Library;
+use crate::library::{Library, Machine};
 use crate::theme::{self, palette};
-use crate::widgets::{card, dot, property, size_text, strip};
+use crate::widgets::{card, dot, size_text};
 
-/// Adresses fixées par le NAT de `vmm-net`.
-const ADDRESSES: [(&str, &str); 3] = [
-    ("Adresse de la VM", "10.0.2.15"),
-    ("Passerelle", "10.0.2.2"),
-    ("Serveur DNS", "10.0.2.3"),
-];
-
-fn page(ui: &mut Ui, title: &str, text: &str, content: impl FnOnce(&mut Ui)) {
+pub fn page(ui: &mut Ui, title: &str, text: &str, content: impl FnOnce(&mut Ui)) {
     ScrollArea::vertical().show(ui, |ui| {
         ui.heading(title);
         ui.label(RichText::new(text).color(palette(ui.ctx()).muted));
@@ -84,43 +77,6 @@ pub fn components(ui: &mut Ui, library: &Library, hypervisor: &Result<&'static s
     );
 }
 
-pub fn network(ui: &mut Ui, library: &mut Library) {
-    let muted = palette(ui.ctx()).muted;
-    let text = "Chaque VM a son propre réseau privé (NAT) : elle atteint Internet et le réseau \
-                local à travers ce PC, mais rien ne peut s'y connecter de l'extérieur.";
-    page(ui, "Réseau", text, |ui| {
-        card(ui, |ui| {
-            strip(ui, Icon::Network, "Adresses, identiques dans chaque VM");
-            for (name, value) in ADDRESSES {
-                property(ui, name, value);
-            }
-        });
-        ui.add_space(4.0);
-        card(ui, |ui| {
-            strip(ui, Icon::Machines, "Accès des VM");
-            if library.machines.is_empty() {
-                ui.label(RichText::new("Aucune VM pour l'instant.").color(muted));
-            }
-            for (index, machine) in library.machines.iter_mut().enumerate() {
-                let active = machine.is_active();
-                ui.push_id(index, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        ui.add_enabled_ui(!active, |ui| {
-                            let name = machine.config.name.clone();
-                            machine.unsaved |=
-                                ui.checkbox(&mut machine.config.network, name).changed();
-                        });
-                        if active {
-                            ui.label(RichText::new("à modifier VM éteinte").small().color(muted));
-                        }
-                    });
-                });
-            }
-        });
-    });
-}
-
 pub fn storage(ui: &mut Ui, library: &mut Library) {
     let colors = palette(ui.ctx());
     let text = "Le fichier d'un disque ne grossit qu'au fil des écritures de la VM.";
@@ -137,7 +93,7 @@ pub fn storage(ui: &mut Ui, library: &mut Library) {
                     ui.label(RichText::new(&machine.config.name).font(theme::strong(15.0)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Ouvrir le dossier").clicked()
-                            && let Err(error) = machine.reveal_disk()
+                            && let Err(error) = Machine::reveal(&disk)
                         {
                             machine.error = Some(error);
                         }

@@ -1,4 +1,4 @@
-//! Fenêtres de Windows pour choisir un fichier. Chacune a son thread : ouverte
+//! Fenêtres de Windows pour choisir un fichier ou un dossier. Chacune a son thread : ouverte
 //! depuis celui de l'interface, elle la figerait, écrans des VM compris.
 
 use std::path::PathBuf;
@@ -11,6 +11,7 @@ use crate::session::Repaint;
 pub enum Purpose {
     Iso,
     Import,
+    Share,
 }
 
 pub struct Picker {
@@ -28,17 +29,22 @@ impl Picker {
             Purpose::Import => dialog
                 .set_title("Importer une VM Kernos")
                 .add_filter("VM Kernos (vm.toml)", &["toml"]),
+            Purpose::Share => dialog.set_title("Choisir le dossier à partager"),
         };
         let (tx, answer) = channel();
         thread::spawn(move || {
+            let answer = match purpose {
+                Purpose::Share => dialog.pick_folder(),
+                Purpose::Iso | Purpose::Import => dialog.pick_file(),
+            };
             // Échoue si l'interface s'est fermée entre-temps.
-            let _ = tx.send(dialog.pick_file());
-            repaint();
+            let _ = tx.send(answer);
+            repaint.request();
         });
         Self { purpose, answer }
     }
 
-    /// `None` tant que la fenêtre est ouverte, puis le fichier s'il y en a un.
+    /// `None` tant que la fenêtre est ouverte, puis le choix s'il y en a un.
     pub fn poll(&self) -> Option<Option<PathBuf>> {
         match self.answer.try_recv() {
             Ok(file) => Some(file),

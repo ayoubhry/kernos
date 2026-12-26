@@ -24,7 +24,15 @@ pub fn capture(screen: Option<Arc<Screen>>) {
     }
 }
 
-/// Traite un message de la fenêtre ; vrai si l'interface ne doit pas le voir.
+/// Reprend le clavier à cet écran, s'il l'a.
+pub fn release(screen: &Arc<Screen>) {
+    let target = TARGET.lock().unwrap().clone();
+    if target.is_some_and(|target| Arc::ptr_eq(&target, screen)) {
+        capture(None);
+    }
+}
+
+/// Traite un message d'une fenêtre ; vrai si l'interface ne doit pas le voir.
 #[cfg(windows)]
 pub fn handle(
     message: u32,
@@ -51,7 +59,7 @@ pub fn handle(
     let scancode = (lparam >> 16) as u32 & 0xFF | if extended { 0xE000 } else { 0 };
     let code = vmm_cli::linux_key(scancode);
     match message {
-        // Alt+F4 ferme Kernos, qui demande confirmation.
+        // Alt+F4 ferme la fenêtre de la VM, qui demande confirmation.
         WM_SYSKEYDOWN if wparam == usize::from(VK_F4) => false,
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let fake = wparam == usize::from(VK_CONTROL) && !extended && alt_gr_follows();

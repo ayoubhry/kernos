@@ -16,6 +16,18 @@ pub enum Icon {
     Stop,
     Console,
     Info,
+    Snapshot,
+    Usage,
+    Journal,
+    Lab,
+    Vm,
+    Switch,
+    Router,
+    Server,
+    Cable,
+    Ping,
+    Undo,
+    Delete,
 }
 
 impl Icon {
@@ -33,6 +45,18 @@ impl Icon {
             Self::Stop => include_image!("../assets/arreter.svg"),
             Self::Console => include_image!("../assets/console.svg"),
             Self::Info => include_image!("../assets/details.svg"),
+            Self::Snapshot => include_image!("../assets/instantane.svg"),
+            Self::Usage => include_image!("../assets/ressources.svg"),
+            Self::Journal => include_image!("../assets/journal.svg"),
+            Self::Lab => include_image!("../assets/labo.svg"),
+            Self::Vm => include_image!("../assets/vm.svg"),
+            Self::Switch => include_image!("../assets/switch.svg"),
+            Self::Router => include_image!("../assets/routeur.svg"),
+            Self::Server => include_image!("../assets/serveur.svg"),
+            Self::Cable => include_image!("../assets/cable.svg"),
+            Self::Ping => include_image!("../assets/ping.svg"),
+            Self::Undo => include_image!("../assets/annuler.svg"),
+            Self::Delete => include_image!("../assets/supprimer.svg"),
         }
     }
 

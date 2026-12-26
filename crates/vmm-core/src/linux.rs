@@ -3,7 +3,7 @@
 use vm_memory::GuestMemoryMmap;
 
 use crate::acpi;
-use crate::machine::Error;
+use crate::machine::{Error, LinuxBoot};
 use crate::memory::{self, write};
 
 pub const BOOT_PARAMS_ADDR: u64 = 0x7000;
@@ -41,9 +41,12 @@ const E820_RAM: u32 = 1;
 /// Charge tout en RAM et renvoie l'adresse d'entrée du noyau.
 pub fn load(
     memory: &GuestMemoryMmap,
-    kernel: &[u8],
-    initrd: Option<&[u8]>,
-    cmdline: &str,
+    cpus: u32,
+    LinuxBoot {
+        kernel,
+        initrd,
+        cmdline,
+    }: LinuxBoot,
 ) -> Result<u64, Error> {
     let image = BzImage::parse(kernel)?;
     let low_ram_end = memory::low_ram_end(memory);
@@ -98,7 +101,7 @@ pub fn load(
         put(entry + 16, &E820_RAM.to_le_bytes());
     }
     write(memory, BOOT_PARAMS_ADDR, &params)?;
-    write(memory, acpi::RSDP_ADDR, &acpi::build_tables())?;
+    write(memory, acpi::RSDP_ADDR, &acpi::build_tables(cpus))?;
     Ok(KERNEL_ADDR + ENTRY_64_OFFSET)
 }
 
@@ -168,6 +171,14 @@ mod tests {
         k
     }
 
+    fn boot<'a>(kernel: &'a [u8], initrd: Option<&'a [u8]>, cmdline: &'a str) -> LinuxBoot<'a> {
+        LinuxBoot {
+            kernel,
+            initrd,
+            cmdline,
+        }
+    }
+
     fn read_u32(memory: &GuestMemoryMmap, addr: u64) -> u32 {
         memory.read_obj(GuestAddress(addr)).unwrap()
     }
@@ -175,7 +186,12 @@ mod tests {
     #[test]
     fn places_kernel_initrd_and_parameters() {
         let memory = memory::allocate(64).unwrap();
-        let entry = load(&memory, &kernel(), Some(&[0xAB; 5000]), "console=ttyS0").unwrap();
+        let entry = load(
+            &memory,
+            1,
+            boot(&kernel(), Some(&[0xAB; 5000]), "console=ttyS0"),
+        )
+        .unwrap();
         assert_eq!(entry, 0x10_0200);
         assert_eq!(read_u32(&memory, KERNEL_ADDR), 0xCCCC_CCCC);
 
@@ -191,16 +207,16 @@ mod tests {
     fn rejects_unusable_input() {
         let memory = memory::allocate(64).unwrap();
         assert!(matches!(
-            load(&memory, b"MZ", None, ""),
+            load(&memory, 1, boot(b"MZ", None, "")),
             Err(Error::InvalidKernel(_))
         ));
         assert!(matches!(
-            load(&memory, &kernel(), None, &"x".repeat(65)),
+            load(&memory, 1, boot(&kernel(), None, &"x".repeat(65))),
             Err(Error::InvalidCommandLine)
         ));
         let small = memory::allocate(16).unwrap();
         assert!(matches!(
-            load(&small, &kernel(), None, ""),
+            load(&small, 1, boot(&kernel(), None, "")),
             Err(Error::GuestImageTooLarge)
         ));
     }

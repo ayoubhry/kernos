@@ -1,20 +1,22 @@
-//! Écran d'une VM affiché par un autre programme (`boot --supervised --display`).
+//! VM pilotée par un autre programme (`boot --supervised`).
 //!
-//! Ce programme lit l'image directement dans la mémoire du processus de la VM.
-//! Il envoie clavier, souris et port série sur l'entrée standard ([`Input`]),
-//! et reçoit les [`Event`] sur la sortie d'erreur, une ligne chacun.
+//! Il reçoit les [`Event`] sur la sortie d'erreur, une ligne chacun. Avec
+//! `--display`, il lit l'image directement dans la mémoire du processus de la VM
+//! et envoie clavier, souris et port série sur l'entrée standard ([`Input`]).
 
 use std::fmt;
 use std::io::{self, Read};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use vmm_core::{Display, MachineControl, PointerButton};
+use vmm_core::{Display, MachineControl, PointerButton, Usage};
 
 /// Distingue un événement d'un message destiné à l'utilisateur.
 const EVENT_MARK: char = '\u{2}';
 
 const READY_POLL: Duration = Duration::from_millis(100);
+/// Intervalle entre deux [`Event::Usage`].
+pub const USAGE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -81,6 +83,14 @@ pub enum Event {
     /// Le système de la VM écoute, ou non, le clavier et la souris. Tant qu'il
     /// ne le fait pas, seul le port série reçoit les touches.
     InputReady(bool),
+    /// Ce que la VM a consommé depuis son démarrage.
+    Usage {
+        /// Instant de la mesure, depuis le démarrage.
+        at: Duration,
+        total: Usage,
+        /// Mémoire de l'hôte occupée en ce moment, en octets.
+        memory: u64,
+    },
 }
 
 impl fmt::Display for Event {
@@ -92,6 +102,16 @@ impl fmt::Display for Event {
                 height,
             } => write!(f, "{EVENT_MARK}screen {address} {width} {height}"),
             Self::InputReady(ready) => write!(f, "{EVENT_MARK}input {ready}"),
+            Self::Usage { at, total, memory } => write!(
+                f,
+                "{EVENT_MARK}usage {} {} {memory} {} {} {} {}",
+                at.as_micros(),
+                total.cpu.as_micros(),
+                total.disk_read,
+                total.disk_written,
+                total.net_received,
+                total.net_sent,
+            ),
         }
     }
 }
@@ -107,9 +127,64 @@ impl Event {
                 height: words.next()?.parse().ok()?,
             }),
             "input" => Some(Self::InputReady(words.next()?.parse().ok()?)),
+            "usage" => {
+                let mut number = || words.next()?.parse().ok();
+                let at = Duration::from_micros(number()?);
+                let cpu = Duration::from_micros(number()?);
+                let memory = number()?;
+                let total = Usage {
+                    cpu,
+                    disk_read: number()?,
+                    disk_written: number()?,
+                    net_received: number()?,
+                    net_sent: number()?,
+                };
+                Some(Self::Usage { at, total, memory })
+            }
             _ => None,
         }
     }
+}
+
+/// Mesure la VM à intervalles réguliers, jusqu'à ce qu'elle se termine.
+pub(crate) fn report_usage(control: MachineControl) -> io::Result<()> {
+    let started = Instant::now();
+    let report = move || {
+        while let Ok(total) = control.usage() {
+            let event = Event::Usage {
+                at: started.elapsed(),
+                total,
+                memory: resident_memory(),
+            };
+            eprintln!("{event}");
+            thread::sleep(USAGE_INTERVAL);
+        }
+    };
+    thread::Builder::new()
+        .name("mesures".into())
+        .spawn(report)?;
+    Ok(())
+}
+
+/// Mémoire de l'hôte occupée par ce programme, RAM de la VM comprise.
+#[cfg(windows)]
+fn resident_memory() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = size_of_val(&counters) as u32;
+    // SAFETY: `counters` a la taille annoncée ; en cas d'échec, il reste nul.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    counters.WorkingSetSize as u64
+}
+
+/// Aucun backend n'existe encore ailleurs que sous Windows.
+#[cfg(not(windows))]
+fn resident_memory() -> u64 {
+    0
 }
 
 /// Annonce l'écran et applique les entrées reçues, depuis des threads qui
@@ -194,10 +269,22 @@ mod tests {
                 height: 720,
             },
             Event::InputReady(true),
+            Event::Usage {
+                at: Duration::from_millis(2500),
+                total: Usage {
+                    cpu: Duration::from_millis(900),
+                    disk_read: 1,
+                    disk_written: 2,
+                    net_received: 3,
+                    net_sent: 4,
+                },
+                memory: 512 << 20,
+            },
         ] {
             assert_eq!(Event::parse(&event.to_string()), Some(event));
         }
         assert_eq!(Event::parse("screen 1 2 3"), None);
         assert_eq!(Event::parse("\u{2}screen 1 2"), None);
+        assert_eq!(Event::parse("\u{2}usage 1 2 3 4 5 6"), None);
     }
 }

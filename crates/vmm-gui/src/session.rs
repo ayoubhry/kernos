@@ -8,21 +8,83 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use eframe::egui::{Context, ViewportId};
 use vmm_cli::remote::Event;
 
+use crate::journal::Journal;
+use crate::monitor::{History, Recorder};
 use crate::screen::Screen;
 use crate::terminal::Terminal;
 
 /// Délai laissé à la VM pour ranger ses disques avant de tuer son processus.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Écrit par Rust devant l'erreur qui termine un programme.
+const ERROR_MARK: &str = "Error: ";
 
 /// Prévient l'interface qu'il y a du nouveau à dessiner.
-pub type Repaint = Arc<dyn Fn() + Send + Sync>;
+#[derive(Clone, Default)]
+pub struct Repaint {
+    ctx: Context,
+    /// Fenêtre de la VM concernée.
+    window: Option<ViewportId>,
+}
+
+impl Repaint {
+    /// Laisse à Windows le temps de redessiner la fenêtre principale entre deux
+    /// images : il servirait sinon toujours celle d'une VM qui change sans arrêt.
+    const WINDOW_INTERVAL: Duration = Duration::from_millis(10);
+    /// L'aperçu, réduit, n'a pas besoin de toutes les images de la VM.
+    const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
+
+    pub fn new(ctx: &Context) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            window: None,
+        }
+    }
+
+    pub fn with_window(&self, window: ViewportId) -> Self {
+        Self {
+            ctx: self.ctx.clone(),
+            window: Some(window),
+        }
+    }
+
+    pub fn request(&self) {
+        // Désignée explicitement : une autre fenêtre peut être en cours de dessin.
+        let main = ViewportId::ROOT;
+        match self.window {
+            Some(window) => {
+                self.ctx
+                    .request_repaint_after_for(Self::WINDOW_INTERVAL, window);
+                self.ctx
+                    .request_repaint_after_for(Self::PREVIEW_INTERVAL, main);
+            }
+            None => self.ctx.request_repaint_of(main),
+        }
+    }
+}
 
 pub type SharedTerminal = Arc<Mutex<Terminal>>;
 
 /// Entrée du processus d'une VM ; la fermer demande son arrêt immédiat.
 pub type SharedInput = Arc<Mutex<Option<ChildStdin>>>;
+
+/// Saisie sur le port série d'une VM.
+#[derive(Clone)]
+pub struct Keys {
+    input: SharedInput,
+    screen: Option<Arc<Screen>>,
+}
+
+impl Keys {
+    pub fn send(&self, bytes: &[u8]) {
+        match &self.screen {
+            Some(screen) => screen.send_serial(bytes),
+            None => write(&self.input, bytes),
+        }
+    }
+}
 
 pub enum Exit {
     PoweredOff,
@@ -39,14 +101,20 @@ pub struct Session {
     pub screen: Option<Arc<Screen>>,
     output: Option<JoinHandle<()>>,
     errors: Option<JoinHandle<String>>,
+    pub history: History,
     pub started: Instant,
     stopping_since: Option<Instant>,
 }
 
 impl Session {
     /// Lance `boot` avec ces options, dans un nouveau processus. `has_screen`
-    /// accompagne l'option `--display`.
-    pub fn start(options: Vec<OsString>, has_screen: bool, repaint: Repaint) -> io::Result<Self> {
+    /// accompagne l'option `--display`. Les messages de la VM vont au journal.
+    pub fn start(
+        options: Vec<OsString>,
+        has_screen: bool,
+        journal: Journal,
+        repaint: Repaint,
+    ) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command
             .args(["boot", "--supervised"])
@@ -74,11 +142,13 @@ impl Session {
                         Some(screen) => screen.send_serial(&reply),
                         None => write(&input, &reply),
                     }
-                    repaint();
+                    repaint.request();
                 }
-                repaint();
+                repaint.request();
             })
         };
+        let mut recorder = Recorder::default();
+        let history = recorder.history.clone();
         let errors = {
             let screen = screen.clone();
             thread::spawn(move || {
@@ -87,10 +157,19 @@ impl Session {
                 for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
                     let line = String::from_utf8_lossy(&line);
                     match (Event::parse(line.trim_end()), &screen) {
+                        (Some(Event::Usage { at, total, memory }), _) => {
+                            recorder.record(at, total, memory);
+                        }
                         (Some(event), Some(screen)) => {
                             follow(screen, event, &mut memory, &repaint);
                         }
-                        _ => text.extend([&line, "\n"]),
+                        _ => {
+                            text.extend([&line, "\n"]);
+                            // L'erreur finale est rapportée par `poll`.
+                            if !text.contains(ERROR_MARK) && !line.trim().is_empty() {
+                                journal.write(&line);
+                            }
+                        }
                     }
                 }
                 text
@@ -103,16 +182,16 @@ impl Session {
             screen,
             output: Some(output),
             errors: Some(errors),
+            history,
             started: Instant::now(),
             stopping_since: None,
         })
     }
 
-    /// Envoie une saisie sur le port série de la VM.
-    pub fn send(&self, bytes: &[u8]) {
-        match &self.screen {
-            Some(screen) => screen.send_serial(bytes),
-            None => write(&self.input, bytes),
+    pub fn keys(&self) -> Keys {
+        Keys {
+            input: self.input.clone(),
+            screen: self.screen.clone(),
         }
     }
 
@@ -181,8 +260,9 @@ fn follow(
         }
         Event::InputReady(ready) => {
             screen.set_ready(ready);
-            repaint();
+            repaint.request();
         }
+        Event::Usage { .. } => {}
     }
 }
 
@@ -236,7 +316,9 @@ pub fn write(input: &Mutex<Option<ChildStdin>>, bytes: &[u8]) {
 
 /// Garde le message d'erreur final, sans les messages d'état qui précèdent.
 fn error_message(stderr: &str) -> String {
-    let start = stderr.rfind("Error: ").map_or(0, |at| at + "Error: ".len());
+    let start = stderr
+        .rfind(ERROR_MARK)
+        .map_or(0, |at| at + ERROR_MARK.len());
     let message = stderr[start..].trim();
     if message.is_empty() {
         "le processus de la VM s'est arrêté brutalement".into()

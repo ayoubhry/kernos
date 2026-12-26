@@ -6,6 +6,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::time::Duration;
 
 mod regs;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -66,8 +67,9 @@ pub trait ExitHandler {
     fn mem_read(&self, addr: u64, data: &mut [u8]);
     /// Écriture physique, avec la même remarque que [`Self::mem_read`].
     fn mem_write(&self, addr: u64, data: &[u8]);
-    /// `result` contient la réponse par défaut de l'hyperviseur, à ajuster.
-    fn cpuid(&self, leaf: u32, subleaf: u32, result: &mut CpuidResult);
+    /// `CPUID` exécuté par le vCPU d'indice `cpu`. `result` contient la
+    /// réponse par défaut de l'hyperviseur, à ajuster.
+    fn cpuid(&self, cpu: u32, leaf: u32, subleaf: u32, result: &mut CpuidResult);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,12 +139,15 @@ pub trait Vcpu: Send {
     fn set_special_regs(&mut self, regs: &SpecialRegs) -> Result<()>;
     /// Exécute l'invité jusqu'à la prochaine sortie.
     fn run(&mut self, handler: &dyn ExitHandler) -> Result<VcpuExit>;
-    fn canceller(&self) -> Arc<dyn VcpuCanceller>;
+    fn handle(&self) -> Arc<dyn VcpuHandle>;
 }
 
-/// Interrompt [`Vcpu::run`] depuis un autre thread.
-pub trait VcpuCanceller: Send + Sync {
+/// Agit sur un vCPU pendant [`Vcpu::run`], depuis un autre thread.
+pub trait VcpuHandle: Send + Sync {
+    /// Interrompt [`Vcpu::run`].
     fn cancel(&self) -> Result<()>;
+    /// Temps passé par le processeur de l'hôte à exécuter ce vCPU.
+    fn runtime(&self) -> Result<Duration>;
 }
 
 /// Ouvre l'hyperviseur natif, ou explique pourquoi il est inutilisable.

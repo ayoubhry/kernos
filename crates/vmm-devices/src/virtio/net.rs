@@ -21,6 +21,9 @@ const RECEIVE_HEADER: [u8; HEADER_LEN] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
 /// Plus grande trame Ethernet : en-tête et 1500 octets de données.
 pub const MAX_FRAME_LEN: usize = 14 + 1500;
 
+/// Étiquette de VLAN, qui peut s'y ajouter.
+const VLAN_TAG_LEN: usize = 4;
+
 /// Ce qui se trouve à l'autre bout du câble.
 pub trait NetBackend: Send + 'static {
     /// Démarre le réseau. `wake` signale que des trames attendent l'invité.
@@ -32,6 +35,23 @@ pub trait NetBackend: Send + 'static {
     fn receive(&mut self) -> Option<Vec<u8>>;
 }
 
+impl NetBackend for Box<dyn NetBackend> {
+    fn start(&mut self, wake: Box<dyn Fn() + Send>) -> io::Result<()> {
+        self.as_mut().start(wake)
+    }
+
+    fn send(&mut self, frame: Vec<u8>) {
+        self.as_mut().send(frame);
+    }
+
+    fn has_frame(&self) -> bool {
+        self.as_ref().has_frame()
+    }
+
+    fn receive(&mut self) -> Option<Vec<u8>> {
+        self.as_mut().receive()
+    }
+}
 pub struct Net<B> {
     mac: [u8; 6],
     backend: B,
@@ -87,7 +107,7 @@ fn read_frame(memory: &GuestMemoryMmap, chain: &Chain) -> Option<Vec<u8>> {
     for segment in &chain.readable {
         let start = packet.len();
         let end = start.checked_add(segment.len as usize)?;
-        if end > HEADER_LEN + MAX_FRAME_LEN {
+        if end > HEADER_LEN + MAX_FRAME_LEN + VLAN_TAG_LEN {
             return None;
         }
         packet.resize(end, 0);
