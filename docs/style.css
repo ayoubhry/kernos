@@ -166,3 +166,21 @@
   
 .pub{width:100%;height:auto;aspect-ratio:8/5;border-radius:16px;box-shadow:0 30px 70px rgba(0,0,0,.4);background:#111a2c;display:block}
 .navlinks a[aria-current="page"]:not(.nav-cta){color:#2868df}
+/* Captures, étapes et rubriques ajoutées avec la version 0.4.1 */
+.feature h3{font-size:16px}.feature p{font-size:14px}.road-card li,.community-card small{font-size:13px}
+.shot{margin:0 0 28px}.shot img{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow)}
+.more{margin:26px 0 0}.more a,.note a,.small a{color:var(--blue);text-underline-offset:3px}.more a{font-weight:650;text-decoration:none}
+.split-section{background:var(--canvas)}
+.split{display:grid;grid-template-columns:.8fr 1.2fr;gap:50px;align-items:center}.split .shot{margin:0}
+.split-flip .split-copy{order:2}.split-flip{grid-template-columns:1.2fr .8fr}
+.split-copy p{margin:17px 0 0;color:var(--muted)}
+.small{margin:12px 0 0;font-size:13px}
+.steps{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin:0;padding:0;list-style:none;counter-reset:etape}
+.steps li{position:relative;padding:23px 23px 23px 72px;border:1px solid var(--line);border-radius:12px;counter-increment:etape}
+.steps li::before{content:counter(etape);position:absolute;left:23px;top:22px;display:grid;place-items:center;width:32px;height:32px;border-radius:9px;color:var(--blue);background:var(--blue-soft);font-weight:750}
+.steps h3{margin:3px 0 7px;font-size:16px}.steps p{margin:0;color:var(--muted);font-size:14px}.steps strong{color:var(--ink)}
+.steps code{padding:1px 6px;border-radius:5px;background:var(--canvas);font-family:var(--mono);font-size:13px}
+.note{margin:24px 0 0;color:var(--muted);font-size:14px}
+main:has(> .split-section:last-child) + footer,main:has(> .roadmap:last-child) + footer{margin-top:0}
+@media (max-width:850px){.split,.split-flip{grid-template-columns:1fr;gap:28px}.split-flip .split-copy{order:0}}
+@media (max-width:680px){.steps{grid-template-columns:1fr}.steps li{padding:20px 18px 20px 62px}.steps li::before{left:18px;top:19px}}

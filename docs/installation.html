@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111827">
   <title>Installation · Kernos</title>
-  <meta name="description" content="Kernos est un logiciel de virtualisation open source pour Windows, écrit en Rust. Lancez Linux et Windows dans une fenêtre.">
+  <meta name="description" content="Kernos fait tourner Linux ou Windows dans une fenêtre de votre PC. Logiciel de virtualisation gratuit, open source et en français.">
   <link rel="icon" href="img/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -18,25 +18,44 @@
         <a href="fonctionnalites.html">Fonctionnalités</a>
         <a href="feuille-de-route.html">Feuille de route</a>
         <a href="installation.html" aria-current="page">Installation</a>
-        <a href="https://github.com/ayoubhry/kernos#readme">Documentation</a>
-        <a class="nav-cta" href="https://github.com/ayoubhry/kernos">Voir le projet <span aria-hidden="true">↗</span></a>
+        <a href="https://github.com/ayoubhry/kernos/blob/main/GUIDE.md">Documentation</a>
+        <a class="nav-cta" href="https://github.com/ayoubhry/kernos">GitHub <span aria-hidden="true">↗</span></a>
       </div>
     </nav>
   </header>
 <main>
 <section class="section" id="telecharger">
+      <div class="container">
+        <div class="section-head">
+          <div><div class="kicker">Installation</div><h2>Prêt en<br>quelques minutes.</h2></div>
+          <div class="section-intro">
+            <a class="button button-primary" href="https://github.com/ayoubhry/kernos/releases/download/v0.4.1/Kernos-0.4.1.msi">Télécharger Kernos 0.4.1 <span aria-hidden="true">↓</span></a>
+            <p class="small">Fichier .msi de 5 Mo, pour Windows 10 et 11 (64 bits). <a href="https://github.com/ayoubhry/kernos/releases">Toutes les versions</a></p>
+          </div>
+        </div>
+        <ol class="steps">
+          <li><h3>Ouvrez le fichier téléchargé</h3><p>Windows peut afficher « Windows a protégé votre ordinateur » ou « Éditeur inconnu » : Kernos n’a pas encore de signature numérique, qui est payante. Cliquez sur <strong>Informations complémentaires</strong>, puis <strong>Exécuter quand même</strong>.</p></li>
+          <li><h3>Suivez les étapes</h3><p>Si l’installateur propose d’activer la <strong>plateforme de l’hyperviseur Windows</strong>, acceptez : c’est la partie de Windows qui fait tourner les machines virtuelles.</p></li>
+          <li><h3>Redémarrez le PC</h3><p>Seulement si l’installateur vient d’activer cette plateforme.</p></li>
+          <li><h3>Créez votre première machine</h3><p>Lancez Kernos, cliquez sur <strong>Nouvelle</strong>, puis choisissez <strong>Alpine Linux</strong> : tout est automatique. L’identifiant est <code>root</code>, sans mot de passe.</p></li>
+        </ol>
+        <p class="note">Kernos n’a été testé que sous Windows 11 avec un processeur Intel. Windows 10 et les processeurs AMD devraient convenir, sans garantie. Une question ? Consultez la <a href="https://github.com/ayoubhry/kernos#questions-fréquentes">foire aux questions</a>.</p>
+      </div>
+    </section>
+
+    <section class="section split-section" id="sources">
       <div class="container download">
         <div class="download-copy">
-          <div class="kicker">Essayer Kernos</div>
+          <div class="kicker">Pour les développeurs</div>
           <h2>Construisez-le<br>depuis les sources.</h2>
-          <p>Kernos est actuellement en développement. Pour lancer le projet, installez d’abord <a href="https://rustup.rs/">Rust 1.96 ou plus</a>, les Build Tools C++ de Visual Studio et activez la <a href="https://github.com/ayoubhry/kernos#prérequis">plateforme d’hyperviseur Windows</a>.</p>
-          <p>Une fois les prérequis installés, exécutez les commandes ci-contre depuis un terminal.</p>
+          <p>Installez d’abord <a href="https://rustup.rs/">Rust 1.96 ou plus</a> et les outils C++ de Visual Studio (Build Tools), puis activez la <a href="https://github.com/ayoubhry/kernos/blob/main/GUIDE.md#prérequis">plateforme de l’hyperviseur Windows</a>.</p>
+          <p>Exécutez ensuite ces commandes dans un terminal.</p>
         </div>
         <div class="terminal">
-          <div class="terminal-head"><span>TERMINAL · POWERSHELL / CMD</span><button class="copy" type="button" id="copy-command">Copier les commandes</button></div>
-          <pre id="install-command"><span class="prompt">$</span> git clone https://github.com/ayoubhry/kernos.git
-<span class="prompt">$</span> cd kernos
-<span class="prompt">$</span> cargo run --release -p vmm-gui</pre>
+          <div class="terminal-head"><span>Terminal PowerShell</span><button class="copy" type="button" id="copy-command">Copier les commandes</button></div>
+          <pre id="install-command"><span class="prompt">&gt;</span> git clone https://github.com/ayoubhry/kernos.git
+<span class="prompt">&gt;</span> cd kernos
+<span class="prompt">&gt;</span> cargo run --release -p vmm-gui</pre>
         </div>
       </div>
     </section>

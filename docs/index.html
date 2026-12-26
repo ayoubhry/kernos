@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111827">
   <title>Kernos — La virtualisation, en toute simplicité</title>
-  <meta name="description" content="Kernos est un logiciel de virtualisation open source pour Windows, écrit en Rust. Lancez Linux et Windows dans une fenêtre.">
+  <meta name="description" content="Kernos fait tourner Linux ou Windows dans une fenêtre de votre PC. Logiciel de virtualisation gratuit, open source et en français.">
   <link rel="icon" href="img/logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -18,8 +18,8 @@
         <a href="fonctionnalites.html">Fonctionnalités</a>
         <a href="feuille-de-route.html">Feuille de route</a>
         <a href="installation.html">Installation</a>
-        <a href="https://github.com/ayoubhry/kernos#readme">Documentation</a>
-        <a class="nav-cta" href="https://github.com/ayoubhry/kernos">Voir le projet <span aria-hidden="true">↗</span></a>
+        <a href="https://github.com/ayoubhry/kernos/blob/main/GUIDE.md">Documentation</a>
+        <a class="nav-cta" href="https://github.com/ayoubhry/kernos">GitHub <span aria-hidden="true">↗</span></a>
       </div>
     </nav>
   </header>
@@ -27,14 +27,14 @@
 <section class="hero">
       <div class="container hero-inner">
         <div>
-          <div class="eyebrow">Virtualisation open source · Windows</div>
+          <div class="eyebrow">Gratuit · Open source · En français</div>
           <h1>Vos systèmes.<br><span>Une seule fenêtre.</span></h1>
-          <p class="hero-copy">Kernos lance Linux et Windows dans une fenêtre, avec une interface native et une base technique écrite en Rust.</p>
+          <p class="hero-copy">Kernos fait tourner un autre système, Linux ou Windows, dans une fenêtre de votre PC. Sans toucher à votre Windows.</p>
           <div class="hero-actions">
-            <a class="button button-primary" href="installation.html">Découvrir l’installation <span aria-hidden="true">→</span></a>
-            <a class="button button-ghost" href="https://github.com/ayoubhry/kernos">Explorer sur GitHub <span aria-hidden="true">↗</span></a>
+            <a class="button button-primary" href="https://github.com/ayoubhry/kernos/releases/download/v0.4.1/Kernos-0.4.1.msi">Télécharger Kernos <span aria-hidden="true">↓</span></a>
+            <a class="button button-ghost" href="installation.html">Comment l’installer <span aria-hidden="true">→</span></a>
           </div>
-          <p class="hero-note"><strong>Windows 10 et 11 · 64 bits</strong> &nbsp;·&nbsp; Projet en développement</p>
+          <p class="hero-note"><strong>Windows 10 et 11 · 64 bits</strong> &nbsp;·&nbsp; Version 0.4.1, 5 Mo &nbsp;·&nbsp; Projet en développement</p>
         </div>
 
         <div class="product-wrap">
@@ -44,23 +44,39 @@
     </section>
 <div class="tech-band">
       <div class="container tech-points">
+        <div class="tech-point"><span>◇</span>Gratuit et open source</div>
+        <div class="tech-point"><span>▣</span>Interface en français</div>
+        <div class="tech-point"><span>◈</span>Aucun pilote à installer</div>
         <div class="tech-point"><span>⚙</span>Écrit en Rust</div>
-        <div class="tech-point"><span>◈</span>Windows Hypervisor Platform</div>
-        <div class="tech-point"><span>⌘</span>Démarrage UEFI</div>
-        <div class="tech-point"><span>◇</span>Licence MIT</div>
       </div>
     </div>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-head">
+          <div><div class="kicker">Une machine virtuelle, c’est quoi ?</div><h2>Un ordinateur<br>dans votre ordinateur.</h2></div>
+          <p class="section-intro">Kernos simule un PC complet, avec son système, son disque et sa mémoire. Il s’ouvre dans une fenêtre et s’éteint comme un vrai.</p>
+        </div>
+        <figure class="shot"><img src="img/machines.png" width="1500" height="988" alt="Fenêtre principale de Kernos : la liste des machines virtuelles, l’aperçu et les détails de l’une d’elles"></figure>
+        <div class="features">
+          <article class="feature"><div class="feature-icon">⌘</div><h3>Découvrir Linux</h3><p>Installez-le et essayez-le sans modifier votre PC ni redémarrer.</p></article>
+          <article class="feature"><div class="feature-icon">↺</div><h3>Essayer, puis revenir en arrière</h3><p>Créez un instantané avant une manipulation. En cas de problème, retrouvez le disque dans l’état d’avant.</p></article>
+          <article class="feature"><div class="feature-icon">⇄</div><h3>Apprendre les réseaux</h3><p>Posez des PC, des switchs et des routeurs sur un plan, reliez-les et testez.</p></article>
+        </div>
+        <p class="more"><a href="fonctionnalites.html">Voir toutes les fonctionnalités <span aria-hidden="true">→</span></a></p>
+      </div>
+    </section>
 
     <section class="section community">
       <div class="container">
         <div class="section-head">
           <div><div class="kicker">Open source</div><h2>Le projet se construit<br>avec la communauté.</h2></div>
-          <p class="section-intro">Explorez le code, consultez le guide ou contribuez à améliorer Kernos.</p>
+          <p class="section-intro">Lisez le mode d’emploi, explorez le code ou signalez un problème.</p>
         </div>
         <div class="community-grid">
+          <a class="community-card" href="https://github.com/ayoubhry/kernos/blob/main/GUIDE.md"><span class="community-icon">▤</span><span><strong>Guide détaillé</strong><small>Chaque fonction expliquée, et la ligne de commande.</small></span></a>
           <a class="community-card" href="https://github.com/ayoubhry/kernos"><span class="community-icon">⌘</span><span><strong>Code source</strong><small>Parcourir le dépôt et suivre le développement.</small></span></a>
-          <a class="community-card" href="https://github.com/ayoubhry/kernos#readme"><span class="community-icon">▤</span><span><strong>Documentation</strong><small>Lire les prérequis et le mode d’emploi.</small></span></a>
-          <a class="community-card" href="https://github.com/ayoubhry/kernos/blob/main/CONTRIBUTING.md"><span class="community-icon">＋</span><span><strong>Contribuer</strong><small>Proposer une correction ou une fonctionnalité.</small></span></a>
+          <a class="community-card" href="https://github.com/ayoubhry/kernos/issues"><span class="community-icon">＋</span><span><strong>Signaler un problème</strong><small>Décrire un bug ou proposer une idée.</small></span></a>
         </div>
       </div>
     </section>

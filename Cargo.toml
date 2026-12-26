@@ -6,11 +6,13 @@ members = [
     "crates/vmm-devices",
     "crates/vmm-gui",
     "crates/vmm-hypervisor",
+    "crates/vmm-lab",
     "crates/vmm-net",
+    "crates/vmm-smb",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.4.1"
 edition = "2024"
 publish = false
 license = "MIT"
@@ -22,7 +24,9 @@ vmm-cli = { path = "crates/vmm-cli" }
 vmm-core = { path = "crates/vmm-core" }
 vmm-devices = { path = "crates/vmm-devices" }
 vmm-hypervisor = { path = "crates/vmm-hypervisor" }
+vmm-lab = { path = "crates/vmm-lab" }
 vmm-net = { path = "crates/vmm-net" }
+vmm-smb = { path = "crates/vmm-smb" }
 # `rawfd`, actif par défaut, n'existe que sous Unix.
 vm-memory = { version = "0.18.0", default-features = false, features = ["backend-mmap"] }
 
@@ -31,6 +35,23 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
+
+# Des programmes plus petits, au prix d'une compilation plus longue.
+[profile.release]
+codegen-units = 1
+lto = "fat"
+strip = true
+
+# La vitesse ne compte que pour ce qui sert aux VM.
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package]
+mio.opt-level = 3
+sha2.opt-level = 3
+smoltcp.opt-level = 3
+vm-memory.opt-level = 3
+vm-superio.opt-level = 3
 
 [profile.dev.package."*"]
 opt-level = 1

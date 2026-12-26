@@ -63,6 +63,26 @@ END
 # Le noyau lit deja l'heure de l'hote au demarrage, et ne peut pas la changer.
 printf 'clock="UTC"\nclock_hctosys="NO"\nclock_systohc="NO"\n' >/target/etc/conf.d/hwclock
 
+# Dossier partage par Kernos, s'il y en a un.
+mkdir -p /target/etc/local.d
+cat >/target/etc/local.d/partage.start <<END
+#!/bin/sh
+mkdir -p /mnt/partage
+mount -t virtiofs partage /mnt/partage 2>/dev/null || rmdir /mnt/partage
+END
+# Cartes reseau ajoutees ensuite dans Kernos : DHCP, sauf reglage contraire.
+cat >/target/etc/local.d/cartes.start <<'END'
+#!/bin/sh
+for path in /sys/class/net/eth[1-9]; do
+    [ -e "$path" ] || continue
+    card=${path##*/}
+    grep -q "^iface $card " /etc/network/interfaces ||
+        printf '\niface %s inet dhcp\n' "$card" >>/etc/network/interfaces
+    ifup "$card"
+done
+END
+chmod +x /target/etc/local.d/partage.start /target/etc/local.d/cartes.start
+
 enable() {
     for service in $2; do
         chroot /target rc-update -q add "$service" "$1" || fail "service $service"
@@ -70,6 +90,7 @@ enable() {
 }
 enable sysinit "devfs dmesg mdev hwdrivers"
 enable boot "modules sysctl hostname bootmisc syslog networking"
+enable default "local"
 enable shutdown "mount-ro killprocs savecache"
 
 umount /target || fail "demontage"
