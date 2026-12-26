@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111827">
+  <title>Fonctionnalités · Kernos</title>
+  <meta name="description" content="Kernos est un logiciel de virtualisation open source pour Windows, écrit en Rust. Lancez Linux et Windows dans une fenêtre.">
+  <link rel="icon" href="img/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+    <nav class="container nav" aria-label="Menu principal">
+      <a class="brand" href="index.html" aria-label="Kernos, accueil"><img src="img/logo.svg" alt="">Kernos</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navlinks">Menu</button>
+      <div class="navlinks" id="navlinks">
+        <a href="fonctionnalites.html" aria-current="page">Fonctionnalités</a>
+        <a href="feuille-de-route.html">Feuille de route</a>
+        <a href="installation.html">Installation</a>
+        <a href="https://github.com/ayoubhry/kernos#readme">Documentation</a>
+        <a class="nav-cta" href="https://github.com/ayoubhry/kernos">Voir le projet <span aria-hidden="true">↗</span></a>
+      </div>
+    </nav>
+  </header>
+<main>
+<section class="section" id="fonctionnalites">
+      <div class="container">
+        <div class="section-head">
+          <div><div class="kicker">Pensé pour aller à l’essentiel</div><h2>La virtualisation,<br>sans détour.</h2></div>
+          <p class="section-intro">Une base légère et des choix matériels pragmatiques pour lancer vos machines virtuelles sur Windows.</p>
+        </div>
+        <div class="features">
+          <article class="feature"><div class="feature-icon">⌘</div><h3>Linux et Windows</h3><p>Démarrage UEFI depuis une ISO ou installation automatique d’Alpine Linux. Windows testé avec Server 2016.</p></article>
+          <article class="feature"><div class="feature-icon">⌁</div><h3>Sans pilote à installer</h3><p>Kernos s’appuie sur Windows Hypervisor Platform pour utiliser l’hyperviseur de Windows.</p></article>
+          <article class="feature"><div class="feature-icon">▦</div><h3>Matériel adapté</h3><p>VirtIO pour Linux, SATA, Intel 82574L et USB pour Windows.</p></article>
+          <article class="feature"><div class="feature-icon">⇄</div><h3>Réseau NAT</h3><p>Connectivité IPv4 en NAT, sans nécessiter de droits administrateur.</p></article>
+          <article class="feature"><div class="feature-icon">▤</div><h3>Disques dynamiques</h3><p>Les fichiers disque ne grossissent qu’au fil des écritures.</p></article>
+          <article class="feature"><div class="feature-icon">▣</div><h3>Plusieurs machines</h3><p>Chaque machine fonctionne dans son propre processus, avec un affichage jusqu’à 1920 × 1080.</p></article>
+        </div>
+      </div>
+    </section><div class="tech-band">
+      <div class="container tech-points">
+        <div class="tech-point"><span>⚙</span>Écrit en Rust</div>
+        <div class="tech-point"><span>◈</span>Windows Hypervisor Platform</div>
+        <div class="tech-point"><span>⌘</span>Démarrage UEFI</div>
+        <div class="tech-point"><span>◇</span>Licence MIT</div>
+      </div>
+    </div>
+
+    
+</main>
+<footer>
+    <div class="container footer-inner">
+      <div class="footer-brand"><img src="img/logo.svg" alt="">Kernos</div>
+      <div><a href="https://github.com/ayoubhry/kernos/blob/main/LICENSE">Licence MIT</a>, par ayoubhry et les contributeurs.</div>
+      <div>Aucun système invité ni licence fournis. Windows est une marque de Microsoft.</div>
+    </div>
+  </footer>
+<script src="script.js"></script>
+</body>
+</html>

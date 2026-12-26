@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111827">
+  <title>Feuille de route · Kernos</title>
+  <meta name="description" content="Kernos est un logiciel de virtualisation open source pour Windows, écrit en Rust. Lancez Linux et Windows dans une fenêtre.">
+  <link rel="icon" href="img/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+    <nav class="container nav" aria-label="Menu principal">
+      <a class="brand" href="index.html" aria-label="Kernos, accueil"><img src="img/logo.svg" alt="">Kernos</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navlinks">Menu</button>
+      <div class="navlinks" id="navlinks">
+        <a href="fonctionnalites.html">Fonctionnalités</a>
+        <a href="feuille-de-route.html" aria-current="page">Feuille de route</a>
+        <a href="installation.html">Installation</a>
+        <a href="https://github.com/ayoubhry/kernos#readme">Documentation</a>
+        <a class="nav-cta" href="https://github.com/ayoubhry/kernos">Voir le projet <span aria-hidden="true">↗</span></a>
+      </div>
+    </nav>
+  </header>
+<main>
+<section class="section roadmap" id="feuille-de-route">
+      <div class="container">
+        <div class="section-head">
+          <div><div class="kicker">Développement</div><h2>Un projet qui avance,<br>étape par étape.</h2></div>
+          <p class="section-intro">Les fonctionnalités sont déployées progressivement. Voici l’état actuel et les prochaines étapes prévues.</p>
+        </div>
+        <div class="road-grid">
+          <article class="road-card current">
+            <div class="road-label">Disponible</div>
+            <h3>Les fondations</h3>
+            <ul><li>Linux et disques VirtIO</li><li>Écran, clavier et souris</li><li>Démarrage UEFI depuis une ISO</li><li>Windows et réseau NAT</li></ul>
+          </article>
+          <article class="road-card">
+            <div class="road-label">Prochaine phase</div>
+            <h3>Plus de confort</h3>
+            <ul><li>Dossiers partagés</li><li>Instantanés</li><li>Installateur signé</li></ul>
+          </article>
+          <article class="road-card">
+            <div class="road-label">Plus tard</div>
+            <h3>Élargir les possibilités</h3>
+            <ul><li>Plusieurs processeurs</li><li>Son et accélération 3D</li><li>TPM et Secure Boot, requis par Windows 11</li><li>Hôtes Linux et macOS</li></ul>
+          </article>
+        </div>
+      </div>
+    </section>
+</main>
+<footer>
+    <div class="container footer-inner">
+      <div class="footer-brand"><img src="img/logo.svg" alt="">Kernos</div>
+      <div><a href="https://github.com/ayoubhry/kernos/blob/main/LICENSE">Licence MIT</a>, par ayoubhry et les contributeurs.</div>
+      <div>Aucun système invité ni licence fournis. Windows est une marque de Microsoft.</div>
+    </div>
+  </footer>
+<script src="script.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="37 28 320 320">
+<defs>
+<linearGradient id="bar" gradientUnits="userSpaceOnUse" x1="60" y1="90" x2="100" y2="290"><stop offset="0" stop-color="#2a78ff"/><stop offset="1" stop-color="#1f66fb"/></linearGradient>
+<linearGradient id="top" gradientUnits="userSpaceOnUse" x1="140" y1="140" x2="285" y2="60"><stop offset="0" stop-color="#2070ff"/><stop offset="1" stop-color="#33bcff"/></linearGradient>
+<linearGradient id="arm" gradientUnits="userSpaceOnUse" x1="106" y1="262" x2="325" y2="125"><stop offset="0" stop-color="#1747d6"/><stop offset=".28" stop-color="#1f6bfb"/><stop offset="1" stop-color="#31a9ff"/></linearGradient>
+<linearGradient id="leg" gradientUnits="userSpaceOnUse" x1="200" y1="225" x2="315" y2="290"><stop offset="0" stop-color="#1f6ffd" stop-opacity="0"/><stop offset=".45" stop-color="#1f74ff"/><stop offset="1" stop-color="#1e7bff"/></linearGradient>
+<linearGradient id="base" gradientUnits="userSpaceOnUse" x1="215" y1="255" x2="180" y2="335"><stop offset="0" stop-color="#07163f"/><stop offset="1" stop-color="#1243cf"/></linearGradient>
+</defs>
+<path fill="url(#base)" d="M106 291 184 243 288 304 213 346Q204 351 195 346Z"/>
+<path fill="url(#bar)" d="M52 120Q52 109 62 103L112 75Q106 82 106 92V293L62 268Q52 262 52 251Z"/>
+<path fill="url(#top)" d="M140 74Q140 64 149 59L195 32Q204 26 213 31L297 80 140 168Z"/>
+<path id="k" fill="url(#arm)" d="M106 226 325 102V146Q325 158 315 165L238 211 342 272 288 304 184 243 106 291Z"/>
+<path fill="url(#leg)" d="M238 211 342 272 288 304 184 243Z"/></svg>

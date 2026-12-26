@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111827">
+  <title>Installation · Kernos</title>
+  <meta name="description" content="Kernos est un logiciel de virtualisation open source pour Windows, écrit en Rust. Lancez Linux et Windows dans une fenêtre.">
+  <link rel="icon" href="img/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+    <nav class="container nav" aria-label="Menu principal">
+      <a class="brand" href="index.html" aria-label="Kernos, accueil"><img src="img/logo.svg" alt="">Kernos</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="navlinks">Menu</button>
+      <div class="navlinks" id="navlinks">
+        <a href="fonctionnalites.html">Fonctionnalités</a>
+        <a href="feuille-de-route.html">Feuille de route</a>
+        <a href="installation.html" aria-current="page">Installation</a>
+        <a href="https://github.com/ayoubhry/kernos#readme">Documentation</a>
+        <a class="nav-cta" href="https://github.com/ayoubhry/kernos">Voir le projet <span aria-hidden="true">↗</span></a>
+      </div>
+    </nav>
+  </header>
+<main>
+<section class="section" id="telecharger">
+      <div class="container download">
+        <div class="download-copy">
+          <div class="kicker">Essayer Kernos</div>
+          <h2>Construisez-le<br>depuis les sources.</h2>
+          <p>Kernos est actuellement en développement. Pour lancer le projet, installez d’abord <a href="https://rustup.rs/">Rust 1.96 ou plus</a>, les Build Tools C++ de Visual Studio et activez la <a href="https://github.com/ayoubhry/kernos#prérequis">plateforme d’hyperviseur Windows</a>.</p>
+          <p>Une fois les prérequis installés, exécutez les commandes ci-contre depuis un terminal.</p>
+        </div>
+        <div class="terminal">
+          <div class="terminal-head"><span>TERMINAL · POWERSHELL / CMD</span><button class="copy" type="button" id="copy-command">Copier les commandes</button></div>
+          <pre id="install-command"><span class="prompt">$</span> git clone https://github.com/ayoubhry/kernos.git
+<span class="prompt">$</span> cd kernos
+<span class="prompt">$</span> cargo run --release -p vmm-gui</pre>
+        </div>
+      </div>
+    </section>
+</main>
+<footer>
+    <div class="container footer-inner">
+      <div class="footer-brand"><img src="img/logo.svg" alt="">Kernos</div>
+      <div><a href="https://github.com/ayoubhry/kernos/blob/main/LICENSE">Licence MIT</a>, par ayoubhry et les contributeurs.</div>
+      <div>Aucun système invité ni licence fournis. Windows est une marque de Microsoft.</div>
+    </div>
+  </footer>
+<script src="script.js"></script>
+</body>
+</html>
