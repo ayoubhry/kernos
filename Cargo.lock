@@ -117,6 +117,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher",
+ "cpubits",
+ "cpufeatures",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -618,6 +629,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "cipher"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45b4c992923b8e9b6bbf40cbc26a6e531c07c128d8baf2ec9ff67fddbfaf88b5"
+dependencies = [
+ "crypto-common",
+ "inout",
+]
+
+[[package]]
 name = "clap"
 version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -750,6 +771,12 @@ dependencies = [
  "core-foundation",
  "libc",
 ]
+
+[[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeatures"
@@ -1731,6 +1758,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2079,6 +2115,25 @@ name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
+
+[[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "num-traits"
@@ -3018,6 +3073,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3689,11 +3755,12 @@ checksum = "503041e3dca68fbd5425c04e4c2ad63c57a31da5b6eb13aaafbcaaf2b9cdc74f"
 
 [[package]]
 name = "vmm-cli"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
  "softbuffer",
+ "vmm-clipboard",
  "vmm-core",
  "vmm-hypervisor",
  "vmm-lab",
@@ -3703,29 +3770,39 @@ dependencies = [
 ]
 
 [[package]]
-name = "vmm-core"
-version = "0.4.1"
+name = "vmm-clipboard"
+version = "0.5.0"
 dependencies = [
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "vmm-core"
+version = "0.5.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
  "thiserror 2.0.24",
  "vm-memory",
  "vmm-devices",
  "vmm-hypervisor",
  "vmm-net",
+ "vmm-tpm",
 ]
 
 [[package]]
 name = "vmm-devices"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "vm-memory",
  "vm-superio",
  "vmm-hypervisor",
+ "vmm-tpm",
  "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "vmm-gui"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3746,7 +3823,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-hypervisor"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "thiserror 2.0.24",
  "windows-sys 0.101.0",
@@ -3754,7 +3831,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-lab"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "toml",
@@ -3762,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "vmm-net"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "mio",
  "smoltcp",
@@ -3772,12 +3849,24 @@ dependencies = [
 
 [[package]]
 name = "vmm-smb"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "hmac",
  "md-5",
  "sha2",
  "vmm-devices",
+]
+
+[[package]]
+name = "vmm-tpm"
+version = "0.5.0"
+dependencies = [
+ "aes",
+ "cc",
+ "getrandom",
+ "num-bigint",
+ "sha1",
+ "sha2",
 ]
 
 [[package]]

@@ -11,6 +11,7 @@ use vm_memory::{Bytes, GuestMemoryMmap};
 use super::VirtioDevice;
 use super::queue::{Chain, Segment};
 use crate::share::{Attributes, Errno, SharedFolder};
+use crate::state::{self, Archive, Stored};
 
 /// Nom sous lequel l'invité monte le dossier.
 pub const SHARE_TAG: &str = "partage";
@@ -512,6 +513,10 @@ impl VirtioDevice for Fs {
             return 0;
         };
         scatter(memory, &chain.writable, &reply)
+    }
+
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        self.0.store(state)
     }
 }
 

@@ -2,21 +2,31 @@
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::io::Write;
+use std::io::{self, Write};
 use std::sync::Arc;
 
-use vm_superio::serial::NoEvents;
+use vm_superio::serial::{NoEvents, SerialState};
 use vm_superio::{Serial, Trigger};
 
+use crate::state::{self, Archive, Error, Stored};
 use crate::{BusDevice, IoApic};
 
 /// Ligne d'interruption reliée à l'IOAPIC.
+#[derive(Clone)]
 pub struct IrqLine {
     pub ioapic: Arc<IoApic>,
     pub pin: usize,
 }
 
+impl IrqLine {
+    /// Tient ou relâche la ligne, pour une carte PCI.
+    pub fn set(&self, held: bool) {
+        self.ioapic.set(self.pin, held);
+    }
+}
+
 /// Interruption du port, absente sur une machine sans IOAPIC.
+#[derive(Clone)]
 struct Irq(Option<IrqLine>);
 
 impl Trigger for Irq {
@@ -30,8 +40,52 @@ impl Trigger for Irq {
     }
 }
 
+/// Assez pour remplir l'écran d'un terminal.
+const MAX_RECENT: usize = 32 << 10;
+
+/// Sortie du port, dont la fin se réaffiche après une pause.
+struct Output {
+    target: Box<dyn Write + Send>,
+    recent: VecDeque<u8>,
+}
+
+impl Output {
+    fn new(target: Box<dyn Write + Send>) -> Self {
+        Self {
+            target,
+            recent: VecDeque::new(),
+        }
+    }
+
+    /// Réaffiche la fin, sans les questions posées au terminal : l'invité a déjà
+    /// eu ses réponses, et en prendrait d'autres pour une saisie.
+    fn replay(&mut self) -> io::Result<()> {
+        const QUESTIONS: [&str; 5] = ["\x1b[6n", "\x1b[5n", "\x1b[c", "\x1b[0c", "\x1b[>c"];
+        let recent = self.recent.make_contiguous();
+        let mut text = String::from_utf8_lossy(recent).into_owned();
+        for question in QUESTIONS {
+            text = text.replace(question, "");
+        }
+        self.target.write_all(text.as_bytes())?;
+        self.target.flush()
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.recent.extend(data);
+        let excess = self.recent.len().saturating_sub(MAX_RECENT);
+        self.recent.drain(..excess);
+        self.target.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.target.flush()
+    }
+}
+
 pub struct SerialPort {
-    uart: Serial<Irq, NoEvents, Box<dyn Write + Send>>,
+    uart: Serial<Irq, NoEvents, Output>,
     /// Saisie en attente de place dans la FIFO de l'UART.
     pending_input: VecDeque<u8>,
 }
@@ -44,7 +98,7 @@ impl SerialPort {
 
     pub fn new(output: Box<dyn Write + Send>, irq: Option<IrqLine>) -> Self {
         Self {
-            uart: Serial::new(Irq(irq), output),
+            uart: Serial::new(Irq(irq), Output::new(output)),
             pending_input: VecDeque::new(),
         }
     }
@@ -81,6 +135,48 @@ impl BusDevice for SerialPort {
             let _ = self.uart.write(register as u8, byte);
         }
         self.refill();
+    }
+
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        let mut uart = self.uart.state();
+        let SerialState {
+            baud_divisor_low,
+            baud_divisor_high,
+            interrupt_enable,
+            interrupt_identification,
+            line_control,
+            line_status,
+            modem_control,
+            modem_status,
+            scratch,
+            in_buffer,
+        } = &mut uart;
+        for register in [
+            baud_divisor_low,
+            baud_divisor_high,
+            interrupt_enable,
+            interrupt_identification,
+            line_control,
+            line_status,
+            modem_control,
+            modem_status,
+            scratch,
+        ] {
+            register.store(state)?;
+        }
+        in_buffer.store(state)?;
+        self.pending_input.store(state)?;
+        self.uart.writer_mut().recent.store(state)?;
+        if state.is_loading() {
+            let irq = self.uart.interrupt_evt().clone();
+            let output = self.uart.writer_mut();
+            // Une console fermée n'empêche pas la VM de reprendre.
+            let _ = output.replay();
+            let output = std::mem::replace(output, Output::new(Box::new(io::sink())));
+            self.uart =
+                Serial::from_state(&uart, irq, NoEvents, output).map_err(|_| Error::MISMATCH)?;
+        }
+        Ok(())
     }
 }
 

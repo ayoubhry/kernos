@@ -58,6 +58,8 @@ pub enum Action {
         eject: bool,
     },
     Stop(usize),
+    Pause(usize),
+    DiscardPause(usize),
     Delete(usize),
     TakeSnapshot {
         index: usize,
@@ -81,6 +83,8 @@ pub enum Action {
         index: usize,
         device: u32,
     },
+    /// Met les VM en pause, puis quitte.
+    PauseAndQuit,
     Quit,
 }
 
@@ -179,6 +183,14 @@ impl App {
                 self.library.machines[index].stop();
                 Ok(())
             }
+            Action::Pause(index) => {
+                self.library.machines[index].pause();
+                Ok(())
+            }
+            Action::DiscardPause(index) => {
+                self.dialog = None;
+                self.library.machines[index].discard_pause()
+            }
             Action::Delete(index) => {
                 self.dialog = None;
                 self.selected = self.selected.min(index.saturating_sub(1));
@@ -217,14 +229,35 @@ impl App {
                     self.lab.set_vm(device, card, name);
                 })
             }
+            Action::PauseAndQuit => {
+                self.library.pause_all();
+                self.dialog = Some(Dialog::Pausing);
+                Ok(())
+            }
             Action::Quit => {
-                self.dialog = None;
-                self.quitting = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.quit(ctx);
                 Ok(())
             }
         };
         self.error = result.err().or(self.error.take());
+    }
+
+    fn quit(&mut self, ctx: &Context) {
+        self.dialog = None;
+        self.quitting = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// Quitte dès que toutes les VM sont en pause, sauf si l'une n'a pas pu.
+    fn finish_pausing(&mut self, ctx: &Context) {
+        if !matches!(self.dialog, Some(Dialog::Pausing)) {
+            return;
+        }
+        if self.library.active_count() == 0 {
+            self.quit(ctx);
+        } else if self.library.is_any_running() {
+            self.dialog = None;
+        }
     }
 
     fn start(&mut self, index: usize) {
@@ -242,6 +275,7 @@ impl App {
             for request in machine.show_window(ctx) {
                 match request {
                     Request::Close => machine.close_window(),
+                    Request::Pause => machine.pause(),
                     Request::Stop => machine.stop(),
                     Request::Restart { eject } => actions.push(Action::Restart { index, eject }),
                 }
@@ -335,7 +369,9 @@ impl App {
         let closing = ctx.input(|i| i.viewport().close_requested());
         if closing && !self.quitting && self.library.active_count() > 0 {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.dialog = Some(Dialog::Quit);
+            if !matches!(self.dialog, Some(Dialog::Pausing)) {
+                self.dialog = Some(Dialog::Quit);
+            }
             Self::bring_to_front(ctx);
         }
     }
@@ -438,6 +474,13 @@ impl App {
                 if tool_button(right, Icon::Stop, colors.danger, stop, true).clicked() {
                     action = Some(Action::Show(Dialog::Stop(index)));
                 }
+                if status == Some(Status::Running)
+                    && tool_button(right, Icon::Pause, colors.paused, "Mettre en pause", true)
+                        .on_hover_text("Figer la VM pour la reprendre plus tard au même point")
+                        .clicked()
+                {
+                    action = Some(Action::Pause(index));
+                }
                 let has_screen = machine.is_some_and(|m| m.config.uefi.is_some());
                 let icon = match has_screen {
                     true => Icon::Machines,
@@ -453,11 +496,22 @@ impl App {
             _ => {
                 let text = match status {
                     Some(Status::Incomplete) => "Relancer l'installation",
+                    Some(Status::Paused) => "Reprendre",
+                    Some(Status::Pausing) => "Mise en pause…",
                     _ => "Démarrer",
                 };
-                let ready = matches!(status, Some(Status::Off | Status::Incomplete));
+                let ready = matches!(
+                    status,
+                    Some(Status::Off | Status::Incomplete | Status::Paused)
+                );
                 if tool_button(right, Icon::Start, colors.running, text, ready).clicked() {
                     action = Some(Action::Start(index));
+                }
+                let discard = "Abandonner la pause…";
+                if status == Some(Status::Paused)
+                    && tool_button(right, Icon::Stop, colors.danger, discard, true).clicked()
+                {
+                    action = Some(Action::Show(Dialog::DiscardPause(index)));
                 }
             }
         }
@@ -620,6 +674,7 @@ impl eframe::App for App {
             self.dialog = None;
         }
         self.error = self.library.error.take().or(self.error.take());
+        self.finish_pausing(ctx);
         self.guard_close(ctx);
         if self.library.active_count() > 0 {
             // Durée de marche, et fin du processus d'une VM.

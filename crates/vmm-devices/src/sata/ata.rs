@@ -4,6 +4,7 @@ use std::io;
 
 use super::{Command, Drive, ERROR_ABORTED, Reply, Transfer};
 use crate::DiskImage;
+use crate::state::{self, Archive};
 
 const SECTOR: u32 = 512;
 const ERROR_NOT_FOUND: u8 = 1 << 4;
@@ -123,5 +124,9 @@ impl Drive for Disk {
             0xEF | 0xC6 | 0x40 | 0x42 | 0xE0..=0xE3 | 0xE5 => Reply::ok(0),
             _ => Reply::failed(ERROR_ABORTED),
         }
+    }
+
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        self.image.store(state)
     }
 }

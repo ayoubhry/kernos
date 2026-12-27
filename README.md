@@ -10,13 +10,13 @@
 <p align="center">
   <a href="https://github.com/ayoubhry/kernos/releases/latest"><strong>Télécharger pour Windows</strong></a>
   &nbsp;·&nbsp; <a href="https://ayoubhry.github.io/kernos/">Site web</a>
-  &nbsp;·&nbsp; <a href="GUIDE.md">Guide détaillé</a>
+  &nbsp;·&nbsp; <a href="MANUEL.md"><strong>Manuel d'utilisation</strong></a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.4.1-2868df?style=flat-square" alt="Version 0.4.1" />
+  <img src="https://img.shields.io/badge/Version-0.5.0-2868df?style=flat-square" alt="Version 0.5.0" />
   <img src="https://img.shields.io/badge/Windows-10%20et%2011-blue?style=flat-square" alt="Windows 10 et 11" />
-  <img src="https://img.shields.io/badge/Licence-MIT-green?style=flat-square" alt="Licence MIT" />
+  <img src="https://img.shields.io/badge/Licence-GPLv3-green?style=flat-square" alt="Licence GPLv3" />
   <img src="https://img.shields.io/badge/Statut-En%20d%C3%A9veloppement-yellow?style=flat-square" alt="En développement" />
 </p>
 
@@ -40,9 +40,11 @@ Cela sert par exemple à :
 
 | | |
 |---|---|
-| **Installer Linux ou Windows** | Depuis une image ISO, le fichier d'installation d'un système. Alpine Linux, lui, s'installe tout seul. |
+| **Installer Linux ou Windows** | Windows 11 compris. Depuis une image ISO, le fichier d'installation d'un système. Alpine Linux, lui, s'installe tout seul. |
 | **Lancer plusieurs machines** | Chacune dans sa fenêtre, avec de 1 à 16 processeurs. |
 | **Revenir en arrière** | Un *instantané* garde l'état du disque ; vous pouvez y revenir si quelque chose tourne mal. |
+| **Mettre en pause** | Figez une machine et reprenez-la plus tard au même endroit, même après avoir éteint le PC. |
+| **Travailler confortablement** | Le bureau suit la taille de la fenêtre, le son passe par vos haut-parleurs, et le texte se copie entre le PC et la machine. |
 | **Partager un dossier** | Un dossier de votre PC devient accessible dans la machine, sous Linux comme sous Windows. |
 | **Relier les machines** | Créez vos propres réseaux, avec ou sans accès à Internet. |
 | **Vous entraîner aux réseaux** | Le *labo réseau* : un plan où poser et relier PC, serveurs, switchs et routeurs, avec de vraies machines virtuelles si vous voulez. |
@@ -57,7 +59,7 @@ Cela sert par exemple à :
 **Il vous faut** un PC sous Windows 10 ou 11 (64 bits), de préférence sous Windows 11 avec un
 processeur Intel : c'est la seule configuration testée pour l'instant.
 
-1. Téléchargez `Kernos-0.4.1.msi` depuis la
+1. Téléchargez `Kernos-0.5.0.msi` depuis la
    [dernière version](https://github.com/ayoubhry/kernos/releases/latest), puis ouvrez-le.
 2. Windows peut afficher « **Windows a protégé votre ordinateur** » ou « Éditeur inconnu ». C'est
    normal : Kernos n'a pas encore de signature numérique, qui est payante. Cliquez sur
@@ -67,7 +69,8 @@ processeur Intel : c'est la seule configuration testée pour l'instant.
    Redémarrez ensuite le PC.
 4. Lancez Kernos depuis le menu Démarrer.
 
-Pour mettre à jour, ouvrez l'installateur de la nouvelle version : vos machines sont conservées.
+Pour mettre à jour, éteignez vos machines, puis ouvrez l'installateur de la nouvelle version : elles sont
+conservées.
 
 ## Créer sa première machine
 
@@ -87,6 +90,9 @@ Pour mettre à jour, ouvrez l'installateur de la nouvelle version : vos machines
 3. Suivez l'installation, comme sur un vrai PC. À la fin, si Linux demande à redémarrer, cliquez sur
    *Éjecter l'ISO et redémarrer*.
 
+La suite est dans le **[manuel d'utilisation](MANUEL.md)** : réglages, dossier partagé, instantanés, réseaux,
+et que faire en cas de problème.
+
 > [!TIP]
 > Cliquez dans l'écran de la machine pour lui donner le clavier, et en dehors pour le reprendre.
 
@@ -100,8 +106,7 @@ Pour mettre à jour, ouvrez l'installateur de la nouvelle version : vos machines
 <summary><strong>Quels systèmes puis-je installer ?</strong></summary>
 
 La plupart des Linux 64 bits récents devraient convenir. Alpine est le plus testé ; l'installateur de
-Debian a aussi été essayé. Côté Windows, seul Windows Server 2016 a été testé. **Windows 11 ne s'installe pas encore** : il exige des
-composants de sécurité (TPM et Secure Boot) que Kernos ne simule pas. Kernos ne fournit ni les
+Debian a aussi été essayé. Côté Windows, Windows 11 Pro et Windows Server 2016 ont été testés. Kernos ne fournit ni les
 systèmes ni leurs licences.
 </details>
 
@@ -136,7 +141,7 @@ Choisissez d'abord le dossier dans **Configuration**, machine éteinte. Ensuite 
 - **Alpine installé par Kernos** : le dossier est dans `/mnt/partage`.
 - **Autre Linux** : tapez `mount -t virtiofs partage /mnt` en administrateur.
 
-[En savoir plus](GUIDE.md#dossier-partagé)
+[En savoir plus](MANUEL.md#9-partager-un-dossier)
 </details>
 
 <details>
@@ -148,8 +153,8 @@ Dans le dossier `Kernos` de votre dossier personnel. Désinstaller Kernos ne les
 <details>
 <summary><strong>Qu'est-ce qui manque encore ?</strong></summary>
 
-Le son, l'accélération 3D, le copier-coller entre le PC et la machine, et Windows 11. Kernos ne
-fonctionne pour l'instant que sur Windows ; Linux et macOS sont prévus.
+L'accélération 3D, les appareils USB, la copie de fichiers et d'images par le presse-papiers, et les
+machines macOS ou Android. Kernos ne fonctionne pour l'instant que sur Windows ; Linux et macOS sont prévus.
 </details>
 
 ## Et ensuite ?
@@ -158,9 +163,12 @@ fonctionne pour l'instant que sur Windows ; Linux et macOS sont prévus.
 - [x] Réseaux entre machines, labo réseau
 - [x] Instantanés, dossiers partagés, suivi des ressources
 - [x] Installateur
+- [x] Son, copier-coller de texte, écran adapté à la fenêtre
+- [x] Pause et reprise
+- [x] TPM et Secure Boot, pour Windows 11
 - [ ] Signature de l'installateur
-- [ ] Son, accélération 3D
-- [ ] TPM et Secure Boot, pour Windows 11
+- [ ] Accélération 3D, appareils USB
+- [ ] Machines Android et macOS
 - [ ] Kernos sur Linux et macOS
 
 ## Pour les développeurs
@@ -181,4 +189,10 @@ fabrication de l'installateur. Les contributions sont les bienvenues : lisez
 
 ## Licence
 
-Kernos est distribué sous [licence MIT](LICENSE). Windows est une marque de Microsoft.
+Copyright (C) 2026 Ayoub (ayoubhry) et les contributeurs de Kernos.
+
+Kernos est un logiciel libre, distribué sous [licence GNU GPL version 3](LICENSE), sans aucune garantie. Vous
+pouvez l'utiliser, l'étudier, le modifier et le partager. Si vous distribuez une version modifiée, vous devez
+en fournir le code source sous la même licence. Les composants d'autres auteurs gardent la leur.
+
+Windows est une marque de Microsoft.

@@ -4,6 +4,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::BusDevice;
+use crate::state::{self, Archive, Stored};
 
 /// Diviseur normal, et cadence habituelle des interruptions.
 const STATUS_A: u8 = 0x26;
@@ -123,6 +124,10 @@ impl BusDevice for Rtc {
             // Le bit 7 masque les NMI, il ne fait pas partie de l'index.
             self.index = index & 0x7F;
         }
+    }
+
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        self.index.store(state)
     }
 }
 

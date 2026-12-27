@@ -131,15 +131,15 @@ fn rules_editor(ui: &mut Ui, rules: &mut Vec<Rule>, guest: &str) -> bool {
 
 /// Cartes réseau d'une VM.
 pub fn cards_dialog(ui: &mut Ui, machine: &mut Machine, networks: &Networks) -> Option<Action> {
-    let active = machine.is_active();
+    let locked = machine.lock_reason();
     ui.heading("Cartes réseau");
     ui.label(RichText::new(&machine.config.name).color(palette(ui.ctx()).muted));
-    if active {
-        ui.label("Éteignez la VM pour les modifier.");
+    if let Some(reason) = locked {
+        ui.label(reason);
     }
     ui.add_space(4.0);
     let mut changed = false;
-    ui.add_enabled_ui(!active, |ui| {
+    ui.add_enabled_ui(locked.is_none(), |ui| {
         let cards = &mut machine.config.cards;
         let mut removed = None;
         ScrollArea::vertical().max_height(400.0).show(ui, |ui| {

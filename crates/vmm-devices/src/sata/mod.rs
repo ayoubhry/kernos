@@ -19,6 +19,7 @@ use self::ata::Disk;
 use self::atapi::Dvd;
 use crate::DiskImage;
 use crate::pci::{Msi, PciConfig, PciDevice};
+use crate::state::{self, Archive, Handover, Stored, stored};
 
 /// Contrôleur ICH9 d'Intel, reconnu partout.
 const VENDOR: u16 = 0x8086;
@@ -99,6 +100,13 @@ trait Drive: Send {
     /// Signature qui dit au système de quel genre de périphérique il s'agit.
     fn signature(&self) -> u32;
     fn execute(&mut self, command: &Command, buffer: &mut Transfer) -> Reply;
+    fn store(&mut self, state: &mut Archive) -> state::Result;
+}
+
+enum Event {
+    /// Une commande peut être prête.
+    Wake,
+    Store(Handover),
 }
 
 /// Commande reçue de l'invité.
@@ -217,6 +225,24 @@ struct Port {
     /// Change à chaque arrêt : le résultat d'une commande abandonnée est perdu.
     epoch: u32,
 }
+
+// Sans `busy` : une commande en cours s'est terminée avant.
+stored!(Port {
+    signature,
+    command_list,
+    received,
+    interrupts,
+    interrupt_mask,
+    command,
+    status,
+    error,
+    link_control,
+    link_error,
+    issued,
+    slot,
+    halted,
+    epoch,
+});
 
 impl Port {
     fn new(signature: u32) -> Self {
@@ -363,7 +389,7 @@ pub struct Sata {
     msi: Arc<Msi>,
     state: Arc<Mutex<State>>,
     /// Un canal par port ; le fermer arrête son thread.
-    wakers: Vec<Sender<()>>,
+    wakers: Vec<Sender<Event>>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -459,7 +485,7 @@ impl Sata {
                     if port.next_slot().is_some() {
                         // Échoue si le thread a disparu : l'invité verra ses
                         // requêtes expirer, comme avec un disque en panne.
-                        let _ = self.wakers[index].send(());
+                        let _ = self.wakers[index].send(Event::Wake);
                     }
                 }
             }
@@ -494,6 +520,22 @@ impl PciDevice for Sata {
             self.write(offset as u32 + i as u32 * 4, u32::from_le_bytes(*word));
         }
     }
+
+    fn store(&mut self, archive: &mut Archive) -> state::Result {
+        archive.same(&self.wakers.len())?;
+        for waker in &self.wakers {
+            let send = |handover| waker.send(Event::Store(handover)).is_ok();
+            Handover::through(archive, send)?;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.control.store(archive)?;
+        state.interrupts.store(archive)?;
+        state.ports.as_mut_slice().store(archive)?;
+        for waker in &self.wakers {
+            let _ = waker.send(Event::Wake);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Sata {
@@ -515,9 +557,16 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, requests: &Receiver<()>) {
-        while requests.recv().is_ok() {
-            while self.execute_next() {}
+    fn run(mut self, requests: &Receiver<Event>) {
+        while let Ok(event) = requests.recv() {
+            match event {
+                Event::Wake => while self.execute_next() {},
+                Event::Store(handover) => {
+                    if handover.complete(|state| self.drive.store(state)) {
+                        return;
+                    }
+                }
+            }
         }
     }
 

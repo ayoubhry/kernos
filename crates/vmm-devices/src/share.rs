@@ -11,6 +11,8 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::state::{self, Archive, Stored, stored};
+
 /// Numéro du dossier partagé lui-même.
 pub const ROOT: u64 = 1;
 /// Bornent la mémoire de l'hôte qu'un invité peut consommer.
@@ -88,14 +90,20 @@ pub enum Lock {
     Release,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Entry {
     pub inode: u64,
     pub is_dir: bool,
     pub name: String,
 }
+stored!(Entry {
+    inode,
+    is_dir,
+    name
+});
 
 /// Fichier ou dossier que l'invité connaît.
+#[derive(Default)]
 struct Node {
     parent: u64,
     name: String,
@@ -106,6 +114,13 @@ struct Node {
     /// Faux une fois supprimé, tant que l'invité le garde ouvert.
     linked: bool,
 }
+stored!(Node {
+    parent,
+    name,
+    lookups,
+    children,
+    linked
+});
 
 enum Handle {
     File {
@@ -128,6 +143,55 @@ pub struct SharedFolder {
     handles: HashMap<u64, Handle>,
     /// Prochain numéro de nœud ou de fichier ouvert ; jamais réutilisé.
     next: u64,
+}
+
+/// Les fichiers ouverts sont retrouvés par leur nom. L'invité reçoit une erreur
+/// pour ceux qui ont disparu entre-temps.
+impl Stored for SharedFolder {
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        state.same(&self.read_only)?;
+        self.nodes.store(state)?;
+        self.next.store(state)?;
+        // Numéros d'un fichier ouvert et de son nœud ; ouvert en écriture ?
+        let mut files: Vec<((u64, u64), bool)> = Vec::new();
+        let mut directories: Vec<((u64, u64), Vec<Entry>)> = Vec::new();
+        for (&number, handle) in &self.handles {
+            match handle {
+                Handle::File { node, writable, .. } => files.push(((number, *node), *writable)),
+                Handle::Directory { node, entries } => {
+                    directories.push(((number, *node), entries.clone()));
+                }
+            }
+        }
+        files.store(state)?;
+        directories.store(state)?;
+        if !state.is_loading() {
+            return Ok(());
+        }
+        let linked = self.nodes.iter().filter(|(_, node)| node.linked);
+        self.ids = linked
+            .map(|(&id, node)| ((node.parent, node.name.clone()), id))
+            .collect();
+        self.handles.clear();
+        for ((number, node), writable) in files {
+            let mut options = OpenOptions::new();
+            options.read(true).write(writable);
+            let opened = self.existing(node).map(|path| options.open(path));
+            if let Ok(Ok(file)) = opened {
+                let handle = Handle::File {
+                    node,
+                    file,
+                    writable,
+                };
+                self.handles.insert(number, handle);
+            }
+        }
+        for ((number, node), entries) in directories {
+            let handle = Handle::Directory { node, entries };
+            self.handles.insert(number, handle);
+        }
+        Ok(())
+    }
 }
 
 impl SharedFolder {

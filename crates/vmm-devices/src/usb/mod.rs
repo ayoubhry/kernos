@@ -15,6 +15,7 @@ use vmm_hypervisor::InterruptController;
 use self::hid::Hid;
 use crate::input::{EventQueue, Keyboard, Kind, Pointer};
 use crate::pci::{Msi, PciConfig, PciDevice};
+use crate::state::{self, Archive, Stored, stored};
 
 /// Contrôleur générique de Red Hat : seul compte son code de classe.
 const VENDOR: u16 = 0x1B36;
@@ -116,12 +117,17 @@ const CONTEXT_ADDRESS: u64 = 0x000F_FFFF_FFFF_FFF0;
 const MAX_BLOCKS: usize = 4096;
 
 /// Bloc de 16 octets échangé dans les anneaux.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Trb {
     parameter: u64,
     status: u32,
     control: u32,
 }
+stored!(Trb {
+    parameter,
+    status,
+    control
+});
 
 impl Trb {
     fn kind(&self) -> u32 {
@@ -134,6 +140,7 @@ struct Ring {
     address: u64,
     cycle: bool,
 }
+stored!(Ring { address, cycle });
 
 impl Ring {
     /// Depuis un pointeur dont le bit 0 donne le cycle attendu.
@@ -188,6 +195,13 @@ struct Endpoint {
     /// Le paquet était plus court que demandé.
     short: bool,
 }
+stored!(Endpoint {
+    state,
+    ring,
+    answer,
+    done,
+    short
+});
 
 #[derive(Default)]
 struct Slot {
@@ -197,11 +211,18 @@ struct Slot {
     port: Option<usize>,
     endpoints: [Endpoint; 32],
 }
+stored!(Slot {
+    enabled,
+    context,
+    port,
+    endpoints
+});
 
 struct Port {
     status: u32,
     device: Hid,
 }
+stored!(Port { status, device });
 
 struct Controller {
     memory: GuestMemoryMmap,
@@ -228,6 +249,27 @@ struct Controller {
     /// Une interruption reste à envoyer.
     pending: bool,
 }
+
+stored!(Controller {
+    command,
+    status,
+    notifications,
+    command_ring,
+    command_running,
+    contexts,
+    config,
+    ports,
+    slots,
+    interrupts_enabled,
+    moderation,
+    table_len,
+    table,
+    dequeue,
+    enqueue,
+    cycle,
+    waiting,
+    pending,
+});
 
 impl Controller {
     fn reset(&mut self) {
@@ -842,6 +884,16 @@ impl PciDevice for Usb {
         for (i, word) in data.as_chunks::<4>().0.iter().enumerate() {
             controller.write(offset as u32 + i as u32 * 4, u32::from_le_bytes(*word));
         }
+    }
+
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        let mut controller = self.controller.lock().unwrap();
+        controller.store(state)?;
+        if !state.is_loading() {
+            // Une touche ne doit plus rien écrire dans la mémoire de l'invité.
+            controller.command = 0;
+        }
+        Ok(())
     }
 }
 

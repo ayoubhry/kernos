@@ -41,7 +41,7 @@ const E820_RAM: u32 = 1;
 /// Charge tout en RAM et renvoie l'adresse d'entrée du noyau.
 pub fn load(
     memory: &GuestMemoryMmap,
-    cpus: u32,
+    tables: &[u8],
     LinuxBoot {
         kernel,
         initrd,
@@ -101,7 +101,7 @@ pub fn load(
         put(entry + 16, &E820_RAM.to_le_bytes());
     }
     write(memory, BOOT_PARAMS_ADDR, &params)?;
-    write(memory, acpi::RSDP_ADDR, &acpi::build_tables(cpus))?;
+    write(memory, acpi::RSDP_ADDR, tables)?;
     Ok(KERNEL_ADDR + ENTRY_64_OFFSET)
 }
 
@@ -188,7 +188,7 @@ mod tests {
         let memory = memory::allocate(64).unwrap();
         let entry = load(
             &memory,
-            1,
+            &[],
             boot(&kernel(), Some(&[0xAB; 5000]), "console=ttyS0"),
         )
         .unwrap();
@@ -207,16 +207,16 @@ mod tests {
     fn rejects_unusable_input() {
         let memory = memory::allocate(64).unwrap();
         assert!(matches!(
-            load(&memory, 1, boot(b"MZ", None, "")),
+            load(&memory, &[], boot(b"MZ", None, "")),
             Err(Error::InvalidKernel(_))
         ));
         assert!(matches!(
-            load(&memory, 1, boot(&kernel(), None, &"x".repeat(65))),
+            load(&memory, &[], boot(&kernel(), None, &"x".repeat(65))),
             Err(Error::InvalidCommandLine)
         ));
         let small = memory::allocate(16).unwrap();
         assert!(matches!(
-            load(&small, 1, boot(&kernel(), None, "")),
+            load(&small, &[], boot(&kernel(), None, "")),
             Err(Error::GuestImageTooLarge)
         ));
     }

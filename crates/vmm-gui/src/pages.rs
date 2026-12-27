@@ -55,8 +55,7 @@ pub fn components(ui: &mut Ui, library: &Library, hypervisor: &Result<&'static s
                     error,
                 ),
             }
-            let (color, state) =
-                presence(library.files.are_present(false), "Pas encore téléchargé");
+            let (color, state) = presence(library.files.has_alpine(), "Pas encore téléchargé");
             component(
                 ui,
                 color,
@@ -65,13 +64,12 @@ pub fn components(ui: &mut Ui, library: &Library, hypervisor: &Result<&'static s
                 "Système installé dans les nouvelles VM. Téléchargé une seule fois, à la première \
              création.",
             );
-            let (color, state) = presence(library.files.are_present(true), "Pas encore téléchargé");
             component(
                 ui,
-                color,
+                colors.running,
                 "Firmware UEFI",
-                state,
-                "Démarre les VM créées depuis une ISO. Téléchargé une seule fois, à la première création.",
+                "Présent",
+                "Démarre les VM créées depuis une ISO. Fourni avec Kernos.",
             );
         },
     );

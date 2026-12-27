@@ -53,6 +53,10 @@ impl Msi {
         };
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.state.lock().unwrap().enabled
+    }
+
     /// Sans effet tant que le pilote n'a pas activé les interruptions.
     pub fn trigger(&self) {
         let state = self.state.lock().unwrap();
@@ -63,6 +67,7 @@ impl Msi {
                 destination: (state.address >> 12) as u8,
                 logical: state.address & (1 << 2) != 0,
                 lowest_priority: state.data >> 8 & 0b111 == 1,
+                level: false,
             });
         }
     }

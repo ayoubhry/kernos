@@ -36,6 +36,11 @@ const CONFIG_FILE: &str = "vm.toml";
 const DISK_FILE: &str = "disque.img";
 /// Disque en cours de copie ; sans `vm.toml` à côté, l'importation a été coupée.
 const PARTIAL_DISK_FILE: &str = "disque.partiel";
+/// État d'une VM en pause ; n'existe que pendant ce temps.
+const PAUSE_FILE: &str = "pause.etat";
+/// Mémoire de la puce TPM. Elle va avec le disque : sans elle, un disque chiffré ne
+/// s'ouvre plus.
+const TPM_FILE: &str = "puce.tpm";
 /// Affiché par `alpine-install.sh` quand tout s'est bien passé.
 const INSTALL_SUCCESS: &str = "INSTALLATION REUSSIE";
 const BOOT_OPTIONS: &str = "root=/dev/vda rootfstype=ext4 modules=virtio_pci,virtio_blk,ext4";
@@ -93,10 +98,29 @@ pub struct Uefi {
     /// ISO insérée, démarrée avant le disque.
     pub iso: Option<PathBuf>,
     pub resolution: (u32, u32),
+    /// Le bureau prend la taille de sa fenêtre, une fois démarré.
+    #[serde(default = "yes")]
+    pub resizable: bool,
     /// Matériel dont Windows a les pilotes. Un système installé ne supporterait
     /// pas d'en changer.
     #[serde(default)]
     pub windows: bool,
+    /// Joue le son de la VM sur cet ordinateur. Absent des VM créées avant ce
+    /// réglage.
+    #[serde(default = "yes")]
+    pub sound: bool,
+    /// Partage le texte copié avec la VM. Jamais sans que l'utilisateur
+    /// l'ait demandé : la VM peut lire ce qu'il copie.
+    #[serde(default)]
+    pub clipboard: bool,
+    /// Puce TPM et démarrage sécurisé, qu'exige Windows 11. Un système que Microsoft
+    /// n'a pas signé, comme Alpine, ne démarre alors plus.
+    #[serde(default)]
+    pub security: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Dossier de l'ordinateur visible depuis la VM.
@@ -144,6 +168,9 @@ pub enum Status {
     /// Numéro de l'étape en cours, parmi [`Machine::install_step_count`].
     Installing(usize),
     Running,
+    /// Sa mémoire s'écrit sur le disque.
+    Pausing,
+    Paused,
     Tidying,
 }
 
@@ -163,6 +190,8 @@ pub struct Machine {
     /// Réglages modifiés, pas encore enregistrés.
     pub unsaved: bool,
     usage: Option<(Instant, u64, u64)>,
+    /// Taille du fichier où la VM est en pause, si elle l'est.
+    paused: Option<u64>,
 }
 
 impl Machine {
@@ -176,6 +205,7 @@ impl Machine {
     fn new(dir: PathBuf, config: Config) -> Self {
         Self {
             journal: Journal::open(&dir),
+            paused: paused_size(&dir),
             dir,
             config,
             activity: Activity::Off,
@@ -238,6 +268,7 @@ impl Machine {
 
     pub fn status(&self) -> Status {
         match &self.activity {
+            Activity::Off if self.paused.is_some() => Status::Paused,
             Activity::Off if self.config.installed => Status::Off,
             Activity::Off => Status::Incomplete,
             Activity::Importing(_) => Status::Importing,
@@ -247,6 +278,7 @@ impl Machine {
                 let reached = |&(marker, _): &(&str, &str)| screen.contains(marker);
                 Status::Installing(INSTALL_STEPS.iter().rposition(reached).unwrap_or(0))
             }
+            Activity::Running(session) if session.is_pausing() => Status::Pausing,
             Activity::Running(_) => Status::Running,
             Activity::Tidying(_) => Status::Tidying,
         }
@@ -254,6 +286,23 @@ impl Machine {
 
     pub fn is_active(&self) -> bool {
         !matches!(self.activity, Activity::Off)
+    }
+
+    /// Pourquoi la VM ne peut pas changer pour l'instant : elle s'en sert déjà.
+    pub fn lock_reason(&self) -> Option<&'static str> {
+        match self.status() {
+            Status::Paused => {
+                Some("La VM est en pause : reprenez-la puis éteignez-la, ou abandonnez sa pause.")
+            }
+            _ if self.is_active() => Some("Éteignez d'abord la VM."),
+            _ => None,
+        }
+    }
+
+    /// Place prise sur le disque par une VM en pause.
+    pub fn paused_size(&self) -> Option<u64> {
+        // Le fichier disparaît dès la reprise.
+        self.paused.filter(|_| !self.is_active())
     }
 
     pub fn install_step_count() -> usize {
@@ -315,18 +364,20 @@ impl Machine {
 
     /// À appeler à chaque image, sans quoi la fenêtre se ferme.
     pub fn show_window(&mut self, ctx: &Context) -> Vec<Request> {
+        let pausing = self.status() == Status::Pausing;
         let Some(window) = &mut self.window else {
             return Vec::new();
         };
         let uefi = self.config.uefi.as_ref();
         let keys = match &self.activity {
-            Activity::Running(session) => Some(session.keys()),
+            Activity::Running(session) if !session.is_pausing() => Some(session.keys()),
             // L'installateur, lui, n'attend rien.
             _ => None,
         };
         let shown = Shown {
             name: self.config.name.clone(),
             running: keys.is_some(),
+            pausing,
             is_windows: uefi.is_some_and(|uefi| uefi.windows),
             restart_pending: self.restart_pending,
             resolution: uefi.map(|uefi| uefi.resolution),
@@ -361,13 +412,14 @@ impl Machine {
         }
         self.error = None;
         self.restart_pending = false;
-        let result = if files.are_present(self.config.uefi.is_some()) {
+        let is_ready = self.paused.is_some() || self.config.uefi.is_some() || files.has_alpine();
+        let result = if is_ready {
             self.launch(files, networks, repaint)
         } else {
             self.terminal = None;
             self.screen = None;
             self.window = None;
-            let result = files.download(self.config.uefi.is_some(), repaint.clone());
+            let result = files.download(repaint.clone());
             self.activity = Activity::Downloading(result);
             Ok(())
         };
@@ -386,8 +438,12 @@ impl Machine {
         let config = &self.config;
         let memory = size_text(config.memory_mib << 20);
         let plural = if config.cpus > 1 { "s" } else { "" };
+        let start = match self.paused {
+            Some(_) => "Reprise",
+            None => "Démarrage",
+        };
         let mut text = format!(
-            "Démarrage : {memory} de mémoire, {} processeur{plural}",
+            "{start} : {memory} de mémoire, {} processeur{plural}",
             config.cpus
         );
         if let Some(iso) = self.iso() {
@@ -437,6 +493,28 @@ impl Machine {
         }
     }
 
+    /// Fige la VM, qui reprendra au même point même si Kernos ou l'ordinateur
+    /// s'éteint entre-temps.
+    pub fn pause(&mut self) {
+        if let Activity::Running(session) = &mut self.activity {
+            session.pause();
+        }
+    }
+
+    /// Comme une coupure de courant : la VM redémarrera depuis son disque.
+    pub fn discard_pause(&mut self) -> Result<(), String> {
+        if self.is_active() || self.paused.is_none() {
+            return Ok(());
+        }
+        fs::remove_file(self.dir.join(PAUSE_FILE))
+            .map_err(|e| format!("abandon de la pause impossible : {e}"))?;
+        self.paused = None;
+        self.terminal = None;
+        self.screen = None;
+        self.journal.write("Pause abandonnée");
+        Ok(())
+    }
+
     fn boot(
         &mut self,
         files: &Files,
@@ -444,7 +522,7 @@ impl Machine {
         repaint: &Repaint,
     ) -> Result<(), String> {
         let mut options = match &self.config.uefi {
-            Some(uefi) => files.uefi_options(uefi, &self.config, &self.disk())?,
+            Some(uefi) => files.uefi_options(uefi, &self.config, &self.dir)?,
             None => {
                 let mut options = files.boot_options(&self.config, &self.disk());
                 options.extend(["--append".into(), BOOT_OPTIONS.into()]);
@@ -462,6 +540,7 @@ impl Machine {
         {
             options.extend(files.share_options(share)?);
         }
+        options.extend(["--state".into(), self.dir.join(PAUSE_FILE).into()]);
         self.journal.write(&self.summary(networks));
         let has_screen = self.config.uefi.is_some();
         let repaint = repaint.with_window(self.window_id());
@@ -499,6 +578,15 @@ impl Machine {
 
     /// Prend acte de ce qui s'est terminé depuis le dernier appel.
     fn update(&mut self, files: &Files, networks: &mut Networks, repaint: &Repaint) {
+        if let Activity::Running(session) = &mut self.activity
+            && session.take_refusal()
+        {
+            let memory = size_text(self.config.memory_mib << 20);
+            self.report(format!(
+                "la mise en pause a échoué, et la VM continue. Vérifiez qu'il reste un peu plus \
+                 de {memory} libres sur le disque du PC ; le journal donne la raison exacte."
+            ));
+        }
         let result = match &mut self.activity {
             // La bibliothèque suit les importations, qui peuvent retirer la VM.
             Activity::Off | Activity::Importing(_) => return,
@@ -545,11 +633,13 @@ impl Machine {
                     Exit::PoweredOff => "La VM s'est éteinte",
                     Exit::Reboot => "La VM redémarre",
                     Exit::Stopped => "Arrêt forcé",
+                    Exit::Paused => "La VM est en pause",
                     Exit::Failed(_) => "La VM s'est arrêtée brutalement",
                 };
                 let uptime = duration_text(session.started.elapsed());
                 self.journal.write(&format!("{end}, après {uptime}"));
                 self.activity = Activity::Off;
+                self.paused = paused_size(&self.dir);
                 match exit {
                     Exit::Reboot if self.has_windows_on_disk() => self
                         .eject()
@@ -560,7 +650,7 @@ impl Machine {
                         Ok(())
                     }
                     Exit::Reboot => self.boot(files, networks, repaint),
-                    Exit::PoweredOff | Exit::Stopped => {
+                    Exit::PoweredOff | Exit::Stopped | Exit::Paused => {
                         self.window = None;
                         Ok(())
                     }
@@ -581,9 +671,7 @@ pub struct Files {
     /// Dossiers des données et du programme, qu'une VM ne doit pas modifier.
     own: [PathBuf; 2],
     alpine: PathBuf,
-    firmware: PathBuf,
     download_script: PathBuf,
-    firmware_script: PathBuf,
     install_script: PathBuf,
 }
 
@@ -596,11 +684,7 @@ impl Files {
         newest.unwrap_or_else(|| self.alpine.join("alpine.iso"))
     }
 
-    /// Vrai si une VM UEFI, ou Alpine, peut démarrer sans rien télécharger.
-    pub fn are_present(&self, uefi: bool) -> bool {
-        if uefi {
-            return self.firmware.is_file();
-        }
+    pub fn has_alpine(&self) -> bool {
         self.iso().is_file()
     }
 
@@ -625,22 +709,34 @@ impl Files {
         &self,
         uefi: &Uefi,
         config: &Config,
-        disk: &Path,
+        dir: &Path,
     ) -> Result<Vec<OsString>, String> {
         let (width, height) = uefi.resolution;
         let mut options = vec![
-            "--firmware".into(),
-            self.firmware.clone().into(),
+            "--uefi".into(),
             format!("--display={width}x{height}").into(),
             "--memory".into(),
             config.memory_mib.to_string().into(),
             "--cpus".into(),
             config.cpus.to_string().into(),
             "--disk".into(),
-            disk.into(),
+            dir.join(&config.disk).into(),
         ];
         if uefi.windows {
             options.push("--windows".into());
+        }
+        if uefi.sound {
+            options.push("--sound".into());
+        }
+        if uefi.resizable {
+            options.push("--resizable".into());
+        }
+        if uefi.clipboard {
+            options.push("--clipboard".into());
+        }
+        if uefi.security {
+            options.extend(["--tpm".into(), dir.join(TPM_FILE).into()]);
+            options.push("--secure-boot".into());
         }
         if let Some(iso) = &uefi.iso {
             if !iso.is_file() {
@@ -681,18 +777,13 @@ impl Files {
         Ok(options)
     }
 
-    /// Télécharge et vérifie le firmware UEFI, ou Alpine, en arrière-plan.
-    fn download(&self, uefi: bool, repaint: Repaint) -> Receiver<Result<(), String>> {
-        let firmware = self.firmware.parent().unwrap_or(&self.firmware);
-        let (script, folder, what) = match uefi {
-            true => (&self.firmware_script, firmware, "du firmware UEFI"),
-            false => (&self.download_script, self.alpine.as_path(), "d'Alpine"),
-        };
+    /// Télécharge et vérifie Alpine en arrière-plan.
+    fn download(&self, repaint: Repaint) -> Receiver<Result<(), String>> {
         let mut command = Command::new("powershell.exe");
         command
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(script)
-            .arg(folder);
+            .arg(&self.download_script)
+            .arg(&self.alpine);
         hide_console(&mut command);
         let (tx, rx) = channel();
         thread::spawn(move || {
@@ -700,9 +791,9 @@ impl Files {
                 Ok(output) if output.status.success() => Ok(()),
                 Ok(output) => {
                     let details = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                    Err(format!("téléchargement {what} impossible\n{details}"))
+                    Err(format!("téléchargement d'Alpine impossible\n{details}"))
                 }
-                Err(e) => Err(format!("téléchargement {what} impossible : {e}")),
+                Err(e) => Err(format!("téléchargement d'Alpine impossible : {e}")),
             };
             // Échoue si l'interface s'est fermée entre-temps.
             let _ = tx.send(result);
@@ -732,8 +823,6 @@ impl Library {
                     scripts.parent().unwrap_or(scripts).to_owned(),
                 ],
                 alpine: data.join("alpine"),
-                firmware: data.join("firmware").join("CLOUDHV.fd"),
-                firmware_script: scripts.join("fetch-firmware.ps1"),
                 download_script: scripts.join("fetch-alpine.ps1"),
                 install_script: scripts.join("alpine-install.sh"),
             },
@@ -851,7 +940,11 @@ impl Library {
             uefi: new.iso.map(|iso| Uefi {
                 iso: Some(iso),
                 resolution: RESOLUTIONS[0],
+                resizable: true,
                 windows: new.windows,
+                sound: true,
+                clipboard: false,
+                security: new.windows,
             }),
             share: None,
             snapshots: Vec::new(),
@@ -879,6 +972,9 @@ impl Library {
         if !config.installed {
             return Err("cette VM n'est pas entièrement installée".into());
         }
+        if paused_size(source).is_some() {
+            return Err("cette VM est en pause ; reprenez-la et éteignez-la d'abord".into());
+        }
         let from = source.join(&config.disk);
         config.disk = DISK_FILE.into();
         config.snapshots.clear();
@@ -901,10 +997,12 @@ impl Library {
             .map_err(|e| format!("création du dossier de la VM impossible : {e}"))?;
 
         let (tx, rx) = channel();
-        let (to, repaint) = (dir.clone(), repaint.clone());
+        let (source, to) = (source.to_owned(), dir.clone());
+        let repaint = repaint.clone();
         thread::spawn(move || {
             let partial = to.join(PARTIAL_DISK_FILE);
             let result = copy_disk(&from, &partial)
+                .and_then(|()| copy_or_remove(&source.join(TPM_FILE), &to.join(TPM_FILE)))
                 .and_then(|()| fs::rename(&partial, to.join(DISK_FILE)))
                 .map_err(|e| format!("copie de {} impossible : {e}", from.display()));
             // Échoue si l'interface s'est fermée entre-temps.
@@ -991,14 +1089,14 @@ impl Library {
     /// destinées, si elle n'est pas parmi `taken`, ou une nouvelle.
     pub fn lab_card(&mut self, index: usize, taken: &[Mac]) -> Result<Mac, String> {
         let machine = &mut self.machines[index];
-        let active = machine.is_active();
+        let is_locked = machine.lock_reason().is_some();
         let cards = &mut machine.config.cards;
         let free = |card: &&Card| card.link == Link::Lab && !taken.contains(&card.mac);
         if let Some(card) = cards.iter().find(free) {
             return Ok(card.mac);
         }
         let name = &machine.config.name;
-        if active {
+        if is_locked {
             return Err(format!(
                 "éteignez d'abord « {name} » : Kernos doit lui ajouter une carte réseau"
             ));
@@ -1060,11 +1158,32 @@ impl Library {
         self.machines.iter().filter(|m| m.is_active()).count()
     }
 
+    /// Met en pause toutes les VM en marche.
+    pub fn pause_all(&mut self) {
+        self.machines.iter_mut().for_each(Machine::pause);
+    }
+
+    pub fn is_any_running(&self) -> bool {
+        self.machines.iter().any(|m| m.status() == Status::Running)
+    }
+
+    /// Vrai si toutes les VM actives peuvent se mettre en pause.
+    pub fn can_pause_all(&self) -> bool {
+        let mut active = self.machines.iter().filter(|m| m.is_active());
+        active.all(|m| matches!(m.status(), Status::Running | Status::Pausing))
+    }
+
     /// Vrai si les seules VM actives rangent leur disque.
     pub fn is_only_tidying(&self) -> bool {
         let mut active = self.machines.iter().filter(|m| m.is_active());
         active.all(|m| m.status() == Status::Tidying)
     }
+}
+
+/// Taille de l'état enregistré par la VM de ce dossier, si elle est en pause.
+fn paused_size(dir: &Path) -> Option<u64> {
+    let metadata = fs::metadata(dir.join(PAUSE_FILE)).ok()?;
+    Some(metadata.len())
 }
 
 /// Copie un disque sans écrire ses zones vides : la copie reste creuse.
@@ -1085,6 +1204,19 @@ fn copy_disk(from: &Path, to: &Path) -> io::Result<()> {
         offset += len as u64;
     }
     target.flush()
+}
+
+/// Met `to` dans l'état de `from` : même contenu, ou absent comme lui.
+fn copy_or_remove(from: &Path, to: &Path) -> io::Result<()> {
+    let absent = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    match fs::copy(from, to) {
+        Ok(_) => Ok(()),
+        Err(e) if absent(&e) => match fs::remove_file(to) {
+            Err(e) if !absent(&e) => Err(e),
+            _ => Ok(()),
+        },
+        Err(e) => Err(e),
+    }
 }
 
 /// Efface le reste d'une importation coupée par la fermeture de l'interface.
@@ -1377,13 +1509,45 @@ pub mod tests {
         let options = |library: &Library| {
             let config = &library.machines[0].config;
             let uefi = config.uefi.as_ref().unwrap();
-            library.files.uefi_options(uefi, config, "d".as_ref())
+            library.files.uefi_options(uefi, config, "dossier".as_ref())
         };
         assert!(library.machines[0].status() == Status::Off);
         assert!(options(&library).unwrap().contains(&iso.clone().into()));
         assert!(!options(&library).unwrap().contains(&"--windows".into()));
         library.machines[0].config.uefi.as_mut().unwrap().windows = true;
         assert!(options(&library).unwrap().contains(&"--windows".into()));
+
+        // Le son est là d'office, même pour une VM d'avant ce réglage.
+        assert!(options(&library).unwrap().contains(&"--sound".into()));
+        library.machines[0].config.uefi.as_mut().unwrap().sound = false;
+        assert!(!options(&library).unwrap().contains(&"--sound".into()));
+        let old = "iso = 'a.iso'\nresolution = [1280, 720]";
+        assert!(toml::from_str::<Uefi>(old).unwrap().sound);
+
+        // L'écran suit la fenêtre d'office.
+        assert!(toml::from_str::<Uefi>(old).unwrap().resizable);
+        let resizable = "--resizable".into();
+        assert!(options(&library).unwrap().contains(&resizable), "Windows");
+
+        // Ni puce ni démarrage sécurisé pour une VM d'avant ce réglage.
+        assert!(!toml::from_str::<Uefi>(old).unwrap().security);
+        let chip = Path::new("dossier").join(TPM_FILE).into();
+        assert!(!options(&library).unwrap().contains(&chip));
+        library.machines[0].config.uefi.as_mut().unwrap().security = true;
+        assert!(options(&library).unwrap().contains(&chip));
+
+        // Le presse-papiers n'est partagé que sur demande.
+        assert!(!toml::from_str::<Uefi>(old).unwrap().clipboard);
+        let clipboard = "--clipboard".into();
+        assert!(!options(&library).unwrap().contains(&clipboard));
+        library.machines[0].config.uefi.as_mut().unwrap().clipboard = true;
+        assert!(options(&library).unwrap().contains(&clipboard), "Windows");
+        library.machines[0].config.uefi.as_mut().unwrap().windows = false;
+        assert!(options(&library).unwrap().contains(&clipboard));
+        assert!(options(&library).unwrap().contains(&resizable));
+        library.machines[0].config.uefi.as_mut().unwrap().resizable = false;
+        assert!(!options(&library).unwrap().contains(&resizable));
+
         fs::remove_file(&iso).unwrap();
         assert!(options(&library).is_err(), "ISO disparue");
         library.machines[0].config.uefi.as_mut().unwrap().iso = None;
@@ -1418,7 +1582,11 @@ pub mod tests {
         config.uefi = Some(Uefi {
             iso: None,
             resolution: RESOLUTIONS[0],
+            resizable: true,
             windows: true,
+            sound: true,
+            clipboard: false,
+            security: false,
         });
         assert!(!config.can_share());
         config.cards[0].link = Link::Nat;
@@ -1436,6 +1604,33 @@ pub mod tests {
         wait_until_idle(&mut library);
         let shares = library.machines.iter().filter(|m| m.config.share.is_some());
         assert_eq!((library.machines.len(), shares.count()), (2, 1));
+    }
+
+    #[test]
+    fn a_paused_machine_stays_as_it_is_until_resumed_or_given_up() {
+        let root = TempRoot::new("pause");
+        let mut library = open(&root.0);
+        library.create(new_machine("Figée")).unwrap();
+        library.machines[0].config.installed = true;
+        library.machines[0].save().unwrap();
+        fs::write(library.machines[0].dir.join(PAUSE_FILE), [0; 9]).unwrap();
+
+        let mut library = open(&root.0);
+        let machine = &mut library.machines[0];
+        assert!(machine.status() == Status::Paused && !machine.is_active());
+        assert_eq!(machine.paused_size(), Some(9));
+        assert!(machine.lock_reason().is_some());
+        assert!(machine.take_snapshot("a", &repaint()).is_err());
+        let file = machine.dir.join(CONFIG_FILE);
+        assert!(library.lab_card(0, &[]).is_err());
+        assert!(library.import(&file, &repaint()).is_err());
+
+        library.machines[0].discard_pause().unwrap();
+        assert!(library.machines[0].lock_reason().is_none());
+        let mut library = open(&root.0);
+        assert!(library.machines[0].status() == Status::Off);
+        library.machines[0].take_snapshot("a", &repaint()).unwrap();
+        wait_until_idle(&mut library);
     }
 
     #[test]

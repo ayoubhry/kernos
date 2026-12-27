@@ -27,10 +27,15 @@ const UNSUPPORTED: Status = ERROR | 3;
 const OPEN_BY_DRIVER: u32 = 0x10;
 const BOOT_SERVICES_DATA: u32 = 4;
 const PCI_WIDTH_U32: u32 = 2;
-/// Capacité PCI où `display.rs` range l'adresse, la largeur et la hauteur.
+/// Opération et attribut de `PciIo::attributes`.
+const ENABLE: u32 = 2;
+const MEMORY: u64 = 0x200;
+/// BAR de l'image, placé par le firmware.
+const IMAGE_BAR: u32 = 0x18;
+/// Capacité PCI où `display.rs` range la largeur et la hauteur.
 const SCREEN_CONFIG: u32 = 0x44;
-/// Fabricant et modèle, comme dans `display.rs`.
-const SCREEN_ID: u32 = 0x5653_1234;
+/// Fabricant et modèle : `display.rs`, puis `virtio/gpu.rs`.
+const SCREEN_IDS: [u32; 2] = [0x5653_1234, 0x1050_1AF4];
 
 #[repr(C)]
 struct Guid(u32, u16, u16, [u8; 8]);
@@ -79,6 +84,8 @@ struct BootServices {
 struct PciIo {
     before: [usize; 6],
     read_config: extern "efiapi" fn(*const PciIo, u32, u32, usize, *mut c_void) -> Status,
+    before_attributes: [usize; 8],
+    attributes: extern "efiapi" fn(*const PciIo, u32, u64, *mut u64) -> Status,
 }
 
 #[repr(C)]
@@ -324,7 +331,7 @@ extern "efiapi" fn supported(
         Ok(pci) => {
             let [id] = read_config(pci, 0);
             close_pci(this, device);
-            if id == SCREEN_ID { SUCCESS } else { UNSUPPORTED }
+            if SCREEN_IDS.contains(&id) { SUCCESS } else { UNSUPPORTED }
         }
         Err(error) => error,
     }
@@ -339,7 +346,15 @@ extern "efiapi" fn start(
         Ok(pci) => pci,
         Err(error) => return error,
     };
-    let [base, width, height] = read_config(pci, SCREEN_CONFIG);
+    // Le firmware n'allume la mémoire d'une carte qu'à la demande de son pilote.
+    // SAFETY: protocole ouvert par `open_pci`.
+    let status = unsafe { ((*pci).attributes)(pci, ENABLE, MEMORY, null_mut()) };
+    if status != SUCCESS {
+        close_pci(this, device);
+        return status;
+    }
+    let [base] = read_config(pci, IMAGE_BAR);
+    let [width, height] = read_config(pci, SCREEN_CONFIG);
     let driver = DRIVER.0.get();
     // SAFETY: rien n'utilise encore ces champs, publiés juste après.
     let output = unsafe {

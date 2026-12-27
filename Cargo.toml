@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/vmm-cli",
+    "crates/vmm-clipboard",
     "crates/vmm-core",
     "crates/vmm-devices",
     "crates/vmm-gui",
@@ -9,24 +10,27 @@ members = [
     "crates/vmm-lab",
     "crates/vmm-net",
     "crates/vmm-smb",
+    "crates/vmm-tpm",
 ]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 publish = false
-license = "MIT"
+license = "GPL-3.0-only"
 repository = "https://github.com/ayoubhry/kernos"
 authors = ["ayoubhry"]
 
 [workspace.dependencies]
 vmm-cli = { path = "crates/vmm-cli" }
+vmm-clipboard = { path = "crates/vmm-clipboard" }
 vmm-core = { path = "crates/vmm-core" }
 vmm-devices = { path = "crates/vmm-devices" }
 vmm-hypervisor = { path = "crates/vmm-hypervisor" }
 vmm-lab = { path = "crates/vmm-lab" }
 vmm-net = { path = "crates/vmm-net" }
 vmm-smb = { path = "crates/vmm-smb" }
+vmm-tpm = { path = "crates/vmm-tpm" }
 # `rawfd`, actif par défaut, n'existe que sous Unix.
 vm-memory = { version = "0.18.0", default-features = false, features = ["backend-mmap"] }
 
@@ -48,6 +52,7 @@ opt-level = "s"
 
 [profile.release.package]
 mio.opt-level = 3
+num-bigint.opt-level = 3
 sha2.opt-level = 3
 smoltcp.opt-level = 3
 vm-memory.opt-level = 3

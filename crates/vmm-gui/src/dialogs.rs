@@ -1,6 +1,8 @@
 //! Fenêtres posées par-dessus l'interface.
 
-use eframe::egui::{self, Align, Context, Frame, Id, Layout, Modal, RichText, TextEdit, Ui, vec2};
+use eframe::egui::{
+    self, Align, Context, Frame, Id, Layout, Modal, RichText, ScrollArea, TextEdit, Ui, vec2,
+};
 
 use crate::app::Action;
 use crate::library::{Config, Library, Machine, NetworkForm, Networks, NewMachine, RESOLUTIONS};
@@ -9,6 +11,9 @@ use crate::network_view::{cards_dialog, cards_text, link_choice, network_dialog}
 use crate::theme::{self, danger_button, palette, primary_button};
 use crate::widgets::{field_label, host_cpus, iso_text, pick_row, resource_sliders, size_slider};
 
+/// Ce que demandent, sous Windows, l'écran adaptatif et le presse-papiers.
+const WINDOWS_TOOLS: &str =
+    "Une seule fois, dans la VM, ouvrez le CD « Kernos » et lancez « KERNOS ».";
 const DISK_RANGE: std::ops::RangeInclusive<u64> = 1024..=131_072;
 
 /// Les nombres sont des indices de VM.
@@ -16,6 +21,7 @@ pub enum Dialog {
     New(Creation),
     Settings(usize),
     Stop(usize),
+    DiscardPause(usize),
     Delete(usize),
     RestoreSnapshot {
         index: usize,
@@ -33,6 +39,8 @@ pub enum Dialog {
     /// Nom du labo réseau ouvert.
     DeleteLab(String),
     Quit,
+    /// Kernos quittera quand toutes les VM seront en pause.
+    Pausing,
 }
 
 /// Formulaire de création.
@@ -83,7 +91,7 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, library: &mut Library) -> Option
     let response = Modal::new(Id::unique("dialogue"))
         .frame(frame)
         .show(ctx, |ui| {
-            let wide = matches!(dialog, Dialog::Cards(_) | Dialog::Network(_));
+            let wide = matches!(dialog, Dialog::Cards(_) | Dialog::Network(_) | Dialog::Quit);
             ui.set_width(if wide { 480.0 } else { 420.0 });
             content(ui, dialog, library)
         });
@@ -94,7 +102,7 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, library: &mut Library) -> Option
 fn content(ui: &mut Ui, dialog: &mut Dialog, library: &mut Library) -> Option<Action> {
     match dialog {
         Dialog::New(new) => {
-            let download = !library.files.are_present(new.from_iso);
+            let download = !library.files.has_alpine();
             creation_form(ui, new, download, &library.networks)
         }
         Dialog::Settings(index) => {
@@ -138,6 +146,17 @@ fn content(ui: &mut Ui, dialog: &mut Dialog, library: &mut Library) -> Option<Ac
                 Action::Stop(*index),
             )
         }
+        Dialog::DiscardPause(index) => confirmation(
+            ui,
+            &format!(
+                "Abandonner la pause de « {} » ?",
+                library.machines[*index].config.name
+            ),
+            "C'est comme débrancher un PC : les programmes ouverts et le travail non enregistré \
+             dans la VM seront perdus. Son disque reste, et elle redémarrera normalement.",
+            "Abandonner la pause",
+            Action::DiscardPause(*index),
+        ),
         Dialog::Delete(index) => confirmation(
             ui,
             &format!("Supprimer « {} » ?", library.machines[*index].config.name),
@@ -179,21 +198,52 @@ fn content(ui: &mut Ui, dialog: &mut Dialog, library: &mut Library) -> Option<Ac
             "Quitter quand même",
             Action::Quit,
         ),
-        Dialog::Quit => {
-            let title = match library.active_count() {
-                0 | 1 => "Une VM est encore active".into(),
-                n => format!("{n} VM sont encore actives"),
-            };
-            confirmation(
-                ui,
-                &title,
-                "Quitter Kernos en forcera l'arrêt : le travail non enregistré dans les VM sera \
-                 perdu.",
-                "Forcer l'arrêt et quitter",
-                Action::Quit,
-            )
+        Dialog::Quit => quit_dialog(ui, library),
+        Dialog::Pausing => {
+            ui.label(RichText::new("Mise en pause…").font(theme::strong(18.0)));
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Kernos se fermera dès que l'état des VM sera enregistré.");
+            });
+            ui.add_space(16.0);
+            buttons(ui, |_| false).map(|_| Action::Close)
         }
     }
+}
+
+fn quit_dialog(ui: &mut Ui, library: &Library) -> Option<Action> {
+    let title = match library.active_count() {
+        0 | 1 => "Une VM est encore active".into(),
+        n => format!("{n} VM sont encore actives"),
+    };
+    let force = "Forcer l'arrêt et quitter";
+    if !library.can_pause_all() {
+        return confirmation(
+            ui,
+            &title,
+            "Quitter Kernos en forcera l'arrêt : le travail non enregistré dans les VM sera perdu.",
+            force,
+            Action::Quit,
+        );
+    }
+    ui.label(RichText::new(title).font(theme::strong(18.0)));
+    ui.label(
+        "En pause, une VM garde ses programmes ouverts et reprendra au même point. Forcer l'arrêt \
+         fait perdre le travail non enregistré.",
+    );
+    ui.add_space(16.0);
+    let mut action = None;
+    let answer = buttons(ui, |ui| {
+        let pause = primary_button(ui.ctx(), "Mettre en pause et quitter");
+        if ui.add(pause).clicked() {
+            action = Some(Action::PauseAndQuit);
+        }
+        if ui.add(danger_button(ui.ctx(), force)).clicked() {
+            action = Some(Action::Quit);
+        }
+        action.is_some()
+    });
+    action.or(answer.map(|_| Action::Close))
 }
 
 fn settings(
@@ -203,14 +253,16 @@ fn settings(
     networks: &Networks,
 ) -> Option<Action> {
     let colors = palette(ui.ctx());
-    let active = machine.is_active();
+    let (active, locked) = (machine.is_active(), machine.lock_reason());
     ui.heading("Configuration");
-    if active {
-        ui.label(RichText::new("Éteignez la VM pour la modifier.").color(colors.muted));
+    if let Some(reason) = locked {
+        ui.label(RichText::new(reason).color(colors.muted));
     }
     let mut changed = false;
     let mut action = None;
-    ui.add_enabled_ui(!active, |ui| {
+    // Le titre et les boutons restent visibles dans une petite fenêtre.
+    let height = ui.ctx().content_rect().height() - 190.0;
+    let fields = |ui: &mut Ui| {
         let config = &mut machine.config;
         field_label(ui, "Nom");
         let edit = TextEdit::singleline(&mut config.name).desired_width(f32::INFINITY);
@@ -237,6 +289,38 @@ fn settings(
                         .changed();
                 }
             });
+        let text = "Adapter ensuite le bureau à la taille de la fenêtre";
+        changed |= ui.checkbox(&mut uefi.resizable, text).changed();
+        if uefi.windows && uefi.resizable {
+            ui.label(RichText::new(WINDOWS_TOOLS).small().color(colors.muted));
+        }
+        field_label(ui, "Son");
+        let text = "Entendre la VM sur les haut-parleurs de cet ordinateur";
+        changed |= ui.checkbox(&mut uefi.sound, text).changed();
+        field_label(ui, "Presse-papiers");
+        let text = "Copier et coller du texte entre cet ordinateur et la VM";
+        changed |= ui.checkbox(&mut uefi.clipboard, text).changed();
+        if uefi.clipboard {
+            let program = if uefi.windows {
+                WINDOWS_TOOLS
+            } else {
+                "Le paquet spice-vdagent doit y être installé."
+            };
+            let text =
+                format!("La VM peut lire le texte que vous copiez sur cet ordinateur. {program}");
+            ui.label(RichText::new(text).small().color(colors.muted));
+        }
+        field_label(ui, "Sécurité");
+        let text = "Puce TPM et démarrage sécurisé, exigés par Windows 11";
+        changed |= ui.checkbox(&mut uefi.security, text).changed();
+        let help = if uefi.windows {
+            "Si le disque de la VM est chiffré (BitLocker), gardez ce réglage : sans lui, Windows \
+             demandera sa clé de récupération."
+        } else {
+            "La VM ne démarre alors que les systèmes signés par Microsoft : la plupart des grands \
+             Linux, mais pas Alpine."
+        };
+        ui.label(RichText::new(help).small().color(colors.muted));
         field_label(ui, "ISO insérée");
         let mut eject = false;
         if pick_row(ui, &iso_text(uefi.iso.as_deref()), |ui| {
@@ -248,6 +332,9 @@ fn settings(
             uefi.iso = None;
             changed = true;
         }
+    };
+    ui.add_enabled_ui(locked.is_none(), |ui| {
+        ScrollArea::vertical().max_height(height).show(ui, fields);
     });
     machine.unsaved |= changed;
 
@@ -340,11 +427,7 @@ fn creation_form(
     let note = match (form.from_iso, download) {
         (false, true) => "68 Mio seront téléchargés depuis le site officiel.",
         (false, false) => "Sans bureau : il s'utilise en ligne de commande.",
-        (true, true) => {
-            "Linux récent ou Windows, en 64 bits. Windows 11 exige plus que cette VM. Le firmware \
-             UEFI (4 Mio) sera téléchargé."
-        }
-        (true, false) => "Linux récent ou Windows, en 64 bits. Windows 11 exige plus que cette VM.",
+        (true, _) => "Linux récent ou Windows, en 64 bits.",
     };
     ui.label(RichText::new(note).small().color(colors.muted));
     let new = &mut form.machine;

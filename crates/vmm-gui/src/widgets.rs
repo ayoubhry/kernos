@@ -30,6 +30,7 @@ pub fn status_color(ctx: &Context, status: Status) -> Color32 {
         Status::Importing | Status::Downloading | Status::Installing(_) | Status::Tidying => {
             colors.accent
         }
+        Status::Pausing | Status::Paused => colors.paused,
         Status::Running => colors.running,
     }
 }
@@ -42,6 +43,8 @@ pub fn status_text(machine: &Machine) -> String {
         Status::Downloading => "Téléchargement…".into(),
         Status::Installing(_) => "Installation…".into(),
         Status::Tidying => "Rangement du disque…".into(),
+        Status::Pausing => "Mise en pause…".into(),
+        Status::Paused => "En pause".into(),
         Status::Running => {
             let uptime = machine.uptime().unwrap_or_default();
             format!("En marche depuis {}", duration_text(uptime))

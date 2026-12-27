@@ -182,3 +182,78 @@ fn windows_machine_has_hyper_v_clocks_and_ignores_unknown_msrs() {
     assert_eq!(finish(running), StopReason::Stopped);
     assert_eq!(serial.text(), "HZ");
 }
+
+#[test]
+#[ignore = "nécessite un hyperviseur actif"]
+fn a_paused_guest_resumes_where_it_was() {
+    let _whp = exclusive();
+    let hypervisor = platform_hypervisor().expect("hyperviseur requis");
+    let name = format!("vmstudio-{}-pause", std::process::id());
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    #[rustfmt::skip]
+    let program = [
+        0xC6, 0x06, 0x00, 0x20, b'M', // mov byte [0x2000], 'M'
+        0xB3, b'B',                   // mov bl, 'B'
+        0xBA, 0xF8, 0x03,             // mov dx, COM1
+        0xB0, b'1',                   // mov al, '1'
+        0xEE,                         // out dx, al
+        0xBA, 0xFD, 0x03,             // attente : mov dx, état de COM1
+        0xEC,                         // in al, dx
+        0xA8, 0x01,                   // test al, 1
+        0x74, 0xFB,                   // jz -5
+        0xBA, 0xF8, 0x03,             // mov dx, COM1
+        0xEC,                         // in al, dx
+        0xEE,                         // out dx, al
+        0x88, 0xD8,                   // mov al, bl
+        0xEE,                         // out dx, al
+        0xA0, 0x00, 0x20,             // mov al, [0x2000]
+        0xEE,                         // out dx, al
+        0xEB, 0xEA,                   // jmp attente
+    ];
+    let wait_for = |serial: &SerialBuffer, text: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while serial.text() != text {
+            assert!(Instant::now() < deadline, "reçu : {:?}", serial.text());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    for windows in [false, true] {
+        let machine = |serial: &SerialBuffer, memory_mib| {
+            let new = if windows {
+                Machine::new_windows_pc
+            } else {
+                Machine::new_pc
+            };
+            new(hypervisor.as_ref(), 2, memory_mib, Box::new(serial.clone())).unwrap()
+        };
+        let serial = SerialBuffer::default();
+        let mut first = machine(&serial, 16);
+        first.load_real_mode(&program).unwrap();
+        let mut running = first.start().unwrap();
+        // Ce que la machine a écrit, puis ce que le terminal montre.
+        let mut written = String::from("1");
+        let mut shown = written.clone();
+        // Une seconde pause part d'une machine déjà reprise.
+        for key in ["x", "y"] {
+            running.control().send_serial(key.as_bytes());
+            let answer = format!("{key}BM");
+            written += &answer;
+            shown += &answer;
+            wait_for(&serial, &shown);
+            running.control().pause(path.clone()).unwrap();
+            assert_eq!(finish(running), StopReason::Paused);
+
+            let refused = machine(&SerialBuffer::default(), 17).resume(&path);
+            assert!(matches!(refused, Err(Error::ForeignPause)));
+            let mut again = machine(&serial, 16);
+            again.resume(&path).unwrap();
+            assert!(!path.exists());
+            // Le port réaffiche ce qui était à l'écran.
+            shown += &written;
+            wait_for(&serial, &shown);
+            running = again.start().unwrap();
+        }
+        running.control().send_serial(b"z");
+        wait_for(&serial, &(shown + "zBM"));
+    }
+}

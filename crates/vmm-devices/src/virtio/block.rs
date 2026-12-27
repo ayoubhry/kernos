@@ -7,6 +7,7 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use super::VirtioDevice;
 use super::queue::{Chain, Queue, Segment};
 use crate::disk::{DiskImage, SECTOR_SIZE};
+use crate::state::{self, Archive};
 
 const FEATURE_SEGMENT_MAX: u64 = 1 << 2;
 const FEATURE_READ_ONLY: u64 = 1 << 5;
@@ -137,6 +138,10 @@ impl VirtioDevice for Block {
             Ok(()) => read + 1,
             Err(_) => 0,
         }
+    }
+
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        self.disk.store(state)
     }
 }
 

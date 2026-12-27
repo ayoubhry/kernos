@@ -7,6 +7,7 @@ use crate::input::{
     ABS_X, ABS_Y, EV_ABS, EV_KEY, EV_REL, EV_SYN, Event, EventQueue, Kind, PointerButton,
     REL_HWHEEL, REL_WHEEL,
 };
+use crate::state::{self, Archive, Stored};
 
 /// Clavier du protocole d'amorçage : 8 touches de contrôle, puis 6 autres.
 const KEYBOARD_REPORT: [u8; 63] = [
@@ -51,6 +52,16 @@ pub struct Hid {
     idle: u8,
     /// Dernier état transmis au système.
     report: Vec<u8>,
+}
+
+impl Stored for Hid {
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        self.queue.store(state)?;
+        self.configuration.store(state)?;
+        self.protocol.store(state)?;
+        self.idle.store(state)?;
+        self.report.as_mut_slice().store(state)
+    }
 }
 
 impl Hid {

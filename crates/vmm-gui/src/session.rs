@@ -4,12 +4,14 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{Context, ViewportId};
-use vmm_cli::remote::Event;
+use vmm_cli::remote::{Event, Input};
+use vmm_core::screen::{self, Area, Image};
 
 use crate::journal::Journal;
 use crate::monitor::{History, Recorder};
@@ -18,6 +20,8 @@ use crate::terminal::Terminal;
 
 /// Délai laissé à la VM pour ranger ses disques avant de tuer son processus.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Une pause écrit toute la mémoire de la VM : la tuer avant la fin perdrait tout.
+const PAUSE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Écrit par Rust devant l'erreur qui termine un programme.
 const ERROR_MARK: &str = "Error: ";
 
@@ -72,17 +76,11 @@ pub type SharedInput = Arc<Mutex<Option<ChildStdin>>>;
 
 /// Saisie sur le port série d'une VM.
 #[derive(Clone)]
-pub struct Keys {
-    input: SharedInput,
-    screen: Option<Arc<Screen>>,
-}
+pub struct Keys(SharedInput);
 
 impl Keys {
     pub fn send(&self, bytes: &[u8]) {
-        match &self.screen {
-            Some(screen) => screen.send_serial(bytes),
-            None => write(&self.input, bytes),
-        }
+        write(&self.0, bytes.iter().map(|&byte| Input::Serial(byte)));
     }
 }
 
@@ -90,6 +88,7 @@ pub enum Exit {
     PoweredOff,
     Reboot,
     Stopped,
+    Paused,
     Failed(String),
 }
 
@@ -104,6 +103,9 @@ pub struct Session {
     pub history: History,
     pub started: Instant,
     stopping_since: Option<Instant>,
+    is_pausing: bool,
+    /// La VM n'a pas pu se mettre en pause, et continue.
+    refused: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -132,25 +134,23 @@ impl Session {
         let memory = ProcessMemory::of(&process)?;
         let terminal = SharedTerminal::default();
         let output = {
-            let (terminal, input) = (terminal.clone(), input.clone());
-            let (screen, repaint) = (screen.clone(), repaint.clone());
+            let (terminal, keys) = (terminal.clone(), Keys(input.clone()));
+            let repaint = repaint.clone();
             thread::spawn(move || {
                 let mut buffer = [0; 16 * 1024];
                 while let Ok(len @ 1..) = stdout.read(&mut buffer) {
                     let reply = terminal.lock().unwrap().process(&buffer[..len]);
-                    match &screen {
-                        Some(screen) => screen.send_serial(&reply),
-                        None => write(&input, &reply),
-                    }
+                    keys.send(&reply);
                     repaint.request();
                 }
                 repaint.request();
             })
         };
+        let refused = Arc::new(AtomicBool::new(false));
         let mut recorder = Recorder::default();
         let history = recorder.history.clone();
         let errors = {
-            let screen = screen.clone();
+            let (screen, refused) = (screen.clone(), refused.clone());
             thread::spawn(move || {
                 let mut memory = Some(memory);
                 let mut text = String::new();
@@ -159,6 +159,10 @@ impl Session {
                     match (Event::parse(line.trim_end()), &screen) {
                         (Some(Event::Usage { at, total, memory }), _) => {
                             recorder.record(at, total, memory);
+                        }
+                        (Some(Event::PauseRefused), _) => {
+                            refused.store(true, Ordering::Release);
+                            repaint.request();
                         }
                         (Some(event), Some(screen)) => {
                             follow(screen, event, &mut memory, &repaint);
@@ -185,13 +189,36 @@ impl Session {
             history,
             started: Instant::now(),
             stopping_since: None,
+            is_pausing: false,
+            refused,
         })
     }
 
     pub fn keys(&self) -> Keys {
-        Keys {
-            input: self.input.clone(),
-            screen: self.screen.clone(),
+        Keys(self.input.clone())
+    }
+
+    /// Fige la VM dans le fichier donné par l'option `--state`.
+    pub fn pause(&mut self) {
+        self.is_pausing = true;
+        write(&self.input, [Input::Pause]);
+    }
+
+    pub fn is_pausing(&self) -> bool {
+        self.is_pausing
+    }
+
+    /// Vrai une seule fois si la pause demandée n'a pas pu se faire.
+    pub fn take_refusal(&mut self) -> bool {
+        let refused = self.refused.swap(false, Ordering::AcqRel);
+        self.is_pausing &= !refused;
+        refused
+    }
+
+    fn stop_timeout(&self) -> Duration {
+        match self.is_pausing {
+            true => PAUSE_TIMEOUT,
+            false => STOP_TIMEOUT,
         }
     }
 
@@ -205,7 +232,7 @@ impl Session {
     pub fn poll(&mut self) -> Option<Exit> {
         if self
             .stopping_since
-            .is_some_and(|since| since.elapsed() > STOP_TIMEOUT)
+            .is_some_and(|since| since.elapsed() > self.stop_timeout())
         {
             let _ = self.process.kill();
         }
@@ -219,6 +246,7 @@ impl Session {
             Some(0) => Exit::PoweredOff,
             Some(code) if code == i32::from(vmm_cli::EXIT_REBOOT) => Exit::Reboot,
             Some(code) if code == i32::from(vmm_cli::EXIT_STOPPED) => Exit::Stopped,
+            Some(code) if code == i32::from(vmm_cli::EXIT_PAUSED) => Exit::Paused,
             _ if self.stopping_since.is_some() => Exit::Stopped,
             _ => Exit::Failed(error_message(&errors.unwrap_or_default())),
         })
@@ -229,7 +257,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         // Fermer l'interface arrête ses VM : aucune ne doit rester orpheline.
         self.stop();
-        let deadline = Instant::now() + STOP_TIMEOUT;
+        let deadline = Instant::now() + self.stop_timeout();
         while matches!(self.process.try_wait(), Ok(None)) {
             if Instant::now() > deadline {
                 let _ = self.process.kill();
@@ -251,18 +279,28 @@ fn follow(
             address,
             width,
             height,
+            live,
+            resizable,
         } => {
             if let Some(memory) = memory.take() {
-                let size = [width as usize, height as usize];
-                let read = move |image: &mut [u8]| memory.read(address, image);
-                screen.clone().watch(size, read, repaint.clone());
+                let read = move |image: &mut Image| {
+                    screen::read((width, height), image, |area, offset, target| {
+                        let start = match area {
+                            Area::Boot => address,
+                            Area::Live => live,
+                        };
+                        memory.read(start + offset, target)
+                    })
+                };
+                let screen = screen.clone();
+                screen.watch(resizable, read, repaint.clone());
             }
         }
         Event::InputReady(ready) => {
             screen.set_ready(ready);
             repaint.request();
         }
-        Event::Usage { .. } => {}
+        Event::Usage { .. } | Event::PauseRefused => {}
     }
 }
 
@@ -307,10 +345,15 @@ impl ProcessMemory {
     }
 }
 
-pub fn write(input: &Mutex<Option<ChildStdin>>, bytes: &[u8]) {
+pub fn write(input: &Mutex<Option<ChildStdin>>, messages: impl IntoIterator<Item = Input>) {
+    let messages = messages.into_iter().flat_map(|message| message.encode());
+    let bytes: Vec<u8> = messages.collect();
+    if bytes.is_empty() {
+        return;
+    }
     if let Some(input) = input.lock().unwrap().as_mut() {
         // Échoue si la VM vient de s'éteindre : `poll` le dira.
-        let _ = input.write_all(bytes).and_then(|()| input.flush());
+        let _ = input.write_all(&bytes).and_then(|()| input.flush());
     }
 }
 

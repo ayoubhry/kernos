@@ -1,14 +1,15 @@
 # Guide détaillé de Kernos
 
 Ce guide complète le [README](README.md) : chaque fonction en détail, l'utilisation en ligne de
-commande et le fonctionnement interne. Pour simplement installer Kernos et créer une première
-machine virtuelle, le README suffit.
+commande et le fonctionnement interne. Pour apprendre à se servir de Kernos, lire plutôt le
+[manuel d'utilisation](MANUEL.md).
 
 **Utiliser** :
 [Interface](#interface-graphique) ·
 [Suivi](#suivi) ·
 [Réseaux](#réseaux) ·
 [Labo réseau](#labo-réseau) ·
+[Pause](#pause) ·
 [Instantanés](#instantanés) ·
 [Dossier partagé](#dossier-partagé) ·
 [Windows](#windows) ·
@@ -30,8 +31,8 @@ L'interface graphique crée, règle et lance des VM, plusieurs à la fois : Alpi
 installé automatiquement et utilisé dans une console, ou un autre système, Linux ou Windows,
 depuis une image ISO, avec son écran. La machine émulée a un bus PCI, des disques, des cartes
 réseau, un IOAPIC, une horloge CMOS et l'arrêt ACPI. En démarrage UEFI, elle peut aussi
-avoir un écran, un clavier et une souris. Elle a de 1 à 16 processeurs, sans son ni
-accélération 3D.
+avoir un écran, un clavier, une souris et une [carte son](#son). Elle a de 1 à 16 processeurs,
+sans accélération 3D.
 
 Ces périphériques sont VirtIO pour Linux. Windows reçoit du matériel dont il a déjà les
 pilotes : voir [Windows](#windows).
@@ -42,7 +43,7 @@ Une VM démarre de deux façons :
   l'initramfs, qui restent sur l'hôte. Avec `--kernel-iso`, il les lit dans une ISO sans les
   en extraire : c'est le cas d'Alpine. Une mise à jour du noyau faite dans la VM n'a pas
   d'effet.
-- **UEFI** (ISO dans l'interface, `--firmware`) : un firmware démarre l'ISO ou le
+- **UEFI** (ISO dans l'interface, `--uefi`) : un firmware démarre l'ISO ou le
   disque, comme sur un PC. Voir [Démarrer une ISO par UEFI](#démarrer-une-iso-par-uefi).
 
 Les disques sont des images brutes, dont le fichier ne grossit qu'au fil des écritures. Avec un
@@ -77,8 +78,10 @@ fonctionne, sans accélérer la VM.
 | `vmm-devices` | Périphériques émulés (PCI, VirtIO, dossier partagé, SATA et DVD, USB, réseau Intel, écran, UART 16550, IOAPIC, horloge, arrêt) |
 | `vmm-net` | Commutateur entre VM, et NAT logiciel : DHCP, relais DNS, UDP, TCP et redirection de ports |
 | `vmm-smb` | Serveur de fichiers SMB 2.1, qui présente le dossier partagé aux VM Windows |
+| `vmm-clipboard` | Échange du presse-papiers, et le programme `KERNOS.EXE` à lancer dans les VM Windows |
 | `vmm-lab` | Labo réseau : simulation de PC, serveurs, switchs et routeurs, avec leur console, et passage des trames des VM |
-| `vmm-core` | RAM invité, bus, chargeurs Linux et UEFI, tables ACPI, boucle vCPU |
+| `vmm-tpm` | Puce TPM 2.0 : le code C de référence de Microsoft, dans `vendor`, et ce qui le relie à Rust |
+| `vmm-core` | RAM invité, bus, chargeurs Linux et UEFI, firmware UEFI et clés du démarrage sécurisé, tables ACPI, boucle vCPU |
 | `vmm-cli` | Exécutable en ligne de commande, fenêtre de l'écran |
 | `vmm-gui` | Interface graphique `egui` : bibliothèque de VM, console, écran, réglages ; logo et icônes dans `assets` |
 
@@ -111,7 +114,7 @@ cargo run --release -p vmm-gui
 - **Alpine Linux** : téléchargé si besoin (68 Mio), puis installé. L'identifiant est `root`,
   sans mot de passe. `poweroff` éteint la VM et `reboot` la redémarre.
 - **Image ISO** : la VM démarre dessus et l'installation se fait à la souris et au clavier,
-  dans l'écran affiché par Kernos. Le firmware UEFI (4 Mio) est téléchargé si besoin. Pour
+  dans l'écran affiché par Kernos. Pour
   un Linux 64 bits récent, avec les limites décrites
   [plus bas](#démarrer-une-iso-par-uefi), ou pour [Windows](#windows).
 
@@ -127,7 +130,8 @@ Pour toutes les VM :
 
 - Chaque VM démarrée s'ouvre dans sa propre fenêtre. La fenêtre principale garde la liste,
   un aperçu en direct et les détails.
-- Fermer la fenêtre d'une VM en marche propose de la laisser tourner ou de forcer son arrêt.
+- Fermer la fenêtre d'une VM en marche propose de la mettre en pause, de la laisser tourner ou de
+  forcer son arrêt.
   « Afficher », ou un clic sur l'aperçu, rouvre la fenêtre.
 - La mémoire et le nombre de processeurs se règlent à la création, puis dans
   « Configuration », VM éteinte.
@@ -139,8 +143,9 @@ Pour toutes les VM :
 - Des VM peuvent être reliées entre elles : voir [Réseaux](#réseaux).
 - Un dossier du PC peut être partagé avec une VM, Linux ou Windows : voir
   [Dossier partagé](#dossier-partagé).
-- « Forcer l'arrêt » équivaut à débrancher un PC. Fermer la fenêtre
-  principale quitte Kernos et arrête aussi les VM, après confirmation.
+- « Mettre en pause » fige une VM en marche, pour la reprendre plus tard : voir [Pause](#pause).
+- « Forcer l'arrêt » équivaut à débrancher un PC. Fermer la fenêtre principale quitte Kernos,
+  après avoir proposé de mettre les VM en pause ou de forcer leur arrêt.
 - Les onglets d'une VM montrent ses détails, ses instantanés, ce qu'elle utilise et son journal :
   voir [Suivi](#suivi).
 - La barre latérale mène aux composants nécessaires, au réseau, au [labo réseau](#labo-réseau), aux
@@ -262,6 +267,29 @@ d'adresse IP, et il n'y a ni routage dynamique, ni traduction d'adresses, ni IPv
 données par DHCP n'expirent pas. Ce n'est pas l'IOS de Cisco : une commande absente de l'aide
 n'existe pas.
 
+### Pause
+
+« Mettre en pause » enregistre la mémoire de la VM sur le disque et libère celle du PC. « Reprendre »
+la remet exactement où elle en était, programmes ouverts compris, même après avoir quitté Kernos ou
+éteint le PC.
+
+- Il faut sur le disque du PC un peu plus de place libre que la mémoire de la VM. Le fichier,
+  `pause.etat`, est ensuite plus petit : les pages vides n'y sont pas. S'il n'y a pas la place, la
+  VM continue comme si de rien n'était. La reprise supprime ce fichier.
+- Pendant la pause, les réglages, les instantanés et l'importation de cette VM sont bloqués. Ne pas
+  modifier son disque : la reprise serait refusée, car elle l'abîmerait.
+- « Abandonner la pause » revient à débrancher un PC : le disque reste, le travail non enregistré
+  est perdu.
+- Une VM se reprend sur le même PC, avec la même version de Kernos. Reprendre ou abandonner les
+  pauses avant une mise à jour.
+- Pour la VM, la pause n'a pas eu lieu : son horloge reste en retard jusqu'à ce que son système la
+  remette à l'heure par Internet. Sous Linux, `hwclock -s` le fait tout de suite.
+- Les téléchargements et autres connexions ouvertes vers Internet sont coupés ; le réseau
+  fonctionne ensuite normalement.
+- Une installation en cours d'Alpine par Kernos ne se met pas en pause.
+- Essayé avec Alpine Linux, et avec l'environnement d'installation de Windows Server 2016, pas
+  avec un Windows installé.
+
 ### Instantanés
 
 Avant une manipulation risquée, éteindre la VM et créer un instantané. Y revenir remet le disque
@@ -320,14 +348,14 @@ lecture seule.
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
-Compile Kernos et crée `dist\Kernos-0.4.1.msi` (5 Mo), avec les seuls outils de Windows. Sur le PC
+Compile Kernos et crée `dist\Kernos-0.5.0.msi` (5 Mo), avec les seuls outils de Windows. Sur le PC
 où on l'ouvre, ni Rust ni le code source ne sont nécessaires.
 
 - Il installe Kernos dans `Program Files`, avec un raccourci dans le menu Démarrer et, au choix,
   sur le Bureau. Il faut les droits administrateur.
 - Si la « Plateforme de l'hyperviseur Windows » n'est pas activée, il propose de le faire. Il faut
   ensuite redémarrer le PC.
-- Les VM, Alpine et le firmware vont dans le dossier `Kernos` du dossier personnel. La mise à jour
+- Les VM et Alpine vont dans le dossier `Kernos` du dossier personnel. La mise à jour
   et la désinstallation n'y touchent pas.
 - Une nouvelle version s'installe par-dessus l'ancienne. Changer `version` dans `Cargo.toml` avant
   de la publier.
@@ -336,7 +364,7 @@ où on l'ouvre, ni Rust ni le code source ne sont nécessaires.
 - Les VM créées depuis le dossier du projet n'y apparaissent pas : les reprendre avec « Importer ».
 - L'installateur n'est pas signé : Windows affiche « Éditeur inconnu » et peut demander une
   confirmation.
-- `msiexec /i Kernos-0.4.1.msi /qn`, dans un terminal administrateur, installe sans fenêtre ;
+- `msiexec /i Kernos-0.5.0.msi /qn`, dans un terminal administrateur, installe sans fenêtre ;
   `ENABLEHYPERV=1` active aussi l'hyperviseur, et peut alors redémarrer le PC.
 
 ## Sans interface graphique
@@ -352,20 +380,19 @@ comme une coupure de courant. Pour repartir de zéro, supprimer `alpine.img`.
 ## Démarrer une ISO par UEFI
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\fetch-firmware.ps1
 cargo run --release -p vmm-cli -- create-disk images\essai.img
-cargo run --release -p vmm-cli -- boot --firmware images\firmware\CLOUDHV.fd --net --memory 1024 --disk images\essai.img --read-only-disk images\alpine\alpine-virt-3.25.1-x86_64.iso
+cargo run --release -p vmm-cli -- boot --uefi --net --memory 1024 --disk images\essai.img --read-only-disk images\alpine\alpine-virt-3.25.1-x86_64.iso
 ```
 
-Le premier script télécharge le firmware (4 Mio) : EDK2, dans sa variante pour Cloud
-Hypervisor, sous licence BSD-2-Clause-Patent. Dans la VM, se connecter en `root` et lancer
+Le firmware est fourni avec Kernos : EDK2, dans sa variante pour Cloud Hypervisor, compilé par
+[build-firmware.sh](scripts/build-firmware.sh). Dans la VM, se connecter en `root` et lancer
 `setup-alpine`. L'ISO est le premier disque (`vda`) et la cible le second (`vdb`). Une fois
 l'installation finie, relancer la commande sans `--read-only-disk`.
 
 - Le système doit avoir un pilote VirtIO. Pour Windows, ajouter `--windows`.
 - Les variables UEFI ne sont pas conservées à l'arrêt. Le firmware trouve quand même le
   système par le chemin standard `EFI\BOOT\BOOTX64.EFI`.
-- Pas de Secure Boot ni de TPM. Les firmwares OVMF pour QEMU ne conviennent pas.
+- Pour la puce TPM et le démarrage sécurisé, voir [Sécurité](#sécurité).
 
 ### Avec un écran
 
@@ -374,24 +401,118 @@ graphique de Debian (disque de 20 Go : son partitionnement guidé échoue avec 8
 
 ```powershell
 cargo run --release -p vmm-cli -- create-disk images\debian.img --size 20480
-cargo run --release -p vmm-cli -- boot --display --firmware images\firmware\CLOUDHV.fd --net --memory 2048 --disk images\debian.img --read-only-disk images\debian\debian-13.8.0-amd64-netinst.iso
+cargo run --release -p vmm-cli -- boot --display --uefi --net --memory 2048 --disk images\debian.img --read-only-disk images\debian\debian-13.8.0-amd64-netinst.iso
 ```
 
 - La résolution est fixée au démarrage : 1280 × 800, ou par exemple `--display=1920x1080`. La
-  fenêtre s'étire sans la changer.
+  fenêtre s'étire sans la changer, sauf avec `--resizable` : voir
+  [Taille de l'écran](#taille-de-lécran).
 - La VM reçoit la position des touches et applique sa propre disposition : choisir
   « français » dans le système installé. Avant le démarrage du système (menu GRUB), les
   touches passent par le port série.
 - Les raccourcis que Windows se réserve, comme Alt+Tab, n'atteignent pas la VM.
 - Fermer la fenêtre arrête la VM de force, après confirmation. Un redémarrage demandé par la
   VM ferme aussi la fenêtre : relancer la commande.
-- Pas d'accélération 3D, de son ni de presse-papiers partagé.
+- Pas d'accélération 3D.
 - L'ISO « virt » d'Alpine n'active pas l'écran toute seule : `modprobe simpledrm` dans sa
-  console série.
+  console série, ou `modprobe virtio_gpu` avec `--resizable`.
 
-L'écran est une zone de mémoire fixe, que Linux pilote avec `simpledrm`. Le firmware y accède
+L'écran du démarrage est une zone de mémoire fixe, que Linux pilote avec `simpledrm`. Le firmware y accède
 grâce à un petit pilote UEFI ([gop.rs](crates/vmm-devices/rom/gop.rs)), compilé avec le projet
-et fourni par la carte graphique virtuelle dans son option ROM.
+et fourni par la carte graphique virtuelle dans son option ROM. Avec `--resizable`, cette carte est aussi une
+VirtIO-GPU, dont le pilote de Linux prend ensuite le relais.
+
+### Taille de l'écran
+
+Le bureau d'une VM Linux ou Windows prend la taille de sa fenêtre : l'agrandir donne plus de place au lieu
+d'étirer l'image. C'est activé d'office dans l'interface ; pour garder une résolution fixe, ou si
+l'écran d'une VM reste noir, décocher « Adapter ensuite le bureau à la taille de la fenêtre » dans
+« Configuration », VM éteinte.
+
+- **Windows** a besoin d'un pilote : une seule fois, dans la VM, ouvrir le CD « Kernos » et lancer
+  « KERNOS ». Un administrateur de la VM doit donner son accord. C'est le pilote de Red Hat pour
+  VirtIO-GPU (viogpudo), signé par Microsoft. Le même programme sert au
+  [presse-papiers](#presse-papiers). Pour retirer le pilote, passer par le Gestionnaire de
+  périphériques.
+- **Linux** : GNOME s'adapte tout seul, avec Wayland. Les bureaux X11 comme Xfce ont besoin du paquet
+  `spice-vdagent`, le même que pour le [presse-papiers](#presse-papiers), et réagissent après une
+  seconde.
+- La largeur est arrondie à un multiple de 8 pixels. L'écran a au moins 640 × 480 pixels.
+- Sans bureau, dans un terminal, l'écran peut rétrécir mais pas dépasser la taille du démarrage.
+- Vérifié avec GNOME (Wayland) et Xfce (X11) sous Alpine. Pas encore essayé avec Ubuntu, Debian,
+  Fedora ni KDE.
+- Vérifié avec Windows 11 installé : le bureau suit la fenêtre dès la fin de l'installation du pilote, sans
+  redémarrer, et encore après un redémarrage ou une pause. Avec Windows Server 2016, vérifié dans son
+  programme d'installation seulement.
+- La demande d'accord à l'administrateur n'a pas encore été vue sur un compte Windows ordinaire : la VM
+  d'essai utilisait le compte « Administrateur », qui n'en a pas besoin.
+
+### Sécurité
+
+Windows 11 exige une puce TPM 2.0 et le démarrage sécurisé (Secure Boot). « Configuration » les active
+ensemble, VM éteinte ; c'est fait d'office pour une nouvelle VM Windows. En ligne de commande :
+`--tpm puce.tpm` et `--secure-boot`, avec `--uefi`.
+
+- La puce est un programme : le code de référence de Microsoft, inclus dans Kernos. Elle ne se sert
+  pas de celle du PC. Sa mémoire est dans `puce.tpm`, à côté du disque de la VM.
+- Ce fichier fait partie de la VM. Si Windows a chiffré le disque (BitLocker), le perdre ou désactiver
+  la puce oblige à saisir la clé de récupération. Les instantanés et « Importer » le copient avec le
+  disque.
+- Il n'est pas chiffré : qui peut lire les fichiers de la VM peut lire les secrets de la puce.
+- Avec le démarrage sécurisé, seuls démarrent les systèmes signés par Microsoft, ou pour qui Microsoft
+  a signé un chargeur, comme Debian. L'ISO d'Alpine est refusée.
+- Vérifié avec Debian 13, qui démarre avec le démarrage sécurisé et la puce, et avec Alpine, refusée.
+- Vérifié avec Windows 11 : il voit la puce et le démarrage sécurisé, et un disque chiffré par BitLocker se
+  déverrouille tout seul au démarrage. La puce ne peut pas prouver son origine à distance (attestation) :
+  elle n'a pas de certificat de fabricant.
+- Les clés reviennent à celles de Microsoft à chaque démarrage : une VM ne peut pas ajouter les siennes.
+
+### Son
+
+Une VM avec un écran joue son son sur les haut-parleurs choisis dans Windows. « Configuration »
+permet de le couper, VM éteinte. En marche, chaque VM a sa propre ligne « Kernos » dans le
+mélangeur de volume de Windows.
+
+- En ligne de commande : `--sound`, ou `--sound=son.wav` pour enregistrer le son dans un fichier
+  au lieu de le jouer.
+- La VM voit une carte Intel HD Audio, avec une sortie stéréo en 16 bits et sans micro. Son
+  volume se règle dans son système.
+- Le son a environ un dixième de seconde de retard, une avance qui évite les coupures.
+- Vérifié avec Linux : ce que la VM joue arrive sur l'hôte à l'octet près.
+- Vérifié avec Windows Server 2016, par enregistrement dans un fichier : aucune coupure en
+  40 secondes, PC occupé ou non. Sur un portable sur batterie, bridé en mode « Silencieux »,
+  quelques coupures de 10 ms apparaissent quand le PC est saturé.
+- Pendant qu'un son joue, la VM passe juste devant les autres programmes, pour ne pas hacher.
+
+### Presse-papiers
+
+Avec un bureau Linux ou Windows dans la VM, le texte copié d'un côté se colle de l'autre. C'est désactivé
+d'office : dans « Configuration », VM éteinte, cocher « Copier et coller du texte entre cet
+ordinateur et la VM ».
+
+- **Windows** : une seule fois, dans la VM, ouvrir le CD « Kernos » et lancer « KERNOS ». Il se
+  copie dans le dossier personnel, sans droits administrateur (sauf pour le pilote de
+  l'[écran](#taille-de-lécran)), et s'inscrit pour démarrer avec la
+  session. Chaque utilisateur de la VM doit le faire pour lui. Le relancer propose de le retirer.
+- **Linux** : la VM doit avoir le paquet `spice-vdagent`, qu'Ubuntu, Debian, Fedora et Alpine proposent. Après
+  l'avoir installé, redémarrer la VM :
+
+  ```sh
+  sudo apt install spice-vdagent    # Debian, Ubuntu
+  sudo dnf install spice-vdagent    # Fedora
+  ```
+
+- Tant que l'option est active, la VM peut lire le texte copié sur le PC, même sans collage, et
+  ce qui est copié dans la VM remplace aussitôt le presse-papiers du PC. À réserver aux VM de
+  confiance. Les mots de passe que leur gestionnaire marque comme privés ne sont pas proposés.
+- Du texte seulement, pour les fichiers voir le dossier partagé. Avec Windows, jusqu'à 1 Mio : une
+  page arrive tout de suite, mais 700 Ko prennent environ 15 secondes. Un texte plus long est ignoré.
+- Avec Linux, jusqu'à 8 Mio. Certaines versions de `spice-vdagent` refusent de leur côté les copies de plus de 1 Mio faites dans la VM.
+- Vérifié avec Alpine et un bureau X11 réduit, dans les deux sens. Pas encore essayé avec un bureau
+  complet, ni avec Wayland.
+- Vérifié avec Windows Server 2016 et un compte sans droits administrateur, dans les deux sens, accents
+  et emojis compris, après un redémarrage aussi. Pas encore essayé avec Windows 10.
+- En ligne de commande : `--clipboard`.
 
 ## Windows
 
@@ -404,7 +525,7 @@ En ligne de commande, c'est l'option `--windows` :
 
 ```powershell
 cargo run --release -p vmm-cli -- create-disk images\windows.img --size 65536
-cargo run --release -p vmm-cli -- boot --windows --display --firmware images\firmware\CLOUDHV.fd --net --cpus 2 --memory 4096 --disk images\windows.img --read-only-disk C:\chemin\vers\windows.iso
+cargo run --release -p vmm-cli -- boot --windows --display --uefi --net --cpus 2 --memory 4096 --disk images\windows.img --read-only-disk C:\chemin\vers\windows.iso
 ```
 
 | Élément | Matériel émulé |
@@ -412,14 +533,19 @@ cargo run --release -p vmm-cli -- boot --windows --display --firmware images\fir
 | Disque et DVD | Contrôleur SATA (AHCI) |
 | Clavier et souris | USB, sur un contrôleur xHCI |
 | Cartes réseau | Intel 82574L |
+| Son | Intel HD Audio |
+| Écran | Image fixe, ou VirtIO-GPU avec le pilote du CD « Kernos » |
+| Presse-papiers, si activé | Second port série (COM2), et un CD qui contient `KERNOS.EXE` |
 | Horloges | Celles de Hyper-V, fournies par l'hyperviseur de l'hôte |
 
 - Pour ouvrir la session, le bouton « Ctrl+Alt+Suppr » de sa fenêtre envoie cette combinaison à la VM :
   Windows la garde pour le PC. En ligne de commande, c'est Ctrl+Alt+Fin.
 - Kernos répond lui-même à « appuyez sur une touche pour démarrer du DVD ».
-- Testé avec Windows Server 2016 seulement, de l'installation au bureau. Windows 10 a le même noyau et les mêmes pilotes,
-  mais n'a pas été essayé. Windows 11 exige un TPM et Secure Boot, que Kernos ne fournit
-  pas.
+- Testé avec Windows Server 2016 et Windows 11 Pro (build 26300), de l'installation au bureau. Windows 10 a le même noyau
+  que Windows Server 2016 et les mêmes pilotes, mais n'a pas été essayé.
+- Kernos fournit à Windows 11 la puce TPM 2.0 et le [démarrage sécurisé](#sécurité) qu'il exige. Il faut
+  aussi que le processeur du PC soit accepté par Windows 11. Vérifiés dessus : écran adaptatif,
+  presse-papiers, Internet, son, pause et reprise.
 - Windows Server 2016 a été installé et utilisé avec 4 processeurs ; avec 2 et 8, seul son
   installateur a été essayé. Windows les utilise tous, sans lister les processeurs parmi
   ses périphériques.
@@ -427,8 +553,10 @@ cargo run --release -p vmm-cli -- boot --windows --display --firmware images\fir
   simulés.
 - Après un arrêt forcé pendant son démarrage, Windows ouvre son écran de réparation, au bout de 30 à
   40 secondes : choisir « Continuer ».
-- La résolution de l'écran se choisit dans Kernos, VM éteinte, pas dans Windows. Le
-  Gestionnaire de périphériques signale un « Contrôleur vidéo » sans pilote : c'est normal.
+- Sans le pilote de l'[écran](#taille-de-lécran), la résolution se choisit dans Kernos, VM éteinte,
+  pas dans Windows, et le Gestionnaire de périphériques signale un « Contrôleur vidéo » sans pilote.
+- Windows installe lui-même le pilote du son. Windows Server laisse cependant le service audio
+  arrêté : dans la VM, `Set-Service Audiosrv -StartupType Automatic; Start-Service Audiosrv`.
 - Kernos ne fournit ni licence ni clé de produit.
 
 ## Commandes
@@ -442,7 +570,8 @@ cargo run -p vmm-cli -- boot --help       # noyau, disques, options
 
 cargo test --workspace                                 # sans hyperviseur
 cargo test -p vmm-core --test whp -- --ignored         # sur un vrai vCPU
-cargo test -p vmm-core --test display -- --ignored     # écran, clavier et souris (Alpine et firmware)
+cargo test -p vmm-core --test display -- --ignored     # écran, clavier et souris (Alpine)
+cargo test -p vmm-core --test resize -- --ignored      # changement de taille de l'écran (Alpine)
 cargo test -p vmm-smb --test windows -- --ignored      # dossier partagé, par le client du PC (Windows 11 24H2)
-cargo test -p vmm-cli --test alpine -- --ignored       # démarre et installe Alpine (exige Internet et les deux scripts fetch)
+cargo test -p vmm-cli --test alpine -- --ignored       # démarre et installe Alpine (exige Internet et fetch-alpine.ps1)
 ```

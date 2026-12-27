@@ -48,6 +48,10 @@ impl Vm for SoftwareVm {
         Ok(())
     }
 
+    unsafe fn movable_ram(&self, _: GuestRam) -> Arc<dyn MovableRam> {
+        unimplemented!("aucun écran ici")
+    }
+
     fn create_vcpu(&self, index: u32) -> Result<Box<dyn Vcpu>> {
         Ok(Box::new(SoftwareCpu {
             sleep: (index > 0).then(Arc::default),
@@ -57,6 +61,14 @@ impl Vm for SoftwareVm {
 
     fn interrupt_controller(&self) -> Arc<dyn InterruptController> {
         Arc::new(NoInterrupts)
+    }
+
+    fn freeze_time(&self) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn restore_time(&self, _: u64) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -113,6 +125,14 @@ impl Vcpu for SoftwareCpu {
             Some(sleep) => sleep.clone(),
             None => Arc::new(NoCancel),
         }
+    }
+
+    fn save(&self) -> Result<Vec<u8>> {
+        Err(vmm_hypervisor::Error::UnsupportedHost)
+    }
+
+    fn restore(&mut self, _: &[u8]) -> Result<()> {
+        Err(vmm_hypervisor::Error::UnsupportedHost)
     }
 
     fn run(&mut self, bus: &dyn ExitHandler) -> Result<VcpuExit> {

@@ -11,7 +11,7 @@ use eframe::egui::{
 
 use crate::screen::Screen;
 use crate::session::{Keys, SharedTerminal};
-use crate::theme::{self, danger_button, palette};
+use crate::theme::{self, danger_button, palette, primary_button};
 use crate::{keyboard, machine_view, titlebar};
 
 /// Barre de boutons et marges, autour de l'image.
@@ -19,11 +19,14 @@ const SURROUNDINGS: Vec2 = vec2(16.0, titlebar::HEIGHT + 60.0);
 const CONSOLE_SIZE: Vec2 = vec2(900.0, 600.0);
 const MIN_SIZE: Vec2 = vec2(640.0, 420.0);
 
+const PAUSING: &str = "Mise en pause : la mémoire de la VM s'écrit sur le disque…";
+
 /// Ce que la fenêtre montre, renouvelé par la fenêtre principale.
 #[derive(Clone, Default)]
 pub struct Shown {
     pub name: String,
     pub running: bool,
+    pub pausing: bool,
     /// Proposer Ctrl+Alt+Suppr.
     pub is_windows: bool,
     pub restart_pending: bool,
@@ -37,6 +40,7 @@ pub struct Shown {
 /// Demande faite dans la fenêtre, exécutée par la fenêtre principale.
 pub enum Request {
     Close,
+    Pause,
     Stop,
     Restart { eject: bool },
 }
@@ -182,15 +186,23 @@ fn toolbar(ui: &mut Ui, help: &str, buttons: impl FnOnce(&mut Ui)) {
     });
 }
 
+fn pause_button(ui: &mut Ui, state: &mut State) {
+    if state.shown.running && ui.button("Mettre en pause").clicked() {
+        state.requests.push(Request::Pause);
+    }
+}
+
 fn show_screen(ui: &mut Ui, state: &mut State, screen: &Arc<Screen>) {
     let running = state.shown.running;
     let id = ui.scope_id().with("ecran");
     let help = match (running, ui.memory(|m| m.has_focus(id))) {
+        _ if state.shown.pausing => PAUSING,
         (false, _) => "Dernière image de la VM.",
         (true, true) => "La VM a le clavier. Cliquez hors de son écran pour le reprendre.",
         (true, false) => "Cliquez dans l'écran pour donner le clavier à la VM.",
     };
     toolbar(ui, help, |ui| {
+        pause_button(ui, state);
         if ui.button("Console série").clicked() {
             state.serial = true;
             state.take_focus = true;
@@ -201,6 +213,9 @@ fn show_screen(ui: &mut Ui, state: &mut State, screen: &Arc<Screen>) {
         }
     });
     let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    if running {
+        screen.follow(ui, area);
+    }
     let image = screen.paint(ui, area, 4.0);
     let mut captured = false;
     if running && !state.serial && !state.confirm_close {
@@ -233,6 +248,7 @@ fn show_console(ui: &mut Ui, state: &mut State) {
     let has_screen = state.shown.screen.is_some();
     let editable = state.shown.keys.is_some() && !state.confirm_close;
     let help = match (state.shown.keys.is_some(), has_screen) {
+        _ if state.shown.pausing => PAUSING,
         (true, true) => "Port série de la VM : beaucoup de systèmes n'y affichent rien.",
         (true, false) => {
             "« poweroff » éteint la VM. Ctrl+V colle, la molette remonte l'historique."
@@ -240,6 +256,7 @@ fn show_console(ui: &mut Ui, state: &mut State) {
         (false, _) => "Affichage seul : la VM n'attend pas de saisie.",
     };
     toolbar(ui, help, |ui| {
+        pause_button(ui, state);
         if ui.button("Copier le texte").clicked() {
             ui.ctx().copy_text(terminal.text());
             state.take_focus = true;
@@ -264,18 +281,26 @@ fn confirm_close(ctx: &Context, state: &mut State) {
     let response = Modal::new(Id::unique("fermeture"))
         .frame(frame)
         .show(ctx, |ui| {
-            ui.set_width(460.0);
+            ui.set_width(520.0);
             let title = format!("« {} » est en marche", state.shown.name);
             ui.label(RichText::new(title).font(theme::strong(18.0)));
             ui.label(
-                "Vous pouvez fermer la fenêtre et laisser la VM tourner : « Afficher », dans la \
-                 fenêtre principale, la rouvrira. Forcer l'arrêt fait perdre le travail non \
-                 enregistré dans la VM.",
+                "En pause, la VM garde ses programmes ouverts et reprendra au même point. Vous \
+                 pouvez aussi la laisser tourner sans fenêtre : « Afficher », dans la fenêtre \
+                 principale, la rouvrira. Forcer l'arrêt fait perdre le travail non enregistré \
+                 dans la VM.",
             );
             ui.add_space(16.0);
             let size = vec2(ui.available_width(), 36.0);
             ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                 let button = |text| egui::Button::new(text).min_size(vec2(0.0, 36.0));
+                if ui
+                    .add(primary_button(ui.ctx(), "Mettre en pause"))
+                    .clicked()
+                {
+                    state.requests.push(Request::Pause);
+                    state.confirm_close = false;
+                }
                 if ui.add(danger_button(ui.ctx(), "Forcer l'arrêt")).clicked() {
                     state.requests.push(Request::Stop);
                     state.confirm_close = false;

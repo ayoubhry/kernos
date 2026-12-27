@@ -7,6 +7,8 @@ use std::sync::atomic::{Ordering, fence};
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
+use crate::state::{self, Archive, Stored, stored};
+
 const DESCRIPTOR_NEXT: u16 = 1 << 0;
 const DESCRIPTOR_WRITE: u16 = 1 << 1;
 const AVAILABLE_NO_INTERRUPT: u16 = 1 << 0;
@@ -23,12 +25,60 @@ pub struct Segment {
     pub len: u32,
 }
 
+impl Default for Segment {
+    fn default() -> Self {
+        Self {
+            addr: GuestAddress(0),
+            len: 0,
+        }
+    }
+}
+
+impl Stored for Segment {
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        self.addr.0.store(state)?;
+        self.len.store(state)
+    }
+}
+
 /// Requête : ce que le périphérique lit, puis ce qu'il remplit.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Chain {
     head: u16,
     pub readable: Vec<Segment>,
     pub writable: Vec<Segment>,
+}
+
+impl Chain {
+    /// Contenu envoyé par l'invité ; vide s'il est invalide ou dépasse `max`.
+    pub fn read(&self, memory: &GuestMemoryMmap, max: usize) -> Vec<u8> {
+        let mut data = Vec::new();
+        for segment in &self.readable {
+            let start = data.len();
+            if start as u64 + u64::from(segment.len) > max as u64 {
+                return Vec::new();
+            }
+            data.resize(start + segment.len as usize, 0);
+            if memory.read_slice(&mut data[start..], segment.addr).is_err() {
+                return Vec::new();
+            }
+        }
+        data
+    }
+
+    /// Écrit ce qui tient dans la requête, et renvoie combien d'octets.
+    pub fn write(&self, memory: &GuestMemoryMmap, data: &[u8]) -> u32 {
+        let mut written = 0;
+        for segment in &self.writable {
+            let rest = &data[written..];
+            let part = &rest[..rest.len().min(segment.len as usize)];
+            if part.is_empty() || memory.write_slice(part, segment.addr).is_err() {
+                break;
+            }
+            written += part.len();
+        }
+        written as u32
+    }
 }
 
 pub struct Queue {
@@ -41,6 +91,17 @@ pub struct Queue {
     next_available: u16,
     next_used: u16,
 }
+
+stored!(Queue {
+    size,
+    enabled,
+    descriptors,
+    available,
+    used,
+    msix_vector,
+    next_available,
+    next_used,
+});
 
 impl Queue {
     pub const MAX_SIZE: u16 = 256;

@@ -1,23 +1,17 @@
 //! Compteur de temps ACPI : la seule horloge que le firmware UEFI sait lire.
 
-use std::time::Instant;
-
 use crate::BusDevice;
+use crate::state::{self, Archive, Clock, Stored};
 
 const FREQUENCY: u128 = 3_579_545;
 
-pub struct PmTimer(Instant);
+#[derive(Default)]
+pub struct PmTimer(Clock);
 
 impl PmTimer {
     /// Adresse fixée par le firmware EDK2 de Cloud Hypervisor.
     pub const BASE: u16 = 0x608;
     pub const LEN: u64 = 4;
-}
-
-impl Default for PmTimer {
-    fn default() -> Self {
-        Self(Instant::now())
-    }
 }
 
 impl BusDevice for PmTimer {
@@ -31,19 +25,24 @@ impl BusDevice for PmTimer {
     }
 
     fn write(&mut self, _offset: u64, _data: &[u8]) {}
+
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        self.0.store(state)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use crate::state::tests::transfer;
 
     use super::*;
 
     #[test]
     fn counts_at_the_standard_rate() {
-        let start = Instant::now() - Duration::from_secs(10);
+        let mut timer = PmTimer::default();
+        transfer(&mut 10_000_000_000u64, &mut timer.0);
         let mut data = [0; 4];
-        PmTimer(start).read(0, &mut data);
+        timer.read(0, &mut data);
         let ticks = u32::from_le_bytes(data);
         assert!((35_795_450..39_000_000).contains(&ticks), "{ticks}");
     }

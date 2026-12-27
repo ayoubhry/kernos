@@ -31,8 +31,11 @@ pub fn snapshots(
                 ui.label("Rangement du disque…");
             });
         }
-        Status::Running => {
+        Status::Running | Status::Pausing => {
             ui.label("Éteignez la VM pour prendre un instantané ou y revenir.");
+        }
+        Status::Paused => {
+            ui.label(machine.lock_reason().unwrap_or_default());
         }
         _ => {
             ui.label("Disponible une fois la VM installée.");

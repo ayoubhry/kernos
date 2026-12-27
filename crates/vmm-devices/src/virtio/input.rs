@@ -13,6 +13,8 @@ use crate::input::{
     REL_HWHEEL, REL_WHEEL,
 };
 
+use crate::state::{self, Archive};
+
 const EVENT_QUEUE: usize = 0;
 const EV_REP: u16 = 0x14;
 /// `KEY_MICMUTE`, dernier code du clavier classique.
@@ -136,6 +138,10 @@ impl VirtioDevice for Input {
             }
             _ => 0,
         }
+    }
+
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        self.shared.store(state)
     }
 }
 

@@ -2,6 +2,7 @@
 
 mod api;
 mod emulator;
+mod state;
 
 use std::any::Any;
 use std::ffi::c_void;
@@ -14,10 +15,11 @@ use windows_sys::Win32::System::Hypervisor::*;
 
 use self::api::{Api, check};
 use self::emulator::Emulator;
+use self::state::{freeze_time, restore, save};
 use crate::{
     ClockFrequencies, CpuidResult, Error, ExitHandler, GuestRam, Hypervisor, Interrupt,
-    InterruptController, Regs, Result, Segment, SpecialRegs, Table, Vcpu, VcpuExit, VcpuHandle, Vm,
-    VmConfig,
+    InterruptController, MovableRam, Regs, Result, Segment, SpecialRegs, Table, Vcpu, VcpuExit,
+    VcpuHandle, Vm, VmConfig,
 };
 
 /// Bits `X64CpuidExit` et `X64MsrExit` de `WHV_EXTENDED_VM_EXITS`.
@@ -149,6 +151,44 @@ impl Drop for Partition {
     }
 }
 
+/// Voir [`Vm::movable_ram`].
+struct WhpMovableRam {
+    partition: Arc<Partition>,
+    ram: GuestRam,
+    placed: Mutex<Option<u64>>,
+}
+
+// SAFETY: `host_addr` n'est jamais lu ici, seulement transmis à l'hyperviseur.
+unsafe impl Send for WhpMovableRam {}
+// SAFETY: idem.
+unsafe impl Sync for WhpMovableRam {}
+
+impl MovableRam for WhpMovableRam {
+    fn place(&self, guest_addr: Option<u64>) -> Result<()> {
+        let mut placed = self.placed.lock().unwrap();
+        if *placed == guest_addr {
+            return Ok(());
+        }
+        let Partition { api, handle, .. } = &*self.partition;
+        if let Some(old) = placed.take() {
+            // SAFETY: cette plage a été mappée par l'appel précédent.
+            check("WHvUnmapGpaRange", unsafe {
+                (api.unmap_gpa_range)(*handle, old, self.ram.len)
+            })?;
+        }
+        if let Some(new) = guest_addr {
+            let flags = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite;
+            // SAFETY: validité garantie par l'appelant de `movable_ram` ; la
+            // partition garde un propriétaire de cette RAM.
+            check("WHvMapGpaRange", unsafe {
+                (api.map_gpa_range)(*handle, self.ram.host_addr.cast(), new, self.ram.len, flags)
+            })?;
+            *placed = guest_addr;
+        }
+        Ok(())
+    }
+}
+
 struct WhpVm(Arc<Partition>);
 
 impl Vm for WhpVm {
@@ -176,6 +216,15 @@ impl Vm for WhpVm {
         Ok(())
     }
 
+    unsafe fn movable_ram(&self, ram: GuestRam) -> Arc<dyn MovableRam> {
+        self.0.ram_owners.lock().unwrap().push(ram.owner.clone());
+        Arc::new(WhpMovableRam {
+            partition: self.0.clone(),
+            ram,
+            placed: Mutex::new(None),
+        })
+    }
+
     fn create_vcpu(&self, index: u32) -> Result<Box<dyn Vcpu>> {
         let emulator = Emulator::new(self.0.api)?;
         // SAFETY: la partition est initialisée.
@@ -194,19 +243,31 @@ impl Vm for WhpVm {
     fn interrupt_controller(&self) -> Arc<dyn InterruptController> {
         self.0.clone()
     }
+
+    fn freeze_time(&self) -> Result<u64> {
+        freeze_time(&self.0)
+    }
+
+    fn restore_time(&self, time: u64) -> Result<()> {
+        freeze_time(&self.0)?;
+        self.0
+            .set_property(WHvPartitionPropertyCodeReferenceTime, &time)
+    }
 }
 
 impl InterruptController for Partition {
     fn request(&self, interrupt: Interrupt) -> Result<()> {
         // Champs de bits : type (0-7), mode de destination (8-11), puis mode
-        // de déclenchement (12-15), nul pour un front.
+        // de déclenchement (12-15), 0 pour un front et 1 pour un niveau.
         let kind = if interrupt.lowest_priority {
             WHvX64InterruptTypeLowestPriority
         } else {
             WHvX64InterruptTypeFixed
         };
         let control = WHV_INTERRUPT_CONTROL {
-            _bitfield: kind as u64 | u64::from(interrupt.logical) << 8,
+            _bitfield: kind as u64
+                | u64::from(interrupt.logical) << 8
+                | u64::from(interrupt.level) << 12,
             Destination: interrupt.destination.into(),
             Vector: interrupt.vector.into(),
         };
@@ -229,6 +290,43 @@ struct VpId {
 }
 
 impl VpId {
+    /// Comme [`Self::get`], pour une liste de n'importe quelle taille.
+    fn read(&self, names: &[WHV_REGISTER_NAME]) -> Result<Vec<Aligned<WHV_REGISTER_VALUE>>> {
+        // SAFETY: une union d'entiers est valide une fois mise à zéro.
+        let zero = || Aligned(unsafe { zeroed() });
+        let mut values: Vec<_> = names.iter().map(|_| zero()).collect();
+        // SAFETY: les deux listes ont la même longueur, et l'alignement n'ajoute
+        // aucun octet entre les valeurs.
+        check("WHvGetVirtualProcessorRegisters", unsafe {
+            (self.partition.api.get_registers)(
+                self.partition.handle,
+                self.index,
+                names.as_ptr(),
+                names.len() as u32,
+                values.as_mut_ptr().cast(),
+            )
+        })?;
+        Ok(values)
+    }
+
+    fn write(
+        &self,
+        names: &[WHV_REGISTER_NAME],
+        values: &[Aligned<WHV_REGISTER_VALUE>],
+    ) -> Result<()> {
+        assert_eq!(names.len(), values.len());
+        // SAFETY: même longueur, comme ci-dessus.
+        check("WHvSetVirtualProcessorRegisters", unsafe {
+            (self.partition.api.set_registers)(
+                self.partition.handle,
+                self.index,
+                names.as_ptr(),
+                names.len() as u32,
+                values.as_ptr().cast(),
+            )
+        })
+    }
+
     fn get<const N: usize>(
         &self,
         names: &[WHV_REGISTER_NAME; N],
@@ -485,6 +583,11 @@ impl Vcpu for WhpVcpu {
                 self.unknown_msr(&exit.VpContext, access)?;
                 Ok(VcpuExit::Handled)
             }
+            WHvRunVpExitReasonX64ApicEoi => {
+                let end = unsafe { &exit.Anonymous.ApicEoi };
+                handler.end_of_interrupt(end.InterruptVector as u8);
+                Ok(VcpuExit::Handled)
+            }
             WHvRunVpExitReasonX64Halt => Ok(VcpuExit::Halted),
             WHvRunVpExitReasonCanceled => Ok(VcpuExit::Canceled),
             WHvRunVpExitReasonUnrecoverableException => Ok(VcpuExit::Shutdown),
@@ -494,6 +597,14 @@ impl Vcpu for WhpVcpu {
 
     fn handle(&self) -> Arc<dyn VcpuHandle> {
         Arc::new(self.id.clone())
+    }
+
+    fn save(&self) -> Result<Vec<u8>> {
+        save(&self.id)
+    }
+
+    fn restore(&mut self, state: &[u8]) -> Result<()> {
+        restore(&self.id, state)
     }
 }
 

@@ -209,18 +209,20 @@ impl Nat {
         }
     }
 
-    /// Retient la carte d'une VM, vue avec cette adresse.
-    fn meet(&mut self, ip: Ipv4Addr, mac: EthernetAddress) {
+    /// Retient la carte d'une VM, vue avec cette adresse. Vrai si c'est nouveau.
+    fn meet(&mut self, ip: Ipv4Addr, mac: EthernetAddress) -> bool {
         if !self.parts.subnet.is_guest(ip) || !mac.is_unicast() {
-            return;
+            return false;
         }
         if self.neighbors.len() >= MAX_NEIGHBORS {
             self.neighbors.clear();
         }
-        if self.neighbors.insert(ip, mac) != Some(mac) {
+        let is_new = self.neighbors.insert(ip, mac) != Some(mac);
+        if is_new {
             let forwards = &mut self.parts.forwards;
             forwards.neighbor_found(ip, &self.neighbors, &mut self.link);
         }
+        is_new
     }
 
     /// Ne laisse arriver à smoltcp que ce qui le concerne : il accepte toute
@@ -263,7 +265,12 @@ impl Nat {
                     return;
                 };
                 let from_guest = subnet.is_guest(ip.src_addr);
-                self.meet(ip.src_addr, mac);
+                if self.meet(ip.src_addr, mac) {
+                    // Une VM qui sort de pause connaît déjà le routeur et ne se présente
+                    // pas : smoltcp perdrait ses premières réponses.
+                    let request = frame::build_arp_request(mac, ip.src_addr, subnet.gateway());
+                    self.tcp.deliver(request, &mut self.link);
+                }
                 match ip.next_header {
                     IpProtocol::Tcp if from_guest => {
                         let token = self.next_token();

@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 use vmm_cli::remote::Input;
 use vmm_core::Pointer;
+use vmm_core::screen::Image;
 
 use crate::session::{Repaint, SharedInput, write};
 use crate::terminal::{self, BACKGROUND};
@@ -22,6 +23,8 @@ const REFRESH: Duration = Duration::from_millis(16);
 /// au-delà de ce délai, plus personne ne regarde cet écran.
 const UNSEEN: Duration = Duration::from_secs(1);
 const UNSEEN_POLL: Duration = Duration::from_millis(100);
+/// Temps sans changement avant que la VM ne prenne la taille de la fenêtre.
+const SETTLED: Duration = Duration::from_millis(250);
 
 const WHOLE_TEXTURE: Rect = Rect {
     min: pos2(0.0, 0.0),
@@ -38,6 +41,10 @@ pub struct Screen {
     input: SharedInput,
     /// Le système de la VM écoute le clavier et la souris.
     ready: AtomicBool,
+    /// La VM peut changer la taille de son écran.
+    resizable: AtomicBool,
+    /// Taille de la place disponible, depuis quand, et si la VM la connaît.
+    room: Mutex<Option<([u32; 2], Instant, bool)>>,
     /// Image pas encore envoyée à la carte graphique.
     next_image: Mutex<Option<ColorImage>>,
     texture: Mutex<Option<TextureHandle>>,
@@ -53,6 +60,8 @@ impl Screen {
         Self {
             input,
             ready: AtomicBool::new(false),
+            resizable: AtomicBool::new(false),
+            room: Mutex::default(),
             next_image: Mutex::default(),
             texture: Mutex::default(),
             last_seen: Mutex::new(Instant::now()),
@@ -73,21 +82,22 @@ impl Screen {
     /// la VM est terminée.
     pub fn watch(
         self: Arc<Self>,
-        size: [usize; 2],
-        read: impl Fn(&mut [u8]) -> bool + Send + 'static,
+        resizable: bool,
+        read: impl Fn(&mut Image) -> bool + Send + 'static,
         repaint: Repaint,
     ) {
+        self.resizable.store(resizable, Ordering::Release);
         thread::spawn(move || {
-            let mut image = Vec::new();
-            let mut next = vec![0; size[0] * size[1] * 4];
+            let mut image = Image::default();
+            let mut next = Image::default();
             loop {
                 let seen = self.last_seen.lock().unwrap().elapsed() < UNSEEN;
                 if !read(&mut next) {
                     return;
                 }
                 if seen && next != image {
-                    *self.next_image.lock().unwrap() = Some(convert(size, &next));
-                    image.clone_from(&next);
+                    *self.next_image.lock().unwrap() = Some(convert(&next));
+                    std::mem::swap(&mut image, &mut next);
                     repaint.request();
                 }
                 thread::sleep(if seen { REFRESH } else { UNSEEN_POLL });
@@ -96,17 +106,7 @@ impl Screen {
     }
 
     fn send(&self, input: Input) {
-        write(&self.input, &input.encode());
-    }
-
-    pub fn send_serial(&self, bytes: &[u8]) {
-        let messages: Vec<u8> = bytes
-            .iter()
-            .flat_map(|&byte| Input::Serial(byte).encode())
-            .collect();
-        if !messages.is_empty() {
-            write(&self.input, &messages);
-        }
+        write(&self.input, [input]);
     }
 
     /// Transmet un changement ; faux si la touche était déjà dans cet état.
@@ -171,6 +171,34 @@ impl Screen {
         place
     }
 
+    /// Fait suivre à la VM la taille de sa fenêtre, une fois celle-ci choisie.
+    pub fn follow(&self, ui: &Ui, area: Rect) {
+        let minimized = ui.input(|i| i.viewport().minimized == Some(true));
+        if minimized || !self.resizable.load(Ordering::Acquire) {
+            return;
+        }
+        let pixels = area.size() * ui.ctx().pixels_per_point();
+        // Le calcul en points peut tomber juste sous un pixel entier.
+        let size = [pixels.x, pixels.y].map(|side| (side + 0.01) as u32);
+        let mut room = self.room.lock().unwrap();
+        match &mut *room {
+            Some((known, _, true)) if *known == size => {}
+            Some((known, since, sent)) if *known == size => {
+                let left = SETTLED.saturating_sub(since.elapsed());
+                if left.is_zero() {
+                    *sent = true;
+                    self.send(Input::Resize(size[0], size[1]));
+                } else {
+                    ui.ctx().request_repaint_after(left);
+                }
+            }
+            _ => {
+                *room = Some((size, Instant::now(), false));
+                ui.ctx().request_repaint_after(SETTLED);
+            }
+        }
+    }
+
     /// Transmet la souris et, tant que le système n'écoute pas le clavier, les
     /// touches par le port série.
     pub fn interact(&self, ui: &Ui, response: &Response, image: Rect) {
@@ -209,7 +237,7 @@ impl Screen {
         if response.has_focus() {
             let bytes = terminal::typed(ui, response, false);
             if !self.is_ready() && !bytes.is_empty() {
-                self.send_serial(&bytes);
+                write(&self.input, bytes.into_iter().map(Input::Serial));
             }
         }
     }
@@ -248,13 +276,13 @@ fn message(input: Pressed, down: bool) -> Input {
     }
 }
 
-fn convert(size: [usize; 2], bytes: &[u8]) -> ColorImage {
-    let (pixels, _) = bytes.as_chunks::<4>();
+fn convert(image: &Image) -> ColorImage {
+    let (pixels, _) = image.pixels.as_chunks::<4>();
     let colors = pixels
         .iter()
         .map(|&[blue, green, red, _]| Color32::from_rgb(red, green, blue))
         .collect();
-    ColorImage::new(size, colors)
+    ColorImage::new([image.width as usize, image.height as usize], colors)
 }
 
 /// Plus grande place sans déformer l'image, de `size` pixels. Un léger
@@ -309,7 +337,11 @@ mod tests {
 
     #[test]
     fn colors_are_reordered() {
-        let image = convert([1, 1], &[1, 2, 3, 0]);
+        let image = convert(&Image {
+            width: 1,
+            height: 1,
+            pixels: vec![1, 2, 3, 0],
+        });
         assert_eq!(image.pixels(), [Color32::from_rgb(3, 2, 1)]);
     }
 }

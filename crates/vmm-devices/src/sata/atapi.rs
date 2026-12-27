@@ -3,6 +3,7 @@
 use super::ata::put_text;
 use super::{Command, Drive, ERROR_ABORTED, Reply, Transfer};
 use crate::DiskImage;
+use crate::state::{self, Archive, Stored};
 
 const BLOCK: u32 = 2048;
 
@@ -257,5 +258,10 @@ impl Drive for Dvd {
             0xEF | 0xE0..=0xE3 | 0xE5 => Reply::ok(0),
             _ => Reply::failed(ERROR_ABORTED),
         }
+    }
+
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        self.sense.store(state)?;
+        self.image.store(state)
     }
 }

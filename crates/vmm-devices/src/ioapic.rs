@@ -1,13 +1,14 @@
 //! IOAPIC : convertit les lignes d'IRQ en interruptions pour l'APIC local.
 //!
-//! Toutes les lignes sont traitées sur front, ce qui suffit au port série ;
-//! les IRQ PCI sur niveau demanderont le suivi des fins d'interruption.
+//! Le port série signale des fronts ; une carte PCI tient sa ligne tant qu'elle
+//! attend, et l'invité est interrompu de nouveau s'il ne l'a pas satisfaite.
 
 use std::sync::{Arc, Mutex};
 
 use vmm_hypervisor::{Interrupt, InterruptController};
 
 use crate::BusDevice;
+use crate::state::{self, Archive, Stored, stored};
 
 const PIN_COUNT: usize = 24;
 
@@ -22,14 +23,26 @@ const VERSION: u32 = 0x11 | ((PIN_COUNT as u32 - 1) << 16);
 
 const ENTRY_MASKED: u64 = 1 << 16;
 const ENTRY_LOGICAL: u64 = 1 << 11;
-/// État de livraison et Remote IRR, en lecture seule pour l'invité.
-const ENTRY_READ_ONLY: u64 = 1 << 12 | 1 << 14;
+/// L'invité n'a pas encore fini de traiter cette ligne (Remote IRR).
+const ENTRY_IN_SERVICE: u64 = 1 << 14;
+const ENTRY_LEVEL: u64 = 1 << 15;
+/// Avec l'état de livraison, toujours nul.
+const ENTRY_READ_ONLY: u64 = 1 << 12 | ENTRY_IN_SERVICE;
 
 struct Registers {
     select: u8,
     id: u32,
     entries: [u64; PIN_COUNT],
+    /// Lignes tenues par un périphérique.
+    held: [bool; PIN_COUNT],
 }
+
+stored!(Registers {
+    select,
+    id,
+    entries,
+    held
+});
 
 pub struct IoApic {
     registers: Mutex<Registers>,
@@ -46,6 +59,7 @@ impl IoApic {
                 select: 0,
                 id: 0,
                 entries: [ENTRY_MASKED; PIN_COUNT],
+                held: [false; PIN_COUNT],
             }),
             controller,
         }
@@ -54,9 +68,47 @@ impl IoApic {
     /// Signale un front montant sur la ligne `pin`.
     pub fn pulse(&self, pin: usize) {
         let entry = self.registers.lock().unwrap().entries[pin];
-        if entry & ENTRY_MASKED != 0 {
-            return;
+        if entry & ENTRY_MASKED == 0 {
+            self.deliver(entry);
         }
+    }
+
+    /// Tient ou relâche la ligne `pin`.
+    pub fn set(&self, pin: usize, held: bool) {
+        let mut registers = self.registers.lock().unwrap();
+        let rises = held && !registers.held[pin];
+        registers.held[pin] = held;
+        let entry = registers.entries[pin];
+        if entry & ENTRY_LEVEL != 0 {
+            self.serve(&mut registers, pin);
+        } else if rises && entry & ENTRY_MASKED == 0 {
+            self.deliver(entry);
+        }
+    }
+
+    /// L'invité a fini de traiter l'interruption `vector`, reçue sur niveau.
+    pub fn end_of_interrupt(&self, vector: u8) {
+        let mut registers = self.registers.lock().unwrap();
+        for pin in 0..PIN_COUNT {
+            let entry = &mut registers.entries[pin];
+            if *entry & ENTRY_IN_SERVICE != 0 && *entry as u8 == vector {
+                *entry &= !ENTRY_IN_SERVICE;
+                self.serve(&mut registers, pin);
+            }
+        }
+    }
+
+    /// Interrompt l'invité si la ligne est tenue et qu'il ne la traite pas déjà.
+    fn serve(&self, registers: &mut Registers, pin: usize) {
+        const BUSY: u64 = ENTRY_MASKED | ENTRY_IN_SERVICE;
+        let entry = &mut registers.entries[pin];
+        if registers.held[pin] && *entry & ENTRY_LEVEL != 0 && *entry & BUSY == 0 {
+            *entry |= ENTRY_IN_SERVICE;
+            self.deliver(*entry);
+        }
+    }
+
+    fn deliver(&self, entry: u64) {
         let delivery_mode = (entry >> 8) & 0b111;
         // Un vecteur invalide programmé par l'invité est ignoré, comme le fait
         // le matériel.
@@ -65,6 +117,7 @@ impl IoApic {
             destination: (entry >> 56) as u8,
             logical: entry & ENTRY_LOGICAL != 0,
             lowest_priority: delivery_mode == 1,
+            level: entry & ENTRY_LEVEL != 0,
         });
     }
 }
@@ -91,8 +144,11 @@ impl Registers {
         if self.select == REG_ID {
             self.id = value & 0x0F00_0000;
         } else if let Some((entry, shift)) = self.selected_entry() {
-            let kept = *entry & !(0xFFFF_FFFF << shift);
-            *entry = kept | (u64::from(value) << shift) & !ENTRY_READ_ONLY;
+            let written = 0xFFFF_FFFF << shift & !ENTRY_READ_ONLY;
+            *entry = *entry & !written | u64::from(value) << shift & written;
+            if *entry & ENTRY_LEVEL == 0 {
+                *entry &= !ENTRY_IN_SERVICE;
+            }
         }
     }
 }
@@ -116,9 +172,19 @@ impl BusDevice for Arc<IoApic> {
         match (offset, data) {
             (SELECT_OFFSET, [select, ..]) => registers.select = *select,
             // La fenêtre ne s'écrit que par mots de 32 bits.
-            (WINDOW_OFFSET, &[a, b, c, d]) => registers.write(u32::from_le_bytes([a, b, c, d])),
+            (WINDOW_OFFSET, &[a, b, c, d]) => {
+                registers.write(u32::from_le_bytes([a, b, c, d]));
+                // Une ligne tenue pendant qu'elle était masquée n'est pas perdue.
+                for pin in 0..PIN_COUNT {
+                    self.serve(&mut registers, pin);
+                }
+            }
             _ => {}
         }
+    }
+
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        self.registers.lock().unwrap().store(state)
     }
 }
 
@@ -167,8 +233,35 @@ mod tests {
                 destination: 2,
                 logical: true,
                 lowest_priority: true,
+                level: false,
             }]
         );
+    }
+
+    #[test]
+    fn held_line_interrupts_until_it_is_released() {
+        let recorder = Arc::new(Recorder::default());
+        let count = || recorder.0.lock().unwrap().len();
+        let mut ioapic = Arc::new(IoApic::new(recorder.clone()));
+
+        // Tenue avant que l'invité ne démasque la ligne 16, vecteur 0x51.
+        ioapic.set(16, true);
+        assert_eq!(count(), 0);
+        write(&mut ioapic, 0x30, 0x0000_A051);
+        assert_eq!(count(), 1);
+        assert!(recorder.0.lock().unwrap()[0].level);
+        assert_eq!(read(&mut ioapic, 0x30), 0x0000_E051);
+
+        ioapic.set(16, true);
+        assert_eq!(count(), 1, "déjà en cours de traitement");
+        ioapic.end_of_interrupt(0x31);
+        assert_eq!(count(), 1, "autre vecteur");
+        ioapic.end_of_interrupt(0x51);
+        assert_eq!(count(), 2, "toujours tenue");
+        ioapic.set(16, false);
+        ioapic.end_of_interrupt(0x51);
+        assert_eq!(count(), 2);
+        assert_eq!(read(&mut ioapic, 0x30), 0x0000_A051);
     }
 
     #[test]

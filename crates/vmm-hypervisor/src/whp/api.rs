@@ -21,12 +21,21 @@ const EMULATION_DLL: &str = "WinHvEmulation.dll";
 type Handle = WHV_PARTITION_HANDLE;
 
 macro_rules! api {
-    ($($field:ident = $dll:ident :: $symbol:ident ($($arg:ty),*);)*) => {
-        pub struct Api {
+    ($name:ident { $($field:ident = $dll:ident :: $symbol:ident ($($arg:ty),*);)* }) => {
+        pub struct $name {
             $(pub $field: unsafe extern "system" fn($($arg),*) -> HRESULT,)*
         }
 
-        impl Api {
+        impl $name {
+            pub fn get() -> Result<&'static Self> {
+                static API: OnceLock<$name> = OnceLock::new();
+                if let Some(api) = API.get() {
+                    return Ok(api);
+                }
+                let api = Self::load()?;
+                Ok(API.get_or_init(|| api))
+            }
+
             fn load() -> Result<Self> {
                 Ok(Self {
                     $($field: {
@@ -46,13 +55,14 @@ macro_rules! api {
     };
 }
 
-api! {
+api! { Api {
     get_capability = PLATFORM_DLL::WHvGetCapability(WHV_CAPABILITY_CODE, *mut c_void, u32, *mut u32);
     create_partition = PLATFORM_DLL::WHvCreatePartition(*mut Handle);
     setup_partition = PLATFORM_DLL::WHvSetupPartition(Handle);
     delete_partition = PLATFORM_DLL::WHvDeletePartition(Handle);
     set_partition_property = PLATFORM_DLL::WHvSetPartitionProperty(Handle, WHV_PARTITION_PROPERTY_CODE, *const c_void, u32);
     map_gpa_range = PLATFORM_DLL::WHvMapGpaRange(Handle, *const c_void, u64, u64, WHV_MAP_GPA_RANGE_FLAGS);
+    unmap_gpa_range = PLATFORM_DLL::WHvUnmapGpaRange(Handle, u64, u64);
     create_vp = PLATFORM_DLL::WHvCreateVirtualProcessor(Handle, u32, u32);
     delete_vp = PLATFORM_DLL::WHvDeleteVirtualProcessor(Handle, u32);
     run_vp = PLATFORM_DLL::WHvRunVirtualProcessor(Handle, u32, *mut c_void, u32);
@@ -66,18 +76,22 @@ api! {
     destroy_emulator = EMULATION_DLL::WHvEmulatorDestroyEmulator(*const c_void);
     try_io = EMULATION_DLL::WHvEmulatorTryIoEmulation(*const c_void, *const c_void, *const WHV_VP_EXIT_CONTEXT, *const WHV_X64_IO_PORT_ACCESS_CONTEXT, *mut WHV_EMULATOR_STATUS);
     try_mmio = EMULATION_DLL::WHvEmulatorTryMmioEmulation(*const c_void, *const c_void, *const WHV_VP_EXIT_CONTEXT, *const WHV_MEMORY_ACCESS_CONTEXT, *mut WHV_EMULATOR_STATUS);
-}
+}}
 
-impl Api {
-    pub fn get() -> Result<&'static Self> {
-        static API: OnceLock<Api> = OnceLock::new();
-        if let Some(api) = API.get() {
-            return Ok(api);
-        }
-        let api = Self::load()?;
-        Ok(API.get_or_init(|| api))
-    }
-}
+// À part : un Windows 10 ancien, qui ne les a pas, fait quand même tourner des VM.
+api! { StateApi {
+    get_partition_property = PLATFORM_DLL::WHvGetPartitionProperty(Handle, WHV_PARTITION_PROPERTY_CODE, *mut c_void, u32, *mut u32);
+    suspend_time = PLATFORM_DLL::WHvSuspendPartitionTime(Handle);
+    get_apic = PLATFORM_DLL::WHvGetVirtualProcessorInterruptControllerState2(Handle, u32, *mut c_void, u32, *mut u32);
+    set_apic = PLATFORM_DLL::WHvSetVirtualProcessorInterruptControllerState2(Handle, u32, *const c_void, u32);
+    get_xsave = PLATFORM_DLL::WHvGetVirtualProcessorXsaveState(Handle, u32, *mut c_void, u32, *mut u32);
+    set_xsave = PLATFORM_DLL::WHvSetVirtualProcessorXsaveState(Handle, u32, *const c_void, u32);
+}}
+
+api! { SynicApi {
+    get_state = PLATFORM_DLL::WHvGetVirtualProcessorState(Handle, u32, WHV_VIRTUAL_PROCESSOR_STATE_TYPE, *mut c_void, u32, *mut u32);
+    set_state = PLATFORM_DLL::WHvSetVirtualProcessorState(Handle, u32, WHV_VIRTUAL_PROCESSOR_STATE_TYPE, *const c_void, u32);
+}}
 
 fn find_symbol(
     dll: &'static str,

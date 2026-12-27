@@ -6,12 +6,14 @@
 
 mod block;
 mod fs;
+mod gpu;
 mod input;
 mod net;
+mod port;
 mod queue;
 
 use std::io;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -21,10 +23,13 @@ use vmm_hypervisor::InterruptController;
 
 pub use self::block::Block;
 pub use self::fs::{Fs, SHARE_TAG};
+pub use self::gpu::{Gpu, ScreenSize};
 pub use self::input::Input;
 pub use self::net::{MAX_FRAME_LEN, Net, NetBackend};
+pub use self::port::{Port, PortEvent, PortWriter};
 use self::queue::{Chain, InvalidQueue, NO_VECTOR, Queue};
 use crate::pci::{Msix, PciConfig, PciDevice};
+use crate::state::{self, Archive, Handover, Stored};
 
 /// Met à jour la zone de configuration après une écriture de l'invité.
 pub type ConfigSelector = Box<dyn Fn(&mut [u8]) + Send>;
@@ -43,10 +48,14 @@ pub trait VirtioDevice: Send + 'static {
     fn config_selector(&self) -> Option<ConfigSelector> {
         None
     }
+    /// Complète la carte PCI, avant ce qui est commun à toutes.
+    fn describe(&self, _pci: &mut PciConfig) {}
     /// Appelé une fois, avant toute requête.
     fn start(&mut self, _notifier: Notifier) -> io::Result<()> {
         Ok(())
     }
+    /// Un pilote reprend le périphérique depuis le début.
+    fn reset(&mut self) {}
     /// Le périphérique a-t-il de quoi répondre à une requête de cette file ?
     /// Sinon les requêtes attendent un appel à [`Notifier::wake`].
     fn is_ready(&self, _queue: usize) -> bool {
@@ -54,21 +63,51 @@ pub trait VirtioDevice: Send + 'static {
     }
     /// Traite une requête et renvoie le nombre d'octets écrits chez l'invité.
     fn handle(&mut self, queue: usize, memory: &GuestMemoryMmap, chain: &Chain) -> u32;
+    /// Enregistre ou restaure ce que l'invité a changé.
+    fn store(&mut self, _state: &mut Archive) -> state::Result {
+        Ok(())
+    }
 }
 
 enum Event {
     /// Une file est à examiner.
     Queue(usize),
+    Reset,
+    Store(Handover),
     Stop,
 }
 
-/// Permet à un périphérique de relancer lui-même l'examen d'une file.
-pub struct Notifier(Sender<Event>);
+/// Zone de configuration propre au périphérique, qu'il peut modifier.
+struct DeviceConfig {
+    bytes: Mutex<Vec<u8>>,
+    /// Change à chaque modification faite par le périphérique.
+    generation: AtomicU8,
+    /// Interruption qui annonce ces modifications.
+    vector: AtomicU16,
+    msix: Arc<Msix>,
+}
+
+/// Permet à un périphérique de prendre l'initiative.
+pub struct Notifier {
+    events: Sender<Event>,
+    config: Arc<DeviceConfig>,
+}
 
 impl Notifier {
+    /// Relance l'examen d'une file.
     pub fn wake(&self, queue: usize) {
         // Échoue si le périphérique est déjà détruit.
-        let _ = self.0.send(Event::Queue(queue));
+        let _ = self.events.send(Event::Queue(queue));
+    }
+
+    /// Modifie la zone de configuration et prévient l'invité.
+    pub fn change_config(&self, change: impl FnOnce(&mut [u8])) {
+        let mut bytes = self.config.bytes.lock().unwrap();
+        change(&mut bytes);
+        self.config.generation.fetch_add(1, Ordering::AcqRel);
+        drop(bytes);
+        let vector = self.config.vector.load(Ordering::Acquire);
+        self.config.msix.trigger(vector);
     }
 }
 
@@ -97,13 +136,12 @@ pub struct VirtioPci {
     msix_control: usize,
     msix: Arc<Msix>,
     device_features: u64,
-    device_config: Vec<u8>,
+    device_config: Arc<DeviceConfig>,
     config_selector: Option<ConfigSelector>,
     driver_features: u64,
     device_feature_select: u32,
     driver_feature_select: u32,
     queue_select: u16,
-    config_vector: u16,
     status: Arc<AtomicU8>,
     queues: Queues,
     events: Sender<Event>,
@@ -128,23 +166,30 @@ impl VirtioPci {
         );
         let status = Arc::new(AtomicU8::new(0));
         let (events, requests) = channel();
-        device.start(Notifier(events.clone()))?;
+        let device_config = Arc::new(DeviceConfig {
+            bytes: Mutex::new(device.config()),
+            generation: AtomicU8::new(0),
+            vector: AtomicU16::new(NO_VECTOR),
+            msix: msix.clone(),
+        });
+        device.start(Notifier {
+            events: events.clone(),
+            config: device_config.clone(),
+        })?;
+        let model = VIRTIO_DEVICE_BASE + D::DEVICE_TYPE;
+        let mut pci = PciConfig::new(VIRTIO_VENDOR, model, D::PCI_CLASS);
+        device.describe(&mut pci);
         let mut this = Self {
-            pci: PciConfig::new(
-                VIRTIO_VENDOR,
-                VIRTIO_DEVICE_BASE + D::DEVICE_TYPE,
-                D::PCI_CLASS,
-            ),
+            pci,
             msix_control: 0,
             msix: msix.clone(),
             device_features: device.features() | FEATURE_VERSION_1,
-            device_config: device.config(),
+            device_config,
             config_selector: device.config_selector(),
             driver_features: 0,
             device_feature_select: 0,
             driver_feature_select: 0,
             queue_select: 0,
-            config_vector: NO_VECTOR,
             status: status.clone(),
             queues: queues.clone(),
             events,
@@ -211,9 +256,11 @@ impl VirtioPci {
         put(4, &device_features.to_le_bytes());
         put(8, &self.driver_feature_select.to_le_bytes());
         put(12, &driver_features.to_le_bytes());
-        put(16, &self.config_vector.to_le_bytes());
+        let config = &self.device_config;
+        put(16, &config.vector.load(Ordering::Acquire).to_le_bytes());
         put(18, &(self.queues.len() as u16).to_le_bytes());
         put(20, &[self.status.load(Ordering::Acquire)]);
+        put(21, &[config.generation.load(Ordering::Acquire)]);
         put(22, &self.queue_select.to_le_bytes());
         // Une file inexistante se lit comme une file de taille nulle.
         if let Some(queue) = self.selected_queue() {
@@ -238,7 +285,7 @@ impl VirtioPci {
                 1 => set_high(&mut self.driver_features, value),
                 _ => {}
             },
-            16 => self.config_vector = value as u16,
+            16 => self.set_config_vector(value as u16),
             20 => self.write_status(value as u8),
             22 => self.queue_select = value as u16,
             24..56 => {
@@ -265,6 +312,10 @@ impl VirtioPci {
         }
     }
 
+    fn set_config_vector(&self, vector: u16) {
+        self.device_config.vector.store(vector, Ordering::Release);
+    }
+
     fn write_status(&mut self, mut status: u8) {
         if status == 0 {
             // Prendre chaque verrou attend la fin de la requête en cours.
@@ -272,7 +323,8 @@ impl VirtioPci {
                 *queue.lock().unwrap() = Queue::new();
             }
             self.driver_features = 0;
-            self.config_vector = NO_VECTOR;
+            self.set_config_vector(NO_VECTOR);
+            let _ = self.events.send(Event::Reset);
         } else {
             let unknown = self.driver_features & !self.device_features != 0;
             let legacy = self.driver_features & FEATURE_VERSION_1 == 0;
@@ -316,7 +368,7 @@ impl PciDevice for VirtioPci {
         };
         match area {
             COMMON => copy(&self.common_registers()),
-            DEVICE => copy(&self.device_config),
+            DEVICE => copy(&self.device_config.bytes.lock().unwrap()),
             MSIX_PENDING => copy(&self.msix.pending_bits().to_le_bytes()),
             MSIX_TABLE => self.msix.read_table(offset, data),
             // Le registre ISR ne sert qu'aux interruptions INTx, absentes ici.
@@ -338,11 +390,12 @@ impl PciDevice for VirtioPci {
             }
             DEVICE => {
                 if let Some(select) = &self.config_selector {
-                    let config = self.device_config.iter_mut().skip(offset as usize);
-                    for (byte, value) in config.zip(data) {
+                    let mut config = self.device_config.bytes.lock().unwrap();
+                    let target = config.iter_mut().skip(offset as usize);
+                    for (byte, value) in target.zip(data) {
                         *byte = *value;
                     }
-                    select(&mut self.device_config);
+                    select(&mut config);
                 }
             }
             NOTIFY => {
@@ -354,6 +407,35 @@ impl PciDevice for VirtioPci {
             MSIX_TABLE => self.msix.write_table(offset as usize, data),
             _ => {}
         }
+    }
+
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        state.same(&self.device_features)?;
+        // Le thread termine d'abord les requêtes déjà reçues.
+        let send = |handover| self.events.send(Event::Store(handover)).is_ok();
+        Handover::through(state, send)?;
+        self.driver_features.store(state)?;
+        self.device_feature_select.store(state)?;
+        self.driver_feature_select.store(state)?;
+        self.queue_select.store(state)?;
+        let mut status = self.status.load(Ordering::Acquire);
+        status.store(state)?;
+        self.status.store(status, Ordering::Release);
+        let config = &self.device_config;
+        config.bytes.lock().unwrap().as_mut_slice().store(state)?;
+        let mut generation = config.generation.load(Ordering::Acquire);
+        generation.store(state)?;
+        config.generation.store(generation, Ordering::Release);
+        let mut vector = config.vector.load(Ordering::Acquire);
+        vector.store(state)?;
+        config.vector.store(vector, Ordering::Release);
+        self.msix.store(state)?;
+        for (index, queue) in self.queues.iter().enumerate() {
+            queue.lock().unwrap().store(state)?;
+            // Sans effet si rien n'attend.
+            let _ = self.events.send(Event::Queue(index));
+        }
+        Ok(())
     }
 }
 
@@ -377,10 +459,21 @@ struct Worker<D> {
 
 impl<D: VirtioDevice> Worker<D> {
     fn run(mut self, events: &Receiver<Event>) {
-        while let Ok(Event::Queue(index)) = events.recv() {
-            if self.drain(index).is_err() {
-                // File corrompue : le pilote doit réinitialiser le périphérique.
-                self.status.fetch_or(STATUS_NEEDS_RESET, Ordering::AcqRel);
+        while let Ok(event) = events.recv() {
+            match event {
+                Event::Queue(index) => {
+                    if self.drain(index).is_err() {
+                        // File corrompue : le pilote doit tout réinitialiser.
+                        self.status.fetch_or(STATUS_NEEDS_RESET, Ordering::AcqRel);
+                    }
+                }
+                Event::Reset => self.device.reset(),
+                Event::Store(handover) => {
+                    if handover.complete(|state| self.device.store(state)) {
+                        return;
+                    }
+                }
+                Event::Stop => return,
             }
         }
     }

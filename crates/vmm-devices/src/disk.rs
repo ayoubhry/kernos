@@ -7,8 +7,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Traffic;
+use crate::state::{self, Archive, Stored};
 use layer::{Footer, Layer, Map};
 
 pub const SECTOR_SIZE: u64 = 512;
@@ -16,14 +18,34 @@ pub const SECTOR_SIZE: u64 = 512;
 const MAX_LAYERS: usize = 256;
 
 pub struct DiskImage {
-    file: File,
+    content: Content,
     size: u64,
     read_only: bool,
     layer: Option<Layer>,
     traffic: Arc<Traffic>,
 }
 
+/// Où se trouvent les octets de l'image.
+enum Content {
+    File(File),
+    Memory(Vec<u8>),
+}
+
 impl DiskImage {
+    /// Image en lecture seule fabriquée par le programme, d'une taille multiple de
+    /// celle d'un secteur.
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        let size = bytes.len() as u64;
+        debug_assert!(size > 0 && size.is_multiple_of(SECTOR_SIZE));
+        Self {
+            content: Content::Memory(bytes),
+            size,
+            read_only: true,
+            layer: None,
+            traffic: Arc::default(),
+        }
+    }
+
     /// Crée un disque vide, sans jamais écraser un fichier existant.
     ///
     /// Le fichier est « creux » : seules les zones écrites occupent de la place.
@@ -81,7 +103,7 @@ impl DiskImage {
             return Err(invalid("image disque vide"));
         }
         Ok(Self {
-            file,
+            content: Content::File(file),
             size,
             read_only,
             layer: None,
@@ -111,7 +133,7 @@ impl DiskImage {
             return Err(invalid("l'instantané n'a pas la taille du disque"));
         }
         Ok(Self {
-            file,
+            content: Content::File(file),
             size: footer.capacity,
             read_only: !writable,
             layer: Some(Layer {
@@ -198,30 +220,81 @@ impl DiskImage {
     pub fn read_at(&mut self, offset: u64, data: &mut [u8]) -> io::Result<()> {
         self.check_bounds(offset, data.len())?;
         self.traffic.receive(data.len());
+        let file = match &mut self.content {
+            Content::File(file) => file,
+            Content::Memory(bytes) => {
+                data.copy_from_slice(&bytes[offset as usize..][..data.len()]);
+                return Ok(());
+            }
+        };
         if let Some(layer) = &mut self.layer {
-            return layer.read_at(&mut self.file, offset, data);
+            return layer.read_at(file, offset, data);
         }
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.read_exact(data)
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(data)
     }
 
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.check_bounds(offset, data.len())?;
+        let Content::File(file) = &mut self.content else {
+            return Err(io::ErrorKind::ReadOnlyFilesystem.into());
+        };
         self.traffic.send(data.len());
         if let Some(layer) = &mut self.layer {
-            return layer.write_at(&mut self.file, offset, data);
+            return layer.write_at(file, offset, data);
         }
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(data)
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(data)
     }
 
     /// Garantit que les écritures survivent à une coupure de courant.
     pub fn flush(&mut self) -> io::Result<()> {
-        self.file.sync_data()?;
+        let Content::File(file) = &mut self.content else {
+            return Ok(());
+        };
+        file.sync_data()?;
         match &mut self.layer {
-            Some(layer) if layer.is_dirty() => layer.write_map(&mut self.file),
+            Some(layer) if layer.is_dirty() => layer.write_map(file),
             _ => Ok(()),
         }
+    }
+}
+
+impl DiskImage {
+    /// Le contenu reste dans son fichier. S'il a changé entre-temps, reprendre le
+    /// corromprait : la mémoire de la VM en garde une partie.
+    pub fn store(&mut self, state: &mut Archive) -> state::Result {
+        state.same(&self.size)?;
+        if self.read_only {
+            return Ok(());
+        }
+        let mut date = 0;
+        if !state.is_loading() {
+            date = self.date().map_err(|_| state::Error::DISK)?;
+        }
+        date.store(state)?;
+        if state.is_loading() {
+            let Content::File(file) = &self.content else {
+                return Err(state::Error::MISMATCH);
+            };
+            let found = file.metadata().and_then(|metadata| metadata.modified());
+            // Certains systèmes de fichiers arrondissent à 2 secondes.
+            if found.map_or(0, seconds).abs_diff(date) > 2 {
+                return Err(state::Error::CHANGED_DISK);
+            }
+        }
+        Ok(())
+    }
+
+    /// Achève les écritures et donne au fichier sa date définitive : le fermer ne
+    /// la changera plus.
+    fn date(&mut self) -> io::Result<u64> {
+        self.flush()?;
+        let now = SystemTime::now();
+        if let Content::File(file) = &self.content {
+            file.set_modified(now)?;
+        }
+        Ok(seconds(now))
     }
 }
 
@@ -232,6 +305,11 @@ impl Drop for DiskImage {
             let _ = self.flush();
         }
     }
+}
+
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -425,6 +503,29 @@ pub mod tests {
             std::fs::remove_file(stack.path("c")).unwrap();
             std::fs::rename(stack.path("a"), stack.path("base")).unwrap();
         }
+    }
+
+    #[test]
+    fn a_disk_changed_during_a_pause_is_refused() {
+        let disk = Stack::new("pause");
+        let path = disk.path("a");
+        DiskImage::create(&path, 1 << 20).unwrap();
+        let mut image = DiskImage::open(&path, false).unwrap();
+        image.write_at(0, b"avant").unwrap();
+        let mut state = Archive::saving();
+        image.store(&mut state).unwrap();
+        drop(image);
+        let bytes = state.into_bytes();
+        let resume = || {
+            let mut image = DiskImage::open(&path, false).unwrap();
+            image.store(&mut Archive::loading(bytes.clone()))
+        };
+        assert_eq!(resume(), Ok(()));
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
+        assert_eq!(resume(), Err(state::Error::CHANGED_DISK));
     }
 
     #[test]

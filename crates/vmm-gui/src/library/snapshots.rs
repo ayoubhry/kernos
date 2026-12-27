@@ -14,7 +14,7 @@ use std::{fs, io, thread};
 use serde::{Deserialize, Serialize};
 use vmm_core::DiskImage;
 
-use super::{Activity, Machine};
+use super::{Activity, Machine, TPM_FILE, copy_or_remove};
 use crate::journal::now;
 use crate::session::Repaint;
 
@@ -46,6 +46,7 @@ impl Machine {
         let frozen = frozen_path(&disk, number);
         // Le fichier a un instant deux noms : le disque ne manque jamais.
         fs::hard_link(&disk, &frozen)
+            .and_then(|()| copy_or_remove(&self.dir.join(TPM_FILE), &tpm_path(&frozen)))
             .and_then(|()| {
                 replace_with_layer(&disk, &frozen, number + 1).inspect_err(|_| {
                     let _ = fs::remove_file(&frozen);
@@ -78,6 +79,7 @@ impl Machine {
         let frozen = disk.with_file_name(&self.config.snapshots[index].file);
         next_number(&disk)
             .and_then(|number| replace_with_layer(&disk, &frozen, number))
+            .and_then(|()| copy_or_remove(&tpm_path(&frozen), &self.dir.join(TPM_FILE)))
             .map_err(|e| format!("retour à l'instantané impossible : {e}"))?;
         let name = &self.config.snapshots[index].name;
         self.journal
@@ -106,8 +108,8 @@ impl Machine {
     }
 
     fn check_ready(&self) -> Result<(), String> {
-        if self.is_active() {
-            return Err("éteignez d'abord cette VM".into());
+        if let Some(reason) = self.lock_reason() {
+            return Err(reason.into());
         }
         if !self.config.installed {
             return Err("cette VM n'est pas entièrement installée".into());
@@ -133,7 +135,8 @@ impl Machine {
         let repaint = repaint.clone();
         let (tx, rx) = channel();
         thread::spawn(move || {
-            let result = tidy(&disk, &listed).map_err(|e| {
+            let result = remove_unlisted_chips(&disk, &listed);
+            let result = result.and_then(|()| tidy(&disk, &listed)).map_err(|e| {
                 format!(
                     "la place des anciens instantanés n'a pas pu être libérée : {e}. La VM \
                      reste utilisable ; Kernos réessaiera au prochain instantané."
@@ -154,6 +157,11 @@ fn file_name(path: &Path) -> OsString {
 fn frozen_path(disk: &Path, number: u64) -> PathBuf {
     let stem = disk.file_stem().unwrap_or_default().to_string_lossy();
     disk.with_file_name(format!("{stem}-{number}.{EXTENSION}"))
+}
+
+/// Puce TPM telle qu'elle était avec ce fichier figé.
+fn tpm_path(frozen: &Path) -> PathBuf {
+    frozen.with_extension("tpm")
 }
 
 /// Remplace d'un coup le disque par une couche vide posée sur `frozen`.
@@ -219,6 +227,22 @@ pub fn remove(disk: &Path) -> io::Result<()> {
         match fs::remove_file(path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Efface les puces TPM des instantanés supprimés.
+fn remove_unlisted_chips(disk: &Path, listed: &HashSet<OsString>) -> io::Result<()> {
+    for entry in fs::read_dir(disk.parent().unwrap_or(Path::new(".")))? {
+        let path = entry?.path();
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let number = stem.rsplit_once('-').and_then(|(_, n)| n.parse().ok());
+        if let Some(frozen) = number.map(|number| frozen_path(disk, number))
+            && path == tpm_path(&frozen)
+            && !listed.contains(&file_name(&frozen))
+        {
+            fs::remove_file(path)?;
         }
     }
     Ok(())
@@ -366,6 +390,31 @@ mod tests {
         assert_eq!(&bench.word(), b"fin ");
         assert_eq!(bench.frozen_count(), 0);
         assert_eq!(DiskImage::parent(&bench.machine().disk()).unwrap(), None);
+    }
+
+    #[test]
+    fn the_security_chip_follows_the_disk() {
+        let mut bench = Bench::new("puce");
+        let dir = bench.machine().dir.clone();
+        let chip = dir.join(TPM_FILE);
+        bench.take("Sans puce");
+        fs::write(&chip, "un").unwrap();
+        bench.take("Avec puce");
+        fs::write(&chip, "deux").unwrap();
+
+        bench.restore(1);
+        assert_eq!(fs::read(&chip).unwrap(), b"un");
+        bench.restore(0);
+        assert!(!chip.exists());
+        bench.restore(1);
+        assert_eq!(fs::read(&chip).unwrap(), b"un");
+
+        bench.delete(1);
+        bench.delete(0);
+        assert!(chip.exists());
+        let kept = fs::read_dir(&dir).unwrap().flatten();
+        let kept = kept.filter(|e| e.file_name().to_string_lossy().starts_with("disque-"));
+        assert_eq!(kept.count(), 0);
     }
 
     #[test]

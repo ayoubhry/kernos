@@ -18,7 +18,7 @@ const MEMORY_MAP_RAM: u32 = 1;
 const MIN_MEMORY: u64 = 128 << 20;
 
 /// Charge tout en RAM et renvoie l'adresse d'entrée, en mode protégé 32 bits.
-pub fn load(memory: &GuestMemoryMmap, cpus: u32, image: &[u8]) -> Result<u32, Error> {
+pub fn load(memory: &GuestMemoryMmap, tables: &[u8], image: &[u8]) -> Result<u32, Error> {
     if memory::low_ram_end(memory) < MIN_MEMORY {
         return Err(Error::FirmwareNeedsMemory(MIN_MEMORY >> 20));
     }
@@ -45,7 +45,7 @@ pub fn load(memory: &GuestMemoryMmap, cpus: u32, image: &[u8]) -> Result<u32, Er
         info.extend(0u32.to_le_bytes());
     }
     memory::write(memory, START_INFO_ADDR, &info)?;
-    memory::write(memory, acpi::RSDP_ADDR, &acpi::build_tables(cpus))?;
+    memory::write(memory, acpi::RSDP_ADDR, tables)?;
     Ok(elf.entry)
 }
 
@@ -162,7 +162,7 @@ mod tests {
     #[test]
     fn loads_segments_and_describes_memory() {
         let memory = memory::allocate(4096).unwrap();
-        assert_eq!(load(&memory, 1, &firmware()).unwrap(), 0x10_0010);
+        assert_eq!(load(&memory, &[], &firmware()).unwrap(), 0x10_0010);
 
         let read = |addr: u64| -> u64 { memory.read_obj(GuestAddress(addr)).unwrap() };
         assert_eq!(read(0x10_0000), 0x10_0010);
@@ -179,19 +179,19 @@ mod tests {
         let memory = memory::allocate(128).unwrap();
         for (len, image) in [(0, firmware()), (150, firmware()), (200, firmware())] {
             assert!(matches!(
-                load(&memory, 1, &image[..len]),
+                load(&memory, &[], &image[..len]),
                 Err(Error::InvalidFirmware(_))
             ));
         }
         let mut without_entry = firmware();
         without_entry[184] = 0;
         assert!(matches!(
-            load(&memory, 1, &without_entry),
+            load(&memory, &[], &without_entry),
             Err(Error::InvalidFirmware(_))
         ));
         let small = memory::allocate(64).unwrap();
         assert!(matches!(
-            load(&small, 1, &firmware()),
+            load(&small, &[], &firmware()),
             Err(Error::FirmwareNeedsMemory(128))
         ));
     }

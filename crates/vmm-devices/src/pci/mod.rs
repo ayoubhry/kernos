@@ -12,6 +12,7 @@ pub use msi::Msi;
 pub use msix::Msix;
 
 use crate::BusDevice;
+use crate::state::{self, Archive, Stored};
 
 /// Un périphérique PCI à une fonction et au plus un BAR mémoire.
 pub trait PciDevice: Send {
@@ -22,6 +23,11 @@ pub trait PciDevice: Send {
         data.fill(0xFF);
     }
     fn bar_write(&mut self, _offset: u64, _data: &[u8]) {}
+    /// Enregistre ou restaure tout sauf la configuration, déjà traitée. Une fois
+    /// enregistré, le périphérique ne touche plus à la mémoire de l'invité.
+    fn store(&mut self, _state: &mut Archive) -> state::Result {
+        Ok(())
+    }
 }
 
 struct HostBridge(PciConfig);
@@ -89,6 +95,21 @@ impl PciBus {
     }
 }
 
+impl Stored for PciBus {
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        self.address.store(state)?;
+        state.same(&self.slots.len())?;
+        for device in &mut self.slots {
+            device.config().store(state)?;
+            if state.is_loading() {
+                device.config_written();
+            }
+            device.store(state)?;
+        }
+        Ok(())
+    }
+}
+
 impl Default for PciBus {
     fn default() -> Self {
         Self::new()
@@ -127,6 +148,11 @@ impl BusDevice for PciConfigPorts {
             bus.address = u32::from_le_bytes(address);
         }
     }
+
+    /// Le bus entier ; [`PciWindow`] n'en est qu'une autre vue.
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        self.0.lock().unwrap().store(state)
+    }
 }
 
 /// Fenêtre mémoire où l'invité place les BAR ; elle commence à `base`.
@@ -157,8 +183,21 @@ impl BusDevice for PciWindow {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use vmm_hypervisor::MovableRam;
+
     use super::*;
+
+    /// Retient où l'invité l'a placée.
+    #[derive(Default)]
+    pub(crate) struct FakeRam(Mutex<Option<u64>>);
+
+    impl MovableRam for FakeRam {
+        fn place(&self, guest_addr: Option<u64>) -> vmm_hypervisor::Result<()> {
+            *self.0.lock().unwrap() = guest_addr;
+            Ok(())
+        }
+    }
 
     const WINDOW: u64 = 0xC000_0000;
 
@@ -228,6 +267,30 @@ mod tests {
         ports.write(4, &0xC010_0000u32.to_le_bytes());
         assert_eq!(read_u32(&mut window, 0x42), 0xFFFF_FFFF);
         assert_eq!(read_u32(&mut window, 0x10_0042), 0x4242_4242);
+    }
+
+    #[test]
+    fn card_memory_follows_its_bar_inside_the_window() {
+        let ram = Arc::new(FakeRam::default());
+        let mut config = PciConfig::new(0x1234, 0x5678, 0x03_8000);
+        config.set_ram(ram.clone(), 3 << 20, WINDOW..WINDOW + (64 << 20));
+        let place = || *ram.0.lock().unwrap();
+        config.write(0x18, &0xFFFF_FFFFu32.to_le_bytes());
+        let mut mask = [0; 4];
+        config.read(0x18, &mut mask);
+        assert_eq!(u32::from_le_bytes(mask), !((4 << 20) - 1));
+
+        config.write(0x18, &(WINDOW as u32 + (8 << 20)).to_le_bytes());
+        assert_eq!(place(), None, "mémoire inactive");
+        config.write(0x04, &0b10u16.to_le_bytes());
+        assert_eq!(place(), Some(WINDOW + (8 << 20)));
+        config.write(0x18, &(WINDOW as u32 + (60 << 20)).to_le_bytes());
+        assert_eq!(place(), Some(WINDOW + (60 << 20)));
+        // Sur la RAM de la machine, puis après la fenêtre.
+        for outside in [0, WINDOW as u32 + (64 << 20)] {
+            config.write(0x18, &outside.to_le_bytes());
+            assert_eq!(place(), None);
+        }
     }
 
     #[test]

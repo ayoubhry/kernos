@@ -13,8 +13,6 @@ const MMIO_HOLE_END: u64 = 4 << 30;
 /// Fin de la fenêtre où l'invité place les BAR PCI ; le firmware UEFI de Cloud
 /// Hypervisor suppose cette valeur.
 pub const PCI_WINDOW_END: u64 = 0xF800_0000;
-/// Image de l'écran.
-pub const FRAMEBUFFER_START: u64 = PCI_WINDOW_END;
 /// Fin de la mémoire conventionnelle annoncée à l'invité.
 const LOW_MEMORY_END: u64 = 0x9_FC00;
 const HIGH_MEMORY_START: u64 = MIB;

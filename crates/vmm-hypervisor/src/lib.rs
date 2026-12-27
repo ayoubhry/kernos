@@ -33,6 +33,8 @@ pub enum Error {
     VmAlreadyActive,
     #[error("{call} a échoué (HRESULT {code:#010x})")]
     Api { call: &'static str, code: u32 },
+    #[error("l'état enregistré d'un processeur est illisible")]
+    InvalidState,
     #[error("instruction non émulable à RIP={rip:#x} (statut {status:#x})")]
     Emulation { rip: u64, status: u32 },
     #[error("sortie de VM inattendue à RIP={rip:#x} (raison {reason:#x})")]
@@ -67,6 +69,8 @@ pub trait ExitHandler {
     fn mem_read(&self, addr: u64, data: &mut [u8]);
     /// Écriture physique, avec la même remarque que [`Self::mem_read`].
     fn mem_write(&self, addr: u64, data: &[u8]);
+    /// L'invité a fini de traiter une interruption sur niveau.
+    fn end_of_interrupt(&self, vector: u8);
     /// `CPUID` exécuté par le vCPU d'indice `cpu`. `result` contient la
     /// réponse par défaut de l'hyperviseur, à ajuster.
     fn cpuid(&self, cpu: u32, leaf: u32, subleaf: u32, result: &mut CpuidResult);
@@ -100,7 +104,7 @@ pub struct ClockFrequencies {
     pub apic_hz: u64,
 }
 
-/// Interruption à livrer aux APIC locaux, déclenchée sur front.
+/// Interruption à livrer aux APIC locaux.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interrupt {
     pub vector: u8,
@@ -108,6 +112,9 @@ pub struct Interrupt {
     /// Destination logique plutôt que physique.
     pub logical: bool,
     pub lowest_priority: bool,
+    /// Sur niveau plutôt que sur front : [`ExitHandler::end_of_interrupt`] en
+    /// signale alors la fin.
+    pub level: bool,
 }
 
 /// Livre des interruptions à l'invité, depuis n'importe quel thread.
@@ -127,9 +134,26 @@ pub trait Vm: Send + Sync {
     /// `host_addr` doit être aligné sur une page et désigner `len` octets
     /// accessibles en lecture et écriture tant que `owner` est vivant.
     unsafe fn map_ram(&self, ram: GuestRam) -> Result<()>;
+    /// Prépare de la RAM que l'invité placera où il veut. Elle est d'abord absente.
+    ///
+    /// # Safety
+    ///
+    /// Comme [`Self::map_ram`], dont l'adresse chez l'invité est ici ignorée.
+    unsafe fn movable_ram(&self, ram: GuestRam) -> Arc<dyn MovableRam>;
     fn create_vcpu(&self, index: u32) -> Result<Box<dyn Vcpu>>;
     /// Utilisable seulement avec [`VmConfig::local_apic`].
     fn interrupt_controller(&self) -> Arc<dyn InterruptController>;
+    /// Fige les horloges de l'invité et renvoie son temps de référence, en
+    /// centaines de nanosecondes. Elles repartent avec le premier vCPU.
+    fn freeze_time(&self) -> Result<u64>;
+    /// Fige les horloges sur ce temps. À appeler avant [`Vcpu::restore`].
+    fn restore_time(&self, time: u64) -> Result<()>;
+}
+
+/// RAM d'une carte, à l'adresse que l'invité lui donne.
+pub trait MovableRam: Send + Sync {
+    /// `None` la retire.
+    fn place(&self, guest_addr: Option<u64>) -> Result<()>;
 }
 
 pub trait Vcpu: Send {
@@ -140,6 +164,10 @@ pub trait Vcpu: Send {
     /// Exécute l'invité jusqu'à la prochaine sortie.
     fn run(&mut self, handler: &dyn ExitHandler) -> Result<VcpuExit>;
     fn handle(&self) -> Arc<dyn VcpuHandle>;
+    /// Tout l'état du processeur, APIC local compris, pour [`Self::restore`].
+    /// À appeler après [`Vm::freeze_time`].
+    fn save(&self) -> Result<Vec<u8>>;
+    fn restore(&mut self, state: &[u8]) -> Result<()>;
 }
 
 /// Agit sur un vCPU pendant [`Vcpu::run`], depuis un autre thread.

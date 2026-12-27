@@ -28,6 +28,7 @@ pub struct Palette {
     /// Seconde courbe d'un graphique, que les daltoniens distinguent de l'accent.
     pub second: Color32,
     pub running: Color32,
+    pub paused: Color32,
     pub danger: Color32,
 }
 
@@ -46,6 +47,7 @@ const DARK: Palette = Palette {
     on_accent: Color32::from_rgb(0x04, 0x10, 0x26),
     second: Color32::from_rgb(0xE7, 0x66, 0x24),
     running: Color32::from_rgb(0x4F, 0xCB, 0x6B),
+    paused: Color32::from_rgb(0xF0, 0xB4, 0x3C),
     danger: Color32::from_rgb(0xF4, 0x80, 0x80),
 };
 
@@ -64,6 +66,7 @@ const LIGHT: Palette = Palette {
     on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     second: Color32::from_rgb(0xF4, 0x72, 0x30),
     running: Color32::from_rgb(0x16, 0x8A, 0x2C),
+    paused: Color32::from_rgb(0xB4, 0x6E, 0x00),
     danger: Color32::from_rgb(0xC0, 0x2B, 0x2B),
 };
 

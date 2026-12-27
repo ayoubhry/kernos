@@ -1,27 +1,35 @@
 //! Assemblage d'une machine et exécution de ses vCPU, chacun dans son thread.
 
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
+use vm_memory::{
+    Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, GuestRegionMmap,
+};
+use vmm_devices::state::{self, Archive, Stored};
 use vmm_devices::{
-    Block, DiskImage, Fs, Input, IntelNet, IoApic, IrqLine, KeyboardReset, Metered, Net, PciBus,
-    PciConfigPorts, PciDevice, PciWindow, PmTimer, PowerControl, PowerEvent, Rtc, Sata, SataDrive,
-    SerialPort, SharedFolder, Traffic, Usb, VirtioDevice, VirtioPci,
+    AudioOutput, Block, BootScreen, DiskImage, Fs, Gpu, Input, IntelNet, IoApic, IrqLine,
+    KeyboardReset, LinkWriter, Metered, Net, PciBus, PciConfigPorts, PciDevice, PciWindow, PmTimer,
+    Port, PortEvent, PortWriter, PowerControl, PowerEvent, Priority, Rom, Rtc, Sata, SataDrive,
+    SerialLink, SerialPort, SharedFolder, Sound, TpmChip, Traffic, Usb, VirtioDevice, VirtioPci,
 };
 use vmm_hypervisor::{
     ClockFrequencies, CpuidResult, ExitHandler, GuestRam, Hypervisor, Vcpu, VcpuExit, VcpuHandle,
     Vm, VmConfig,
 };
 use vmm_net::{Mac, NetBackend};
+use vmm_tpm::Tpm;
 
+use crate::acpi::Hardware;
 use crate::bus::{Bus, BusError};
 use crate::demo::{self, Demo, HYPERVISOR_SIGNATURE};
 use crate::display::{Display, Framebuffer};
-use crate::{acpi, boot, firmware, linux, memory, topology};
+use crate::pause::{self, Draft, Parts};
+use crate::{acpi, boot, firmware, linux, memory, topology, uefi};
 
 /// Au-delà, rien n'a été essayé.
 pub const MAX_CPUS: u32 = 16;
@@ -65,11 +73,29 @@ pub enum Error {
     )]
     InvalidResolution(u32, u32),
     #[error("création du réseau impossible : {0}")]
-    Network(#[source] io::Error),
+    Network(io::Error),
     #[error("création d'un thread de la VM impossible : {0}")]
     Thread(#[from] io::Error),
+    #[error("la mise en pause a échoué : {0}")]
+    Pause(io::Error),
+    #[error("la reprise a échoué : {0}")]
+    Resume(io::Error),
+    #[error(
+        "cette pause vient d'une autre version de Kernos, d'un autre PC, ou d'une VM dont les \
+         réglages ont changé"
+    )]
+    ForeignPause,
+    #[error("la reprise a échoué : {0}")]
+    State(state::Error),
     #[error("le thread d'un vCPU s'est arrêté brutalement")]
     VcpuPanicked,
+}
+
+// Écrit à la main : `#[from]` ferait aussi de l'erreur une cause, affichée deux fois.
+impl From<state::Error> for Error {
+    fn from(error: state::Error) -> Self {
+        Self::State(error)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +110,8 @@ pub enum StopReason {
     PoweredOff,
     /// L'invité demande un redémarrage.
     Rebooting,
+    /// La machine attend dans un fichier, voir [`MachineControl::pause`].
+    Paused,
 }
 
 /// Noyau à démarrer directement, sans firmware.
@@ -110,6 +138,9 @@ pub struct Machine {
     disks: Vec<Arc<Traffic>>,
     /// Commun à toutes les cartes réseau.
     network: Arc<Traffic>,
+    has_com2: bool,
+    has_tpm: bool,
+    screen: Option<Framebuffer>,
 }
 
 impl Machine {
@@ -186,11 +217,16 @@ impl Machine {
         let mut ports = Bus::default();
         let mut mmio = Bus::default();
         let power = PowerControl::default();
-        let mut irq = None;
+        let mut ioapic = None;
         let mut pci = None;
         if clocks.is_some() {
-            let ioapic = Arc::new(IoApic::new(vm.interrupt_controller()));
-            mmio.insert(IoApic::BASE.into(), IoApic::LEN, Box::new(ioapic.clone()))?;
+            let controller = Arc::new(IoApic::new(vm.interrupt_controller()));
+            mmio.insert(
+                IoApic::BASE.into(),
+                IoApic::LEN,
+                Box::new(controller.clone()),
+            )?;
+            ioapic = Some(controller);
             ports.insert(
                 PowerControl::BASE.into(),
                 PowerControl::LEN,
@@ -225,11 +261,11 @@ impl Machine {
             };
             mmio.insert(base, memory::PCI_WINDOW_END - base, Box::new(window))?;
             pci = Some(bus);
-            irq = Some(IrqLine {
-                ioapic,
-                pin: acpi::COM1_IRQ.into(),
-            });
         }
+        let irq = ioapic.clone().map(|ioapic| IrqLine {
+            ioapic,
+            pin: acpi::COM1_IRQ.into(),
+        });
         let serial = Arc::new(Mutex::new(SerialPort::new(serial_output, irq)));
         ports.insert(
             SerialPort::COM1.into(),
@@ -245,6 +281,8 @@ impl Machine {
                 memory,
                 ports,
                 mmio,
+                ioapic,
+                playing: Arc::default(),
                 cpus,
                 clocks,
                 windows,
@@ -255,6 +293,9 @@ impl Machine {
             power,
             disks: Vec::new(),
             network: Arc::default(),
+            has_com2: false,
+            has_tpm: false,
+            screen: None,
         })
     }
 
@@ -286,22 +327,109 @@ impl Machine {
         self.attach(Net::new(mac, network))
     }
 
+    /// Branche une carte son, dont `output` reçoit le son. La machine doit venir
+    /// de [`Self::new_pc`] ou de [`Self::new_windows_pc`].
+    pub fn attach_sound(&mut self, output: impl AudioOutput) -> Result<(), Error> {
+        let ioapic = self.system.ioapic.clone().ok_or(Error::NoPciSlot)?;
+        let line = IrqLine {
+            ioapic,
+            pin: acpi::PCI_IRQ.into(),
+        };
+        let controller = self.vm.interrupt_controller();
+        let card = Sound::new(output, &self.system.memory, controller, line)?;
+        self.system.playing = card.playing();
+        self.plug(Box::new(card), Sound::BAR_SIZE)
+    }
+
     /// Partage un dossier de l'hôte, que l'invité monte avec
     /// `mount -t virtiofs partage /mnt`. La machine doit venir de [`Self::new_pc`].
     pub fn attach_share(&mut self, folder: SharedFolder) -> Result<(), Error> {
         self.attach(Fs::new(folder))
     }
 
+    /// Ouvre un tube vers un programme de l'invité, qui le trouve sous
+    /// `/dev/virtio-ports/<name>`. La machine doit venir de [`Self::new_pc`].
+    pub fn attach_port(
+        &mut self,
+        name: &'static str,
+        on_event: impl FnMut(PortEvent) + Send + 'static,
+    ) -> Result<PortWriter, Error> {
+        let (port, writer) = Port::new(name, on_event);
+        self.attach(port)?;
+        Ok(writer)
+    }
+
+    /// Ouvre un tube vers un programme de l'invité à travers un second port série,
+    /// dont Windows a le pilote. La machine doit venir de [`Self::new_pc`] ou de
+    /// [`Self::new_windows_pc`].
+    pub fn attach_link(
+        &mut self,
+        on_event: impl FnMut(PortEvent) + Send + 'static,
+    ) -> Result<LinkWriter, Error> {
+        let ioapic = self.system.ioapic.clone().ok_or(Error::NoPciSlot)?;
+        let irq = IrqLine {
+            ioapic,
+            pin: acpi::COM2_IRQ.into(),
+        };
+        let (link, writer) = SerialLink::new(irq, on_event)?;
+        self.system
+            .ports
+            .insert(SerialLink::BASE.into(), SerialLink::LEN, Box::new(link))?;
+        self.has_com2 = true;
+        Ok(writer)
+    }
+
+    /// Branche une puce de sécurité. La machine doit venir de [`Self::new_pc`] ou de
+    /// [`Self::new_windows_pc`].
+    pub fn attach_tpm(&mut self, tpm: Tpm) -> Result<(), Error> {
+        let chip = Box::new(TpmChip::new(tpm));
+        self.system.mmio.insert(TpmChip::BASE, TpmChip::LEN, chip)?;
+        self.has_tpm = true;
+        Ok(())
+    }
+
+    /// Active le démarrage sécurisé : le firmware de [`uefi::firmware`] ne démarre
+    /// alors que des systèmes signés par Microsoft. Il repart des mêmes clés à chaque
+    /// démarrage, quoi que l'invité en ait fait.
+    pub fn secure_boot(&mut self) -> Result<(), Error> {
+        let keys = uefi::secure_boot_keys();
+        let len = keys.len() as u64;
+        let rom = Box::new(Rom(keys));
+        Ok(self.system.mmio.insert(uefi::KEYS_ADDR, len, rom)?)
+    }
+
     /// Branche un écran, un clavier et un pointeur. La machine doit venir de
     /// [`Self::new_pc`] ; seul un firmware UEFI sait allumer l'écran.
-    pub fn attach_display(&mut self, width: u32, height: u32) -> Result<Display, Error> {
+    ///
+    /// `resizable` branche une carte dont l'invité change ensuite la taille, s'il en
+    /// a le pilote.
+    pub fn attach_display(
+        &mut self,
+        width: u32,
+        height: u32,
+        resizable: bool,
+    ) -> Result<Display, Error> {
         let bus = self.pci.clone().ok_or(Error::NoPciSlot)?;
-        let framebuffer = Framebuffer::new(width, height)?;
-        map_memory(self.vm.as_ref(), &framebuffer.memory)?;
-        let address = memory::FRAMEBUFFER_START as u32;
-        let card = vmm_devices::Display::new(address, width, height);
-        if !bus.lock().unwrap().add(Box::new(card), 0) {
-            return Err(Error::NoPciSlot);
+        let framebuffer = Framebuffer::new(width, height, resizable)?;
+        let region = framebuffer.memory.iter().next();
+        let ram = guest_ram(region.expect("l'image a sa propre mémoire"));
+        let boot = BootScreen {
+            // SAFETY: garanti par `guest_ram`.
+            image: unsafe { self.vm.movable_ram(ram) },
+            window: memory::MMIO_HOLE_START..memory::PCI_WINDOW_END,
+            width,
+            height,
+        };
+        let mut size = None;
+        if resizable {
+            let (card, resizer) = Gpu::new(boot, framebuffer.live.clone());
+            self.attach(card)?;
+            size = Some(resizer);
+        } else {
+            let card = vmm_devices::Display::new(&boot);
+            if !bus.lock().unwrap().add(Box::new(card), 0) {
+                return Err(Error::NoPciSlot);
+            }
         }
         let (keyboard, pointer) = if self.system.windows {
             let controller = self.vm.interrupt_controller();
@@ -315,10 +443,12 @@ impl Machine {
             self.attach(device)?;
             (keyboard, pointer)
         };
+        self.screen = Some(framebuffer.clone());
         Ok(Display {
             framebuffer,
             keyboard,
             pointer,
+            size,
         })
     }
 
@@ -379,7 +509,7 @@ impl Machine {
     /// Prépare un noyau Linux ; la machine doit venir de [`Self::new_pc`].
     pub fn load_linux(&mut self, boot: LinuxBoot) -> Result<(), Error> {
         let memory = &self.system.memory;
-        let entry = linux::load(memory, self.cpus(), boot)?;
+        let entry = linux::load(memory, &self.tables(), boot)?;
         boot::enter_long_mode(
             self.vcpus[0].as_mut(),
             memory,
@@ -391,7 +521,7 @@ impl Machine {
     /// Prépare un firmware UEFI, qui cherchera un système sur les disques dans
     /// l'ordre où ils sont branchés ; la machine doit venir de [`Self::new_pc`].
     pub fn load_firmware(&mut self, image: &[u8]) -> Result<(), Error> {
-        let entry = firmware::load(&self.system.memory, self.cpus(), image)?;
+        let entry = firmware::load(&self.system.memory, &self.tables(), image)?;
         let start_info = firmware::START_INFO_ADDR as u32;
         boot::enter_protected_mode(self.vcpus[0].as_mut(), entry, start_info)?;
         Ok(())
@@ -404,8 +534,94 @@ impl Machine {
         Ok(())
     }
 
-    fn cpus(&self) -> u32 {
-        self.vcpus.len() as u32
+    /// Remet la machine là où [`MachineControl::pause`] l'a laissée, au lieu de
+    /// charger un système. Elle doit être neuve, et assemblée de la même façon.
+    ///
+    /// Le fichier disparaît : les disques vont changer, et il ne leur
+    /// correspondrait plus.
+    pub fn resume(&mut self, path: &Path) -> Result<(), Error> {
+        let mut file = pause::open(path).map_err(Error::Resume)?;
+        let parts = pause::read_parts(&mut file, &self.identity())?;
+        if parts.vcpus.len() != self.vcpus.len() {
+            return Err(Error::ForeignPause);
+        }
+        for memory in self.memories() {
+            pause::read_memory(&mut file, memory).map_err(Error::Resume)?;
+        }
+        drop(file);
+        self.vm.restore_time(parts.time)?;
+        for (vcpu, state) in self.vcpus.iter_mut().zip(&parts.vcpus) {
+            vcpu.restore(state)?;
+        }
+        // L'IOAPIC d'abord : un appareil peut s'en servir dès son retour.
+        let buses = [
+            (&mut self.system.mmio, parts.mmio),
+            (&mut self.system.ports, parts.ports),
+        ];
+        for (bus, bytes) in buses {
+            let mut state = Archive::loading(bytes);
+            bus.store(&mut state)?;
+            if !state.is_finished() {
+                return Err(state::Error::MISMATCH.into());
+            }
+        }
+        std::fs::remove_file(path).map_err(Error::Resume)
+    }
+
+    /// Enregistre la machine, dont les vCPU sont à l'arrêt. Elle ne peut plus
+    /// servir ensuite.
+    fn pause(&mut self, draft: Draft) -> Result<(), Error> {
+        let mut parts = Parts::default();
+        // Un appareil termine ses travaux en cours, ce qui peut changer la
+        // mémoire, l'IOAPIC et les APIC : tout cela vient après.
+        for (bus, bytes) in [
+            (&mut self.system.ports, &mut parts.ports),
+            (&mut self.system.mmio, &mut parts.mmio),
+        ] {
+            let mut state = Archive::saving();
+            bus.store(&mut state)
+                .map_err(|e| Error::Pause(io::Error::other(e)))?;
+            *bytes = state.into_bytes();
+        }
+        parts.time = self.vm.freeze_time()?;
+        for vcpu in &self.vcpus {
+            parts.vcpus.push(vcpu.save()?);
+        }
+        let result = draft.finish(|file| {
+            pause::write_parts(file, &self.identity(), &mut parts)?;
+            self.memories()
+                .try_for_each(|memory| pause::write_memory(file, memory))
+        });
+        result.map_err(Error::Pause)
+    }
+
+    /// Ce qui doit rester pareil d'une pause à la reprise.
+    fn identity(&self) -> Vec<u64> {
+        let mut identity = vec![
+            processor_model(),
+            self.system.windows.into(),
+            self.has_com2.into(),
+            self.has_tpm.into(),
+        ];
+        for region in self.memories().flat_map(GuestMemoryBackend::iter) {
+            identity.extend([region.start_addr().0, region.len()]);
+        }
+        identity
+    }
+
+    /// La RAM, puis l'écran.
+    fn memories(&self) -> impl Iterator<Item = &GuestMemoryMmap> {
+        let screen = self.screen.iter();
+        let screen = screen.flat_map(|screen| [&screen.memory, screen.live.memory()]);
+        std::iter::once(&self.system.memory).chain(screen)
+    }
+
+    fn tables(&self) -> Vec<u8> {
+        acpi::build_tables(Hardware {
+            cpus: self.vcpus.len() as u32,
+            has_com2: self.has_com2,
+            has_tpm: self.has_tpm,
+        })
     }
 
     fn write_image(&self, addr: u64, image: &[u8]) -> Result<(), Error> {
@@ -418,6 +634,12 @@ impl Machine {
     pub fn start(self) -> Result<RunningMachine, Error> {
         let control = MachineControl {
             stop: Arc::default(),
+            draft: Arc::default(),
+            memory_len: self
+                .memories()
+                .flat_map(GuestMemoryBackend::iter)
+                .map(GuestMemoryRegion::len)
+                .sum(),
             finished: Arc::default(),
             handles: self.vcpus.iter().map(|vcpu| vcpu.handle()).collect(),
             serial: self.serial.clone(),
@@ -434,27 +656,31 @@ impl Machine {
         })
     }
 
+    /// Va jusqu'à l'arrêt, puis jusqu'au bout d'une mise en pause.
+    fn run(mut self, control: &MachineControl) -> Result<StopReason, Error> {
+        // Déclaré après la machine, donc levé avant la destruction des vCPU.
+        let _finished = RaiseOnDrop(&control.finished);
+        let reason = self.run_vcpus(control);
+        let draft = control.draft.lock().unwrap().take();
+        match (reason?, draft) {
+            (StopReason::Stopped, Some(draft)) => match self.power.event() {
+                // Un autre vCPU l'a demandé au même moment.
+                Some(event) => Ok(event.into()),
+                None => self.pause(draft).map(|()| StopReason::Paused),
+            },
+            (reason, _) => Ok(reason),
+        }
+    }
+
     /// Exécute le premier vCPU ici et les autres dans leur propre thread. Le
     /// premier qui s'arrête donne la raison, et arrête tous les autres.
-    fn run(self, control: &MachineControl) -> Result<StopReason, Error> {
-        let Self {
-            mut vcpus,
-            vm: _vm,
-            system,
-            power,
-            pci: _,
-            next_bar: _,
-            serial: _,
-            disks: _,
-            network: _,
-        } = self;
-        // Déclaré après les vCPU, donc levé avant leur destruction.
-        let _finished = RaiseOnDrop(&control.finished);
+    fn run_vcpus(&mut self, control: &MachineControl) -> Result<StopReason, Error> {
+        let (vcpus, system, power) = (&mut self.vcpus, &self.system, &self.power);
         let outcome = OnceLock::new();
         let run = |vcpu: &mut dyn Vcpu| {
             let _others = StopOnDrop(control);
             // Seule la première raison compte : les autres en découlent.
-            let _ = outcome.set(run_vcpu(vcpu, &system, &power, &control.stop));
+            let _ = outcome.set(run_vcpu(vcpu, system, power, &control.stop));
         };
         let (first, others) = vcpus.split_first_mut().expect("au moins un vCPU");
         thread::scope(|scope| {
@@ -472,26 +698,54 @@ impl Machine {
     }
 }
 
+/// Famille, modèle et révision du processeur : un invité ne supporte pas d'en
+/// changer en route.
+fn processor_model() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::x86_64::__cpuid(1).eax.into();
+    #[cfg(not(target_arch = "x86_64"))]
+    return 0;
+}
+
 fn run_vcpu(
     vcpu: &mut dyn Vcpu,
     system: &SystemBus,
     power: &PowerControl,
     stop: &AtomicBool,
 ) -> Result<StopReason, Error> {
+    let mut priority = Priority::Normal;
     while !stop.load(Ordering::Acquire) {
+        // Windows remplit le tampon du son 10 ms à l'avance, pas plus : sur un PC
+        // occupé, le son se hache si la VM attend son tour derrière le reste.
+        let wanted = if system.playing.load(Ordering::Relaxed) {
+            Priority::Raised
+        } else {
+            Priority::Normal
+        };
+        if wanted != priority {
+            priority = wanted;
+            priority.apply();
+        }
         match vcpu.run(system)? {
             // Une annulation isolée ne compte que si `stop` est levé.
             VcpuExit::Handled | VcpuExit::Canceled => {}
             VcpuExit::Halted => return Ok(StopReason::Halted),
             VcpuExit::Shutdown => return Ok(StopReason::Crashed),
         }
-        match power.event() {
-            Some(PowerEvent::PowerOff) => return Ok(StopReason::PoweredOff),
-            Some(PowerEvent::Reset) => return Ok(StopReason::Rebooting),
-            None => {}
+        if let Some(event) = power.event() {
+            return Ok(event.into());
         }
     }
     Ok(StopReason::Stopped)
+}
+
+impl From<PowerEvent> for StopReason {
+    fn from(event: PowerEvent) -> Self {
+        match event {
+            PowerEvent::PowerOff => Self::PoweredOff,
+            PowerEvent::Reset => Self::Rebooting,
+        }
+    }
 }
 
 /// Lève un drapeau en fin de portée, quelle que soit la sortie.
@@ -516,6 +770,9 @@ impl Drop for StopOnDrop<'_> {
 #[derive(Clone)]
 pub struct MachineControl {
     stop: Arc<AtomicBool>,
+    /// Présent si l'arrêt demandé est une mise en pause.
+    draft: Arc<Mutex<Option<Draft>>>,
+    memory_len: u64,
     finished: Arc<AtomicBool>,
     handles: Arc<[Arc<dyn VcpuHandle>]>,
     serial: Arc<Mutex<SerialPort>>,
@@ -550,6 +807,21 @@ impl MachineControl {
             Err(_) if self.finished.load(Ordering::Acquire) => Ok(()),
             result => Ok(result?),
         }
+    }
+
+    /// Met la machine en pause dans un fichier, d'où [`Machine::resume`] la
+    /// reprendra. N'attend pas ; [`RunningMachine::join`] donne le résultat.
+    ///
+    /// Si la place manque sur le disque, l'invité continue comme si de rien
+    /// n'était. Seule une machine dotée d'interruptions sait se mettre en pause.
+    pub fn pause(&self, path: PathBuf) -> Result<(), Error> {
+        let mut draft = self.draft.lock().unwrap();
+        if draft.is_some() || self.finished.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        *draft = Some(Draft::new(path, self.memory_len).map_err(Error::Pause)?);
+        drop(draft);
+        self.stop()
     }
 
     /// Échoue une fois la machine terminée.
@@ -613,19 +885,22 @@ impl Drop for RunningMachine {
 /// Rend `memory` accessible à l'invité.
 fn map_memory(vm: &dyn Vm, memory: &GuestMemoryMmap) -> Result<(), Error> {
     for region in memory.iter() {
-        let mapping = region.get_mmap();
-        // SAFETY: `mapping` est une allocation alignée sur une page, longue de
-        // `len` octets, et `owner` la garde en vie.
-        unsafe {
-            vm.map_ram(GuestRam {
-                guest_addr: region.start_addr().0,
-                host_addr: mapping.as_ptr(),
-                len: region.len(),
-                owner: mapping,
-            })?;
-        }
+        // SAFETY: garanti par `guest_ram`.
+        unsafe { vm.map_ram(guest_ram(region))? };
     }
     Ok(())
+}
+
+/// Décrit une allocation alignée sur une page, longue de `len` octets, que `owner`
+/// garde en vie.
+fn guest_ram(region: &GuestRegionMmap) -> GuestRam {
+    let mapping = region.get_mmap();
+    GuestRam {
+        guest_addr: region.start_addr().0,
+        host_addr: mapping.as_ptr(),
+        len: region.len(),
+        owner: mapping,
+    }
 }
 
 /// Aiguille les accès de l'invité vers la RAM ou les périphériques.
@@ -633,6 +908,9 @@ struct SystemBus {
     memory: GuestMemoryMmap,
     ports: Bus,
     mmio: Bus,
+    ioapic: Option<Arc<IoApic>>,
+    /// Vrai tant que l'invité joue un son.
+    playing: Arc<AtomicBool>,
     cpus: u32,
     clocks: Option<ClockFrequencies>,
     /// Matériel de [`Machine::new_windows_pc`].
@@ -659,6 +937,12 @@ impl ExitHandler for SystemBus {
         let ram = GuestAddress(addr);
         if self.memory.write_slice(data, ram).is_err() {
             self.mmio.write(addr, data);
+        }
+    }
+
+    fn end_of_interrupt(&self, vector: u8) {
+        if let Some(ioapic) = &self.ioapic {
+            ioapic.end_of_interrupt(vector);
         }
     }
 

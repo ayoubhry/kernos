@@ -152,7 +152,7 @@ fn preview(ui: &mut Ui, machine: &Machine) -> bool {
                 StrokeKind::Inside,
             );
             paint_screen(ui, machine, screen);
-            install_progress(ui, machine, status);
+            install_progress(ui, status);
             machine.has_display()
                 && ui
                     .interact(screen, ui.scope_id().with("ecran"), Sense::click())
@@ -174,7 +174,10 @@ fn paint_screen(ui: &Ui, machine: &Machine, screen: Rect) {
             ui.painter().text(
                 screen.center(),
                 Align2::CENTER_CENTER,
-                "Écran éteint",
+                match machine.status() {
+                    Status::Paused => "En pause",
+                    _ => "Écran éteint",
+                },
                 FontId::proportional(17.0),
                 Color32::from_rgb(0xD8, 0xDC, 0xE4),
             );
@@ -188,14 +191,7 @@ fn paint_screen(ui: &Ui, machine: &Machine, screen: Rect) {
     }
 }
 
-fn install_progress(ui: &mut Ui, machine: &Machine, status: Status) {
-    if status == Status::Downloading && machine.config.uefi.is_some() {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label("Téléchargement du firmware UEFI (4 Mio)");
-        });
-        return;
-    }
+fn install_progress(ui: &mut Ui, status: Status) {
     let (step, name) = match status {
         Status::Downloading => (0, "Téléchargement d'Alpine Linux (68 Mio)"),
         Status::Installing(step) => (step + 1, Machine::install_step_name(step)),
@@ -240,7 +236,25 @@ fn details(ui: &mut Ui, machine: &mut Machine, networks: &Networks) {
         property(ui, "Mémoire vive", &memory);
         property(ui, "Processeurs", &machine.config.cpus.to_string());
         if let Some(uefi) = &machine.config.uefi {
-            property(ui, "Écran", &resolution_text(uefi.resolution));
+            let mut screen = resolution_text(uefi.resolution);
+            if uefi.resizable {
+                screen += " au démarrage, puis la taille de la fenêtre";
+            }
+            property(ui, "Écran", &screen);
+            let sound = if uefi.sound { "Activé" } else { "Désactivé" };
+            property(ui, "Son", sound);
+            let clipboard = if uefi.clipboard {
+                "Partagé"
+            } else {
+                "Séparé"
+            };
+            property(ui, "Presse-papiers", clipboard);
+            let security = if uefi.security {
+                "Puce TPM et démarrage sécurisé"
+            } else {
+                "Aucune"
+            };
+            property(ui, "Sécurité", security);
         }
 
         strip(ui, Icon::Storage, "Stockage");
@@ -251,6 +265,9 @@ fn details(ui: &mut Ui, machine: &mut Machine, networks: &Networks) {
             None => "Introuvable".into(),
         };
         property(ui, "Disque", &disk);
+        if let Some(size) = machine.paused_size() {
+            property(ui, "Mémoire en pause", &size_text(size));
+        }
         if machine.config.uefi.is_some() {
             property(ui, "ISO insérée", &iso_text(machine.iso()));
         }

@@ -1,0 +1,428 @@
+# Manuel d'utilisation de Kernos
+
+Ce manuel explique Kernos pas à pas, sans connaissances particulières. Il correspond à la version 0.5.0.
+
+Pressé ? Lisez les parties 1 à 3 : vous aurez une machine qui tourne.
+
+## Sommaire
+
+1. [Comprendre en une minute](#1-comprendre-en-une-minute)
+2. [Installer Kernos](#2-installer-kernos)
+3. [Créer sa première machine](#3-créer-sa-première-machine)
+4. [Se repérer dans la fenêtre](#4-se-repérer-dans-la-fenêtre)
+5. [Utiliser une machine](#5-utiliser-une-machine)
+6. [Installer Windows](#6-installer-windows)
+7. [Changer les réglages](#7-changer-les-réglages)
+8. [Écran et copier-coller](#8-écran-et-copier-coller)
+9. [Partager un dossier](#9-partager-un-dossier)
+10. [Revenir en arrière avec les instantanés](#10-revenir-en-arrière-avec-les-instantanés)
+11. [Relier des machines en réseau](#11-relier-des-machines-en-réseau)
+12. [S'entraîner avec le labo réseau](#12-sentraîner-avec-le-labo-réseau)
+13. [Surveiller une machine](#13-surveiller-une-machine)
+14. [Déplacer, sauvegarder, supprimer](#14-déplacer-sauvegarder-supprimer)
+15. [Mettre à jour ou désinstaller Kernos](#15-mettre-à-jour-ou-désinstaller-kernos)
+16. [En cas de problème](#16-en-cas-de-problème)
+17. [Petit lexique](#17-petit-lexique)
+
+---
+
+## 1. Comprendre en une minute
+
+Kernos crée des **machines virtuelles** : des ordinateurs simulés, qui s'ouvrent dans une fenêtre de
+votre PC. Chacune a son propre système, son propre disque et sa propre mémoire. Dans Kernos, on les
+appelle aussi des **VM**.
+
+Ce que vous faites dans une machine ne change pas votre PC, sauf dans un dossier que vous avez
+vous-même partagé avec elle.
+
+Pour installer un système, il faut en général son **image ISO** : un gros fichier qui remplace le DVD
+d'installation. On la télécharge sur le site officiel du système. Kernos ne fournit ni les systèmes, ni
+leurs licences.
+
+## 2. Installer Kernos
+
+**Il vous faut :**
+
+- un PC sous Windows 10 ou 11, en 64 bits. Kernos a été testé sous Windows 11 avec un processeur
+  Intel ; les autres devraient convenir, sans garantie ;
+- de la mémoire libre : 8 Go en tout suffisent pour un petit Linux, 16 Go sont conseillés pour faire
+  tourner Windows dans une machine ;
+- de la place sur le disque : de moins de 1 Go pour Alpine Linux à plusieurs dizaines de Go pour Windows.
+
+**Les étapes :**
+
+1. Téléchargez `Kernos-0.5.0.msi` depuis la
+   [dernière version](https://github.com/ayoubhry/kernos/releases/latest), puis ouvrez-le.
+2. Si Windows affiche « **Windows a protégé votre ordinateur** », cliquez sur *Informations
+   complémentaires*, puis *Exécuter quand même*. C'est attendu : Kernos n'a pas encore de signature
+   numérique, qui est payante.
+3. Suivez les étapes. Si l'installateur propose d'activer la **plateforme de l'hyperviseur Windows**,
+   acceptez : c'est la partie de Windows qui fait tourner les machines.
+4. Redémarrez le PC si l'installateur vient de l'activer.
+5. Lancez **Kernos** depuis le menu Démarrer.
+
+En bas à gauche de la fenêtre, une pastille verte et « Hyperviseur Windows actif » indiquent que tout est
+prêt. Sinon, voyez [En cas de problème](#16-en-cas-de-problème).
+
+## 3. Créer sa première machine
+
+### Le plus simple : Alpine Linux
+
+Idéal pour un premier essai : Kernos s'occupe de tout.
+
+1. Cliquez sur **Nouvelle**.
+2. Choisissez **Alpine Linux, installé automatiquement**.
+3. Cliquez sur **Créer et installer**. Kernos télécharge le système (68 Mo) et l'installe.
+4. Quand la machine demande `login`, tapez `root`, puis Entrée. Il n'y a pas de mot de passe.
+
+Alpine s'utilise au clavier, sans bureau ni souris. Pour l'éteindre, tapez `poweroff`.
+
+### Un système avec un bureau
+
+1. Téléchargez l'image ISO du système sur son site officiel, par exemple
+   [Debian](https://www.debian.org/distrib/). Prenez la version **64 bits** (« amd64 » ou « x86_64 »).
+2. Cliquez sur **Nouvelle**, puis **Un autre système, depuis une image ISO**, et choisissez le fichier.
+3. Gardez les réglages proposés, ou changez-les. Pour un Linux avec un bureau, prévoyez au moins
+   2 Gio de mémoire et 20 Gio de disque.
+4. Cliquez sur **Créer et démarrer**, puis suivez l'installation comme sur un vrai PC.
+5. À la fin, si le système demande à redémarrer, cliquez sur **Éjecter l'ISO et redémarrer**.
+
+> [!NOTE]
+> La taille du disque est un maximum. Le fichier ne prend sur votre PC que la place réellement utilisée.
+
+## 4. Se repérer dans la fenêtre
+
+<img src="assets/screenshots/Machines.png" alt="La fenêtre principale de Kernos" width="800" />
+
+**En haut**, les boutons agissent sur la machine choisie dans la liste :
+
+| Bouton | À quoi il sert |
+|---|---|
+| **Nouvelle** | Créer une machine |
+| **Importer** | Reprendre une machine venue d'un autre dossier ou d'un autre PC |
+| **Configuration** | Changer ses réglages, machine éteinte |
+| **Démarrer** / **Reprendre** | L'allumer, ou la reprendre après une pause |
+| **Mettre en pause** | La figer pour plus tard |
+| **Forcer l'arrêt** | La couper net, comme si on débranchait un PC |
+| **Afficher** | Rouvrir sa fenêtre |
+
+**À gauche**, les icônes mènent aux pages, de haut en bas :
+
+| Page | Contenu |
+|---|---|
+| **Machines** | La liste de vos machines |
+| **Composants** | Ce dont Kernos a besoin, et si c'est présent |
+| **Réseau** | Les réseaux entre machines |
+| **Labo réseau** | Le plan pour s'entraîner aux réseaux |
+| **Stockage** | La place prise par chaque machine |
+| **Utilisation du PC** | Processeur, mémoire et disque du PC |
+
+**Au centre**, les onglets d'une machine : *Détails*, *Instantanés*, *Ressources* et *Journal*.
+
+En bas à droite, vous pouvez passer du thème clair au thème sombre.
+
+## 5. Utiliser une machine
+
+### Clavier et souris
+
+- **Cliquez dans l'écran** de la machine pour lui donner le clavier, et **en dehors** pour le reprendre.
+- Pour envoyer Ctrl+Alt+Suppr à la machine, utilisez le bouton **Ctrl+Alt+Suppr** de sa fenêtre.
+- Alt+F4 ferme la fenêtre de Kernos, et Alt+Tab reste réservé à votre PC.
+
+### Éteindre
+
+Éteignez-la **depuis son système**, comme un vrai PC : menu Démarrer sous Windows, menu du bureau ou
+commande `poweroff` sous Linux. « Forcer l'arrêt » ne sert que si elle ne répond plus : le travail non
+enregistré est perdu.
+
+### Fermer la fenêtre
+
+Si la machine est en marche, Kernos vous laisse choisir :
+
+- **Mettre en pause** : elle est figée, et vous la reprendrez au même endroit ;
+- **Laisser tourner** : elle continue sans fenêtre, et **Afficher** la rouvre ;
+- **Forcer l'arrêt**.
+
+### Mettre en pause
+
+La pause garde tout, programmes ouverts compris, même si vous quittez Kernos ou éteignez le PC. Elle
+libère la mémoire de votre PC. Cliquez sur **Reprendre** pour continuer.
+
+- Il faut sur le disque un peu plus de place libre que la mémoire de la machine.
+- Pendant la pause, les réglages et les instantanés sont bloqués.
+- Les téléchargements en cours dans la machine sont coupés.
+- **Reprenez puis éteignez vos machines avant de mettre Kernos à jour** : une pause ne se reprend
+  qu'avec la même version de Kernos, et sur le même PC.
+
+## 6. Installer Windows
+
+<img src="assets/screenshots/Windows.png" alt="Windows Server 2016 dans une machine Kernos" width="800" />
+
+1. Téléchargez l'image ISO sur le [site de Microsoft](https://www.microsoft.com/fr-fr/software-download/).
+   Windows demande sa propre licence.
+2. Cliquez sur **Nouvelle**, puis **Un autre système, depuis une image ISO**. Kernos reconnaît Windows et
+   choisit les bons réglages : 4 Gio de mémoire, 2 processeurs et 64 Gio de disque.
+   S'il ne le reconnaît pas, cochez **C'est une version de Windows** : ce choix est définitif.
+3. Cliquez sur **Créer et démarrer** et suivez l'installation. Les redémarrages se font tout seuls.
+4. Une fois sur le bureau, lancez le programme du CD « Kernos » :
+   voir [Écran et copier-coller](#8-écran-et-copier-coller).
+
+**Windows 11** exige une puce de sécurité et un démarrage sécurisé. Kernos les active d'office. Il faut
+aussi que le processeur de votre PC soit accepté par Windows 11.
+
+> [!IMPORTANT]
+> La puce de la machine est un fichier, `puce.tpm`, rangé à côté de son disque. Si Windows a chiffré son
+> disque (BitLocker), gardez toujours ce fichier avec le disque, et notez la clé de récupération.
+
+Testés : Windows 11 Pro et Windows Server 2016. Windows 10 devrait convenir, mais n'a pas été essayé.
+
+## 7. Changer les réglages
+
+Éteignez la machine, choisissez-la dans la liste, puis cliquez sur **Configuration**.
+
+| Réglage | Conseil |
+|---|---|
+| **Mémoire vive** | Laissez au moins 4 Gio à votre PC |
+| **Processeurs** | 1 à 16. Deux suffisent souvent ; ne dépassez pas la moitié de ceux du PC |
+| **Résolution de l'écran** | 1280 × 720, 1600 × 900 ou 1920 × 1080 |
+| **Adapter ensuite le bureau à la taille de la fenêtre** | À laisser coché, sauf si l'écran reste noir |
+| **Son** | Joue le son de la machine sur les haut-parleurs du PC |
+| **Presse-papiers** | Copier et coller du texte entre le PC et la machine. Désactivé d'office |
+| **Sécurité** | Puce TPM et démarrage sécurisé, exigés par Windows 11 |
+| **Cartes réseau** | Jusqu'à 4 par machine |
+| **ISO insérée** | Changer ou éjecter l'image d'installation |
+| **Dossier partagé avec la VM** | Un dossier de votre PC, visible dans la machine |
+
+Les machines Alpine installées par Kernos n'ont ni écran graphique ni son : elles ont donc moins de
+réglages. Avec « Sécurité », seuls les systèmes signés démarrent : Debian convient, l'ISO d'Alpine non.
+
+## 8. Écran et copier-coller
+
+Agrandir la fenêtre peut agrandir le bureau de la machine, et le texte copié d'un côté peut se coller de
+l'autre. Pour le copier-coller, activez d'abord **Presse-papiers** dans **Configuration**.
+
+**Dans une machine Windows**, une seule fois :
+
+1. Ouvrez l'Explorateur, puis le CD **Kernos**, et lancez **KERNOS**.
+2. Cliquez sur **OK**. Windows peut demander l'accord d'un administrateur : c'est pour le pilote de
+   l'écran. L'image peut disparaître un instant.
+3. « C'est prêt » s'affiche. Il n'y a pas besoin de redémarrer.
+
+Relancez le même programme pour le retirer.
+
+**Dans une machine Linux :**
+
+- Avec un bureau GNOME récent, l'écran s'adapte tout seul.
+- Pour le copier-coller, et pour l'écran avec un bureau comme Xfce, installez `spice-vdagent`, puis
+  redémarrez la machine :
+
+  ```sh
+  sudo apt install spice-vdagent    # Debian, Ubuntu
+  sudo dnf install spice-vdagent    # Fedora
+  ```
+
+Seul le **texte** se copie. Pour des fichiers, utilisez un dossier partagé.
+
+> [!WARNING]
+> Quand le presse-papiers est activé, la machine peut lire tout texte que vous copiez sur votre PC. Ne
+> l'activez que pour une machine de confiance.
+
+## 9. Partager un dossier
+
+1. Machine éteinte, ouvrez **Configuration** et choisissez un dossier dans **Dossier partagé avec la VM**.
+2. Cochez **Lecture seule** si la machine ne doit rien y modifier.
+3. Démarrez la machine, puis ouvrez le dossier :
+
+| Système de la machine | Où le trouver |
+|---|---|
+| **Windows** | Tapez `\\10.0.2.2\partage` dans la barre d'adresse de l'Explorateur. Identifiant et mot de passe : `kernos` |
+| **Alpine installé par Kernos** | Dans `/mnt/partage` |
+| **Autre Linux** | Tapez `sudo mount -t virtiofs partage /mnt` ; il est alors dans `/mnt` |
+
+Avec Windows, la machine doit avoir une carte réseau « Internet (NAT) », ce qui est le cas d'office.
+
+Un fichier supprimé dans la machine **ne passe pas par la corbeille** du PC.
+
+## 10. Revenir en arrière avec les instantanés
+
+Un **instantané** garde l'état du disque à un moment donné. Prenez-en un avant toute manipulation risquée.
+
+1. Éteignez la machine et ouvrez l'onglet **Instantanés**.
+2. Donnez-lui un nom, par exemple « Avant mise à jour », et créez-le.
+3. En cas de problème, éteignez la machine et cliquez sur **Y revenir…**.
+
+Revenir à un instantané efface ce qui a changé depuis. Pour garder l'état actuel, prenez-en d'abord un
+autre. Les réglages de la machine et le dossier partagé ne sont pas concernés.
+
+Un instantané n'est pas une sauvegarde : il disparaît avec la machine ou le PC.
+
+## 11. Relier des machines en réseau
+
+Au départ, chaque machine a accès à Internet, mais ne voit pas les autres. Pour les relier :
+
+1. Ouvrez la page **Réseau** et cliquez sur **Nouveau réseau**.
+2. Choisissez :
+   - **Accès à Internet et au réseau local** : décochez-le pour un réseau isolé ;
+   - **Donner une adresse aux VM (DHCP)** : à laisser coché, sauf si vous voulez régler les adresses
+     vous-même.
+3. Machines éteintes, choisissez ce réseau dans leurs **Cartes réseau**.
+
+**Joindre une machine depuis votre PC** : ajoutez une redirection avec **Rediriger un port**. Par exemple,
+le port 8080 du PC vers le port 80 de la machine : son site web s'ouvre alors sur votre PC à l'adresse
+`http://127.0.0.1:8080`. Seul votre PC y a accès, sauf si vous cochez « Ouvert aux autres appareils du
+réseau local ».
+
+## 12. S'entraîner avec le labo réseau
+
+<img src="assets/screenshots/Labo.png" alt="Le labo réseau de Kernos" width="800" />
+
+Le labo est un plan où poser des appareils simulés. Rien ne peut être abîmé.
+
+1. Ouvrez **Labo réseau**. Choisissez **PC**, **Serveur**, **Switch** ou **Routeur**, puis cliquez sur
+   le plan pour le poser.
+2. Choisissez **Câble**, puis cliquez sur les deux appareils à relier. Échap pour finir.
+3. Cliquez sur un appareil pour régler ses adresses dans le volet de droite.
+4. Choisissez **Ping**, puis l'appareil de départ et celui à joindre. Le trajet s'affiche. En cas
+   d'échec, Kernos dit quel appareil a bloqué, et pourquoi.
+
+**Premier exercice, en deux minutes :** posez deux PC et un switch, reliez chaque PC au switch, donnez
+l'adresse `192.168.1.1/24` au premier et `192.168.1.2/24` au second, puis lancez un ping.
+
+**Pour aller plus loin :**
+
+- la console des switchs et des routeurs reprend les commandes courantes de Cisco. Tapez `?` pour les
+  voir ;
+- un serveur peut donner une page web, des noms (DNS) et des adresses (DHCP) ;
+- avec **VM**, une vraie machine de Kernos rejoint le plan.
+
+Les labos s'enregistrent tout seuls. Le [guide détaillé](GUIDE.md#labo-réseau) décrit les VLAN, les
+routes et le filtrage.
+
+## 13. Surveiller une machine
+
+- **Ressources** : processeur, mémoire, disque et réseau, sur les deux dernières minutes. Passez la
+  souris sur une courbe pour lire ses valeurs.
+- **Journal** : démarrages, arrêts, instantanés et erreurs. À regarder en premier quand quelque chose
+  ne va pas.
+- **Utilisation du PC**, à gauche : tout ce que consomment votre PC et vos machines.
+
+## 14. Déplacer, sauvegarder, supprimer
+
+Vos machines sont dans le dossier `Kernos` de votre dossier personnel, un dossier chacune dans `vms`.
+
+- **Sauvegarder** : éteignez la machine, puis copiez son dossier **entier** sur un autre disque.
+- **Changer de PC** : copiez ce dossier sur l'autre PC, cliquez sur **Importer** et choisissez le
+  fichier `vm.toml` qu'il contient. Les instantanés, le dossier partagé et les réseaux reliés ne sont
+  pas repris.
+- **Supprimer** : machine éteinte, **Configuration**, puis **Supprimer la VM…**. Son disque est effacé.
+
+Ne modifiez pas à la main les fichiers d'une machine, en particulier ceux en `.instantane`.
+
+## 15. Mettre à jour ou désinstaller Kernos
+
+- **Mettre à jour** : éteignez vos machines, reprenez puis éteignez celles en pause, et ouvrez
+  l'installateur de la nouvelle version. Vos machines sont conservées.
+- **Désinstaller** : Paramètres de Windows, puis Applications. Vos machines **restent** dans le dossier
+  `Kernos` ; supprimez-le vous-même si vous n'en voulez plus.
+
+## 16. En cas de problème
+
+<details>
+<summary><strong>Kernos indique « Virtualisation indisponible »</strong></summary>
+
+1. Ouvrez le menu Démarrer, tapez `PowerShell`, puis choisissez **Exécuter en tant qu'administrateur**.
+2. Tapez la commande suivante, puis redémarrez le PC :
+
+   ```powershell
+   Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
+   ```
+
+3. Si le message reste, tapez `bcdedit /set hypervisorlaunchtype auto` au même endroit, puis redémarrez.
+4. Toujours rien ? Activez la virtualisation dans le BIOS du PC (« Intel VT-x », « AMD-V » ou « SVM »).
+</details>
+
+<details>
+<summary><strong>L'installation recommence à chaque démarrage</strong></summary>
+
+L'image ISO est encore insérée. Éteignez la machine, ouvrez **Configuration** et éjectez-la.
+</details>
+
+<details>
+<summary><strong>L'écran de la machine reste noir</strong></summary>
+
+Attendez d'abord une minute. Si rien ne vient, éteignez la machine et décochez **Adapter ensuite le bureau
+à la taille de la fenêtre** dans **Configuration**.
+</details>
+
+<details>
+<summary><strong>Mon Linux ne démarre pas depuis son ISO</strong></summary>
+
+Vérifiez que c'est une version 64 bits pour PC (« amd64 » ou « x86_64 », pas « arm64 »). Dans
+**Configuration**, essayez aussi en désactivant **Sécurité**.
+</details>
+
+<details>
+<summary><strong>Windows ouvre un écran de réparation</strong></summary>
+
+Cela arrive après un arrêt forcé. Choisissez **Continuer** : Windows redémarre normalement. Cela peut
+prendre une minute.
+</details>
+
+<details>
+<summary><strong>Le bureau ne suit pas la taille de la fenêtre, ou le copier-coller ne marche pas</strong></summary>
+
+Refaites les étapes de [Écran et copier-coller](#8-écran-et-copier-coller). Pour le copier-coller, vérifiez
+que **Presse-papiers** est activé. Chaque utilisateur d'une machine Windows doit lancer le programme du CD.
+</details>
+
+<details>
+<summary><strong>La machine est lente</strong></summary>
+
+- Regardez **Utilisation du PC** : si la mémoire est pleine, fermez des programmes ou une machine.
+- Donnez-lui 2 processeurs ou plus.
+- Sur un portable, branchez le chargeur.
+- Kernos n'a pas d'accélération 3D : les jeux et les logiciels 3D ne conviennent pas.
+</details>
+
+<details>
+<summary><strong>Je n'ai pas Internet dans la machine</strong></summary>
+
+Dans **Configuration**, vérifiez que sa carte réseau est sur « Internet (NAT) ». La commande `ping` vers
+Internet peut échouer alors que tout va bien : essayez plutôt d'ouvrir un site.
+</details>
+
+<details>
+<summary><strong>Mon problème n'est pas dans la liste</strong></summary>
+
+Regardez l'onglet **Journal** de la machine, puis décrivez le problème sur
+[la page des signalements](https://github.com/ayoubhry/kernos/issues), avec votre version de Windows et le
+système installé dans la machine.
+</details>
+
+### Ce que Kernos ne fait pas encore
+
+- L'accélération 3D par la carte graphique.
+- Brancher une clé USB ou un autre appareil USB dans une machine.
+- Copier-coller des fichiers ou des images.
+- Prendre un instantané d'une machine en marche.
+- Faire tourner macOS ou Android.
+- S'installer sur un PC sous Linux ou sur un Mac.
+
+## 17. Petit lexique
+
+| Mot | Signification |
+|---|---|
+| **Machine virtuelle (VM)** | Un ordinateur simulé, qui tourne dans une fenêtre |
+| **Hyperviseur** | La partie de Windows qui fait tourner les machines virtuelles |
+| **Image ISO** | Un fichier qui remplace un DVD d'installation |
+| **Instantané** | L'état du disque à un moment donné, où l'on peut revenir |
+| **NAT** | La machine va sur Internet à travers votre PC, sans être visible de l'extérieur |
+| **DHCP** | Le service qui donne une adresse aux machines d'un réseau |
+| **Port** | Un numéro qui distingue les services d'une machine : 80 pour un site web, par exemple |
+| **Puce TPM** | Un composant qui garde des clés secrètes ; Kernos en simule une |
+| **Démarrage sécurisé** | Seuls les systèmes signés peuvent démarrer |
+| **Gio, Mio** | Unités de mémoire et de disque, proches du Go et du Mo |
+
+---
+
+Pour la ligne de commande et le fonctionnement interne, voyez le [guide détaillé](GUIDE.md).

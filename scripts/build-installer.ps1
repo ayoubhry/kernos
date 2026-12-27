@@ -11,6 +11,8 @@ $version = (Select-String $manifest -Pattern '^version = "(.+)"').Matches[0].Gro
 $msi = Join-Path $root "dist\Kernos-$version.msi"
 
 if (-not $SkipBuild) {
+    # Sinon, Kernos demanderait Visual C++, absent d'un Windows neuf.
+    $env:RUSTFLAGS = '-C target-feature=+crt-static'
     & $cargo build --release --locked --package vmm-gui --manifest-path $manifest
     if ($LASTEXITCODE -ne 0) { throw 'La compilation a échoué.' }
 }
@@ -35,6 +37,18 @@ foreach ($package in $packages) {
             $texts[$text] += "$($package.name) $($package.version)"
         }
 }
+# Ce que Kernos contient d'autre que des bibliothèques de Rust.
+$embedded = [ordered]@{
+    'Puce TPM : ms-tpm-20-ref de Microsoft' = 'vmm-tpm\vendor\LICENSE'
+    'Puce TPM : ms-tpm-20-ref-rs de Microsoft' = 'vmm-tpm\vendor\LICENSE-ms-tpm-20-ref-rs'
+    'Firmware UEFI : EDK2 et OpenSSL' = 'vmm-core\firmware\LICENSE.txt'
+    'Pilote d''écran pour Windows : viogpudo de Red Hat' = 'vmm-cli\drivers\viogpudo\LICENSE.txt'
+}
+foreach ($name in $embedded.Keys) {
+    $text = [IO.File]::ReadAllText((Join-Path $root "crates\$($embedded[$name])")).Replace("`r`n", "`n").Trim()
+    if (-not $texts.Contains($text)) { $texts[$text] = @() }
+    $texts[$text] += $name
+}
 $notice = [Text.StringBuilder]::new()
 $null = $notice.AppendLine("Kernos contient les bibliothèques libres suivantes, et la bibliothèque standard`n" +
     "de Rust (MIT ou Apache-2.0).`n")
@@ -57,7 +71,6 @@ $files = @(
     @('Licence', 'Programme', 'LICENCE.txt', (Join-Path $root 'LICENSE')),
     @('Licences', 'Programme', 'TIERS.txt|Licences des bibliothèques.txt', $notices),
     @('Alpine', 'Scripts', 'ALPINE.ps1|fetch-alpine.ps1', (Join-Path $PSScriptRoot 'fetch-alpine.ps1')),
-    @('Firmware', 'Scripts', 'FIRMWARE.ps1|fetch-firmware.ps1', (Join-Path $PSScriptRoot 'fetch-firmware.ps1')),
     @('Installation', 'Scripts', 'INSTALL.sh|alpine-install.sh', (Join-Path $PSScriptRoot 'alpine-install.sh'))
 )
 $directives = @('.Set CabinetNameTemplate=kernos.cab', ".Set DiskDirectoryTemplate=`"$work`"",
@@ -311,7 +324,7 @@ function Add-Event([string]$dialog, [string]$control, [string]$event, [string]$a
 $shield = 8388611 # bouton avec le bouclier de Windows
 
 Add-Dialog 'WelcomeDlg' 7 'Installer' 'Installer' 'Annuler' ((Get-Title 'Installer Kernos') +
-    (Get-Text 'Texte' 46 40 "Kernos crée et lance des machines virtuelles Linux et Windows. C'est un logiciel libre, sous licence MIT.") +
+    (Get-Text 'Texte' 46 40 "Kernos crée et lance des machines virtuelles Linux et Windows. C'est un logiciel libre, sous licence GPLv3.") +
     (Get-Text 'DossierTexte' 86 10 "Dossier d'installation :") +
     , @('Dossier', 'PathEdit', 130, 98, 225, 15, 3, 'INSTALLDIR', $null, 'Raccourci') +
     , @('Raccourci', 'CheckBox', 130, 120, 225, 12, 3, 'DESKTOPSHORTCUT', 'Créer un raccourci sur le Bureau', 'Hyperviseur') +

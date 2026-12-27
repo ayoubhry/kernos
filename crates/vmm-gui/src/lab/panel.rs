@@ -14,7 +14,7 @@ use super::canvas::is_on;
 use super::{LabPage, Selected, card_mac, icon};
 use crate::app::Action;
 use crate::dialogs::Dialog;
-use crate::library::{self, Library, Machine};
+use crate::library::{self, Library, Machine, Status};
 use crate::theme::{danger_button, palette, primary_button};
 use crate::widgets::{dot, field_label, status_color, status_text, text_row, title_row};
 
@@ -564,8 +564,14 @@ fn machine_state(
         if !plugged {
             muted(ui, "Elle rejoindra ce labo à son prochain démarrage.");
         }
-    } else if ui.add(primary_button(ui.ctx(), "Démarrer")).clicked() {
-        *action = Some(Action::Start(index));
+    } else {
+        let text = match machine.status() {
+            Status::Paused => "Reprendre",
+            _ => "Démarrer",
+        };
+        if ui.add(primary_button(ui.ctx(), text)).clicked() {
+            *action = Some(Action::Start(index));
+        }
     }
 }
 

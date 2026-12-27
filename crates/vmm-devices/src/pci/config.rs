@@ -1,12 +1,22 @@
 //! Espace de configuration d'un périphérique PCI (256 octets).
 
+use std::ops::Range;
+use std::sync::Arc;
+
+use vmm_hypervisor::MovableRam;
+
+use crate::state::{self, Archive, Stored};
+
 const LEN: usize = 256;
 const COMMAND: usize = 0x04;
 const STATUS: usize = 0x06;
 const BAR0: usize = 0x10;
+/// BAR de la RAM, distinct de celui des registres. `rom/gop.rs` le lit aussi.
+const RAM_BAR: usize = 0x18;
 const ROM_BAR: usize = 0x30;
 const CAPABILITIES: usize = 0x34;
 const INTERRUPT_LINE: usize = 0x3C;
+const INTERRUPT_PIN: usize = 0x3D;
 const FIRST_CAPABILITY: usize = 0x40;
 
 const COMMAND_MEMORY: u16 = 1 << 1;
@@ -18,13 +28,32 @@ pub struct PciConfig {
     registers: [u8; LEN],
     /// Bits modifiables par l'invité.
     writable: [u8; LEN],
-    /// Emplacement et taille du seul BAR.
+    /// Emplacement et taille du BAR des registres.
     bar: usize,
     bar_size: u32,
+    ram: Option<CardRam>,
     rom: Vec<u8>,
     /// Emplacement du pointeur vers la prochaine capacité.
     next_link: usize,
     next_capability: usize,
+}
+
+/// RAM de la carte, que l'invité lit et écrit sans passer par nous.
+struct CardRam {
+    ram: Arc<dyn MovableRam>,
+    len: u32,
+    /// Où l'invité a le droit de la placer.
+    window: Range<u64>,
+}
+
+impl Stored for PciConfig {
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        // Fabricant et modèle : ce doit être la même carte.
+        state.same(&self.register(0))?;
+        self.registers.store(state)?;
+        self.place_ram();
+        Ok(())
+    }
 }
 
 impl PciConfig {
@@ -35,6 +64,7 @@ impl PciConfig {
             writable: [0; LEN],
             bar: BAR0,
             bar_size: 0,
+            ram: None,
             rom: Vec::new(),
             next_link: CAPABILITIES,
             next_capability: FIRST_CAPABILITY,
@@ -59,6 +89,11 @@ impl PciConfig {
         self.registers[0x08] = revision;
     }
 
+    /// Relie le périphérique à la ligne d'interruption INTA.
+    pub fn set_interrupt_pin(&mut self) {
+        self.registers[INTERRUPT_PIN] = 1;
+    }
+
     pub fn set_bar_size(&mut self, size: u32) {
         self.set_bar(0, size);
     }
@@ -70,6 +105,25 @@ impl PciConfig {
         self.bar_size = size;
         // Les bits bas figés à zéro indiquent la taille à l'invité.
         self.allow_writes(self.bar, &(!(size - 1)).to_le_bytes());
+    }
+
+    /// Donne à la carte de la RAM, que l'invité place dans `window`. `len` est arrondi à
+    /// une puissance de deux pour lui, mais pas dans `ram`.
+    pub fn set_ram(&mut self, ram: Arc<dyn MovableRam>, len: u32, window: Range<u64>) {
+        let len = len.next_power_of_two();
+        self.allow_writes(RAM_BAR, &(!(len - 1)).to_le_bytes());
+        self.ram = Some(CardRam { ram, len, window });
+    }
+
+    /// Met la RAM là où l'invité l'a demandée.
+    fn place_ram(&self) {
+        let Some(CardRam { ram, len, window }) = &self.ram else {
+            return;
+        };
+        let start = u64::from(self.register(RAM_BAR));
+        let fits = window.start <= start && start + u64::from(*len) <= window.end;
+        // En cas d'échec, l'invité ne trouve rien à cette adresse.
+        let _ = ram.place((fits && self.memory_enabled()).then_some(start));
     }
 
     /// Ajoute une option ROM, que le firmware lit pour y trouver un pilote.
@@ -152,5 +206,6 @@ impl PciConfig {
         for ((register, mask), value) in registers.skip(offset).zip(data) {
             *register = *register & !mask | value & mask;
         }
+        self.place_ram();
     }
 }

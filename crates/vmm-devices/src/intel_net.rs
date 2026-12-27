@@ -14,6 +14,7 @@ use vmm_hypervisor::InterruptController;
 
 use crate::NetBackend;
 use crate::pci::{Msi, PciConfig, PciDevice};
+use crate::state::{self, Archive, Handover, Stored, stored};
 
 const VENDOR: u16 = 0x8086;
 const DEVICE: u16 = 0x10D3;
@@ -80,6 +81,7 @@ const QUEUE_COUNT: u32 = 2;
 enum Event {
     Transmit,
     Receive,
+    Store(Handover),
     Stop,
 }
 
@@ -400,6 +402,19 @@ impl PciDevice for IntelNet {
             }
         }
     }
+
+    fn store(&mut self, archive: &mut Archive) -> state::Result {
+        let send = |handover| self.events.send(Event::Store(handover)).is_ok();
+        Handover::through(archive, send)?;
+        let mut state = self.state.lock().unwrap();
+        archive.same(&state.mac)?;
+        archive.same(&state.registers.len())?;
+        state.registers.as_mut_slice().store(archive)?;
+        state.phy.store(archive)?;
+        let _ = self.events.send(Event::Transmit);
+        let _ = self.events.send(Event::Receive);
+        Ok(())
+    }
 }
 
 impl Drop for IntelNet {
@@ -422,6 +437,8 @@ struct Sum {
     /// Dernier octet compris ; 0 pour aller jusqu'au bout.
     end: usize,
 }
+
+stored!(Sum { start, field, end });
 
 impl Sum {
     fn new(word: u32) -> Self {
@@ -485,6 +502,18 @@ struct Transmitter {
     options: u32,
     splits: bool,
 }
+
+stored!(Transmitter {
+    packet,
+    ip_sum,
+    transport_sum,
+    header_len,
+    segment_len,
+    is_ipv4,
+    is_tcp,
+    options,
+    splits,
+});
 
 impl Transmitter {
     /// Prend un descripteur en compte et renvoie les trames prêtes à partir.
@@ -609,6 +638,11 @@ impl<B: NetBackend> Worker<B> {
             match event {
                 Event::Transmit => self.transmit(),
                 Event::Receive => while self.receive() {},
+                Event::Store(handover) => {
+                    if handover.complete(|state| self.transmitters.store(state)) {
+                        return;
+                    }
+                }
                 Event::Stop => return,
             }
         }

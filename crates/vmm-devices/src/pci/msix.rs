@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use vmm_hypervisor::{Interrupt, InterruptController};
 
+use crate::state::{self, Archive, Stored, stored};
+
 const ENTRY_LEN: usize = 16;
 const ENTRY_MASKED: u32 = 1;
 
@@ -16,6 +18,8 @@ struct Entry {
     words: [u32; 4],
     pending: bool,
 }
+
+stored!(Entry { words, pending });
 
 struct State {
     control: u16,
@@ -93,6 +97,12 @@ impl Msix {
         entries.fold(0, |bits, (i, entry)| bits | u64::from(entry.pending) << i)
     }
 
+    pub fn store(&self, state: &mut Archive) -> state::Result {
+        let mut this = self.state.lock().unwrap();
+        this.control.store(state)?;
+        this.entries.as_mut_slice().store(state)
+    }
+
     /// Modifie l'état, puis livre ce qui n'est plus masqué.
     fn update(&self, change: impl FnOnce(&mut State)) {
         let mut state = self.state.lock().unwrap();
@@ -111,6 +121,7 @@ impl Msix {
                     destination: (address >> 12) as u8,
                     logical: address & (1 << 2) != 0,
                     lowest_priority: data >> 8 & 0b111 == 1,
+                    level: false,
                 });
             }
         }

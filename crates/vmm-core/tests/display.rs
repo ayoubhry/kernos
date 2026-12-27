@@ -1,12 +1,12 @@
 //! Écran, clavier et pointeur d'une vraie VM, sans ouvrir de fenêtre.
 //!
-//! Exige un hyperviseur actif et les images de `scripts/fetch-alpine.ps1` et
-//! `scripts/fetch-firmware.ps1` :
+//! Exige un hyperviseur actif et l'image de `scripts/fetch-alpine.ps1` :
 //! `cargo test -p vmm-core --test display -- --ignored`
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use vmm_core::screen::Image;
 use vmm_core::{DiskImage, Framebuffer, Machine, PointerButton, RunningMachine, SerialBuffer};
 use vmm_hypervisor::platform_hypervisor;
 
@@ -30,14 +30,14 @@ fn run(machine: &RunningMachine, serial: &SerialBuffer, command: &str, answer: &
 
 /// Nombre de pixels qui ne sont pas noirs.
 fn lit_pixels(framebuffer: &Framebuffer) -> usize {
-    let mut image = Vec::new();
+    let mut image = Image::default();
     framebuffer.read(&mut image);
-    let (pixels, _) = image.as_chunks::<4>();
+    let (pixels, _) = image.pixels.as_chunks::<4>();
     pixels.iter().filter(|p| p[..3] != [0; 3]).count()
 }
 
 #[test]
-#[ignore = "nécessite un hyperviseur actif, l'image Alpine et le firmware"]
+#[ignore = "nécessite un hyperviseur actif et l'image Alpine"]
 fn guest_uses_the_screen_keyboard_and_pointer() {
     let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
     let iso = std::fs::read_dir(images.join("alpine"))
@@ -45,7 +45,7 @@ fn guest_uses_the_screen_keyboard_and_pointer() {
         .map(|entry| entry.unwrap().path())
         .find(|path| path.extension() == Some("iso".as_ref()))
         .expect("ISO Alpine requise");
-    let firmware = std::fs::read(images.join("firmware/CLOUDHV.fd")).unwrap();
+    let firmware = vmm_core::uefi::firmware();
 
     let serial = SerialBuffer::default();
     let hypervisor = platform_hypervisor().unwrap();
@@ -54,7 +54,7 @@ fn guest_uses_the_screen_keyboard_and_pointer() {
     machine
         .attach_disk(DiskImage::open(&iso, true).unwrap())
         .unwrap();
-    let display = machine.attach_display(1024, 768).unwrap();
+    let display = machine.attach_display(1024, 768, false).unwrap();
     machine.load_firmware(&firmware).unwrap();
     let machine = machine.start().unwrap();
 

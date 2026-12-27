@@ -5,6 +5,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::state::{self, Archive, Stored, stored};
+
 /// Au-delà, l'invité ne suit plus : mieux vaut perdre des événements.
 pub const MAX_PENDING: usize = 1024;
 
@@ -24,12 +26,13 @@ pub enum PointerButton {
     Middle = 0x112,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Event {
     pub kind: u16,
     pub code: u16,
     pub value: i32,
 }
+stored!(Event { kind, code, value });
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -49,6 +52,14 @@ impl EventQueue {
     /// Appelle `wake` après chaque événement ; ne se règle qu'une fois.
     pub fn on_event(&self, wake: impl Fn() + Send + Sync + 'static) {
         let _ = self.on_event.set(Box::new(wake));
+    }
+
+    pub fn store(&self, state: &mut Archive) -> state::Result {
+        self.events.lock().unwrap().store(state)?;
+        let mut active = self.active.load(Ordering::Acquire);
+        active.store(state)?;
+        self.active.store(active, Ordering::Release);
+        Ok(())
     }
 
     fn send(&self, events: &[Event]) {
