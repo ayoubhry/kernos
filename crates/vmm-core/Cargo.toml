@@ -14,5 +14,7 @@ workspace = true
 vmm-hypervisor.workspace = true
 vmm-devices.workspace = true
 vmm-net.workspace = true
+vmm-tpm.workspace = true
+miniz_oxide = "0.9.1"
 thiserror = "2.0.24"
 vm-memory.workspace = true

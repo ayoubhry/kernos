@@ -1,11 +1,14 @@
 //! Interface en ligne de commande, pour tester le moteur sans l'interface graphique.
 
+mod chip;
+mod clipboard;
 mod console;
 mod dvd;
 mod initrd;
 mod iso;
 mod nic;
 pub mod remote;
+mod speaker;
 mod window;
 
 use std::path::{Path, PathBuf};
@@ -14,9 +17,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use vmm_clipboard::{Clipboard, TextFile};
 use vmm_core::net::{Mac, Service};
 use vmm_core::{
-    Demo, DiskImage, LinuxBoot, MAX_CPUS, Machine, SataDrive, SharedFolder, StopReason,
+    Demo, DiskImage, LinuxBoot, MAX_CPUS, Machine, SataDrive, ScreenSize, SharedFolder, StopReason,
 };
 use vmm_hypervisor::{Hypervisor, platform_hypervisor};
 
@@ -26,6 +30,7 @@ pub use window::linux_key;
 /// (erreur).
 pub const EXIT_REBOOT: u8 = 10;
 pub const EXIT_STOPPED: u8 = 11;
+pub const EXIT_PAUSED: u8 = 12;
 
 #[derive(Parser)]
 #[command(version, about = "Kernos en ligne de commande")]
@@ -69,12 +74,19 @@ enum Mode {
 #[derive(Args)]
 struct BootArgs {
     /// Noyau au format bzImage (vmlinuz)
-    #[arg(long, required_unless_present = "firmware")]
+    #[arg(long, required_unless_present_any = ["uefi", "firmware"])]
     kernel: Option<PathBuf>,
-    /// Firmware UEFI (EDK2 pour Cloud Hypervisor), à la place d'un noyau : il
-    /// démarre le premier disque amorçable
-    #[arg(long, conflicts_with_all = ["kernel", "initrd", "append"])]
+    /// Démarre avec le firmware UEFI, à la place d'un noyau : il cherche un système
+    /// sur les disques
+    #[arg(long, group = "pc", conflicts_with_all = ["kernel", "initrd", "append"])]
+    uefi: bool,
+    /// Remplace le firmware UEFI de Kernos par un autre, pour Cloud Hypervisor
+    #[arg(long, hide = true, group = "pc", conflicts_with_all = ["kernel", "initrd", "append"])]
     firmware: Option<PathBuf>,
+    /// Active le démarrage sécurisé : seuls les systèmes signés par Microsoft
+    /// démarrent
+    #[arg(long, requires = "uefi")]
+    secure_boot: bool,
     #[arg(long)]
     initrd: Option<PathBuf>,
     /// Lit --kernel et --initrd dans cette image ISO, boot/vmlinuz-virt par exemple
@@ -90,7 +102,7 @@ struct BootArgs {
     #[arg(long)]
     disk: Vec<PathBuf>,
     /// Image en lecture seule, ISO par exemple (répétable) : après les disques,
-    /// ou avant eux avec --firmware, qui démarre donc l'ISO en priorité
+    /// ou avant eux avec --uefi, qui démarre donc l'ISO en priorité
     #[arg(long)]
     read_only_disk: Vec<PathBuf>,
     /// Branche une carte réseau, reliée à Internet à travers l'hôte
@@ -119,13 +131,31 @@ struct BootArgs {
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = "1280x800",
-        requires = "firmware"
+        requires = "pc"
     )]
     display: Option<(u32, u32)>,
+    /// Laisse le bureau de la VM changer la taille de l'écran, qui suit alors celle
+    /// de la fenêtre. Avec --windows, il faut le programme du CD « Kernos »
+    #[arg(long, requires = "display")]
+    resizable: bool,
+    /// Branche une carte son, reliée aux haut-parleurs de l'hôte ; avec un
+    /// fichier, le son y est plutôt enregistré, au format WAV
+    #[arg(long, value_name = "FICHIER", num_args = 0..=1, require_equals = true)]
+    sound: Option<Option<PathBuf>>,
+    /// Échange le texte copié entre l'hôte et le bureau de la VM. Sous Linux,
+    /// spice-vdagent doit y être installé ; avec --windows, un CD « Kernos »
+    /// contient le programme à y lancer une fois. Avec un fichier, il tient lieu de
+    /// presse-papiers de l'hôte
+    #[arg(long, value_name = "FICHIER", num_args = 0..=1, require_equals = true)]
+    clipboard: Option<Option<PathBuf>>,
     /// Émule du matériel dont Windows a déjà les pilotes, à la place de VirtIO :
     /// disques SATA, lecteurs de DVD, réseau Intel, clavier et souris USB
-    #[arg(long, requires = "firmware")]
+    #[arg(long, requires = "pc")]
     windows: bool,
+    /// Branche une puce de sécurité TPM 2.0, dont ce fichier est la mémoire ; il est
+    /// créé au besoin
+    #[arg(long, value_name = "FICHIER")]
+    tpm: Option<PathBuf>,
     /// Options ajoutées à la ligne de commande du noyau
     #[arg(long, default_value = "")]
     append: String,
@@ -135,9 +165,12 @@ struct BootArgs {
     /// Nombre de processeurs de la VM
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(..=i64::from(MAX_CPUS)))]
     cpus: u32,
-    /// Piloté par un autre programme : fermer l'entrée standard arrête la VM,
-    /// et le code de sortie dit comment elle s'est terminée. Avec --display, ce
-    /// programme montre aussi l'écran, voir `remote`
+    /// Fichier où la VM se met en pause. S'il existe déjà, elle y reprend au lieu
+    /// de démarrer ; les autres options doivent alors être les mêmes
+    #[arg(long, hide = true, value_name = "FICHIER", requires = "supervised")]
+    state: Option<PathBuf>,
+    /// Piloté par un autre programme, voir `remote` : fermer l'entrée standard
+    /// arrête la VM, et le code de sortie dit comment elle s'est terminée
     #[arg(long, hide = true)]
     supervised: bool,
 }
@@ -177,6 +210,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
                 return Ok(match reason {
                     StopReason::Rebooting => EXIT_REBOOT.into(),
                     StopReason::Stopped => EXIT_STOPPED.into(),
+                    StopReason::Paused => EXIT_PAUSED.into(),
                     _ => ExitCode::SUCCESS,
                 });
             }
@@ -241,7 +275,8 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
     let disks = args.disk.iter().map(|path| (path, false));
     let read_only = args.read_only_disk.iter().map(|path| (path, true));
     let mut images: Vec<_> = disks.chain(read_only).collect();
-    if args.firmware.is_some() {
+    let uefi = args.uefi || args.firmware.is_some();
+    if uefi {
         // L'installateur d'Alpine prend le premier disque pour son support.
         images.sort_by_key(|&(_, read_only)| !read_only);
     }
@@ -254,6 +289,12 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
             (true, true) => drives.push(SataDrive::Dvd(disk)),
             (true, false) => drives.push(SataDrive::Disk(disk)),
         }
+    }
+    #[cfg(windows)]
+    if args.windows && (args.clipboard.is_some() || args.resizable) {
+        // En dernier : les autres disques gardent leur place.
+        let cd = DiskImage::from_bytes(clipboard::guest_cd(args.resizable));
+        drives.push(SataDrive::Dvd(cd));
     }
     if !drives.is_empty() {
         machine.attach_sata(drives)?;
@@ -280,9 +321,47 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
     }
     let display = args
         .display
-        .map(|(width, height)| machine.attach_display(width, height))
+        .map(|(width, height)| machine.attach_display(width, height, args.resizable))
         .transpose()?;
+    // En dernier : les autres cartes gardent leur place dans une VM déjà installée.
+    match &args.sound {
+        Some(Some(path)) => {
+            let recorder = speaker::Recorder::create(path)
+                .with_context(|| format!("création de {} impossible", path.display()))?;
+            machine.attach_sound(recorder)?;
+        }
+        #[cfg(windows)]
+        Some(None) => machine.attach_sound(speaker::Speaker::default())?,
+        _ => {}
+    }
+    if let Some(path) = &args.tpm {
+        machine.attach_tpm(chip::open(path)?)?;
+    }
+    let clipboard: Option<Box<dyn Clipboard>> = match &args.clipboard {
+        Some(Some(path)) => Some(Box::new(TextFile::new(path.clone()))),
+        #[cfg(windows)]
+        Some(None) => Some(Box::new(vmm_clipboard::SystemClipboard::default())),
+        _ => None,
+    };
+    let desktop = (clipboard.is_some() || args.resizable)
+        .then(|| clipboard::connect(&mut machine, args.windows, clipboard))
+        .transpose()?;
+    let resizer = display.as_ref().and_then(|display| {
+        let (card, desktop) = (display.size.clone()?, desktop?);
+        Some(Resizer { card, desktop })
+    });
+    if let Some(path) = &args.state {
+        vmm_core::clear_partial_pause(path);
+    }
+    let paused = args.state.as_deref().filter(|path| path.exists());
+    if args.secure_boot {
+        machine.secure_boot()?;
+    }
     let target = match (&args.firmware, &args.kernel) {
+        _ if let Some(path) = paused => {
+            machine.resume(path)?;
+            "de la VM en pause"
+        }
         (Some(firmware), _) => {
             machine.load_firmware(&read(firmware)?)?;
             "du firmware UEFI"
@@ -291,7 +370,11 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
             load_kernel(&mut machine, kernel, args)?;
             "de Linux"
         }
-        (None, None) => bail!("indiquez un noyau ou un firmware"),
+        (None, None) if uefi => {
+            machine.load_firmware(&vmm_core::uefi::firmware())?;
+            "du firmware UEFI"
+        }
+        (None, None) => bail!("indiquez --kernel ou --uefi"),
     };
 
     // Messages sur la sortie d'erreur, pour ne pas les mêler au port série.
@@ -299,24 +382,20 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
     if !args.supervised {
         eprintln!("Démarrage {target} (Ctrl+] pour forcer l'arrêt)");
     }
+    let is_resumed = paused.is_some();
     let terminal = console::RawTerminal::enable();
     let running = machine.start()?;
     let control = running.control().clone();
-    if let Some(starts) = dvd_starts {
+    if let Some(starts) = dvd_starts.filter(|_| !is_resumed) {
         dvd::press_key(starts, control.clone())?;
     }
-    if args.supervised {
+    let shown = if args.supervised {
         remote::report_usage(control.clone())?;
-    }
-    let shown = match display {
-        Some(display) if args.supervised => {
-            remote::serve(control, display)?;
-            Ok(())
-        }
-        display => {
-            console::forward_input(control, args.supervised)?;
-            display.map_or(Ok(()), |display| window::show(&running, display))
-        }
+        remote::serve(control, display, resizer, args.state.clone())?;
+        Ok(())
+    } else {
+        console::forward_input(control)?;
+        display.map_or(Ok(()), |display| window::show(&running, display, resizer))
     };
     if shown.is_err() {
         running.stop()?;
@@ -334,9 +413,25 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
             eprintln!("\nLa VM demande un redémarrage ; relancez la commande.");
         }
         StopReason::Stopped => eprintln!("\nVM arrêtée de force."),
+        StopReason::Paused => eprintln!("\nVM mise en pause."),
         StopReason::Halted => eprintln!("\nLe processeur de la VM est arrêté."),
     }
     Ok(reason)
+}
+
+/// Change la taille de l'écran de la VM.
+struct Resizer {
+    card: ScreenSize,
+    desktop: clipboard::Desktop,
+}
+
+impl Resizer {
+    /// Demande la taille la plus proche que la VM puisse avoir.
+    fn resize(&self, width: u32, height: u32) {
+        // La carte d'abord : le bureau choisit parmi les tailles qu'elle propose.
+        let size = self.card.set(width, height);
+        self.desktop.set_screen(size);
+    }
 }
 
 /// Windows lit le dossier partagé par le réseau, avec le client qu'il contient déjà.

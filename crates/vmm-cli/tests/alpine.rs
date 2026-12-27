@@ -1,10 +1,9 @@
 //! Démarre Alpine et dialogue avec son shell, comme un utilisateur.
 //!
-//! Exige un hyperviseur actif et les images de `scripts/fetch-alpine.ps1` et
-//! `scripts/fetch-firmware.ps1` :
+//! Exige un hyperviseur actif et l'image de `scripts/fetch-alpine.ps1` :
 //! `cargo test -p vmm-cli --test alpine -- --ignored`
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -12,7 +11,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use vmm_cli::remote::Event;
+use vmm_cli::remote::{Event, Input};
 use vmm_core::DiskImage;
 use vmm_core::net::{Mac, NetworkSettings, Subnet, Switch};
 use vmm_lab::{Kind, Lab, Outcome, Record, Session, Vm};
@@ -24,6 +23,8 @@ const LONGEST_STEP: Duration = Duration::from_secs(900);
 /// Invite du shell de secours, puis celle du système installé.
 const PROMPT: &str = "~ # ";
 const INSTALLED_PROMPT: &str = "kernos:~# ";
+/// Réussit si le noyau ne s'est plaint de rien.
+const QUIET_KERNEL: &str = "! dmesg | grep -iE 'bug|stall|error|timed? ?out|hung|reset'";
 
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -31,6 +32,7 @@ fn repository() -> PathBuf {
 
 struct Guest {
     process: Child,
+    options: Vec<OsString>,
     /// Fermer ce tube arrête la VM, comme le fait l'interface graphique.
     input: Option<ChildStdin>,
     output: Receiver<Vec<u8>>,
@@ -38,6 +40,8 @@ struct Guest {
     pending: String,
     /// Dernière mesure de ce que la VM a consommé.
     usage: Arc<Mutex<Option<Event>>>,
+    /// Nombre d'appels à `check`.
+    checks: u32,
 }
 
 impl Guest {
@@ -57,13 +61,12 @@ impl Guest {
 
     /// Démarre comme un PC : le firmware UEFI cherche un système sur les disques.
     fn boot_uefi(options: &[&OsStr]) -> Self {
-        let firmware = repository().join("images/firmware/CLOUDHV.fd");
-        let boot = ["--firmware".as_ref(), firmware.as_ref(), "--net".as_ref()];
+        let boot = ["--uefi".as_ref(), "--net".as_ref()];
         let cpus = ["--cpus".as_ref(), "2".as_ref()];
         Self::spawn(&[&boot, cpus.as_slice(), options].concat())
     }
 
-    fn spawn(options: &[&OsStr]) -> Self {
+    fn spawn<T: AsRef<OsStr>>(options: &[T]) -> Self {
         let mut process = Command::new(env!("CARGO_BIN_EXE_vmm-cli"))
             .args(["boot", "--supervised"])
             .args(options)
@@ -95,11 +98,13 @@ impl Guest {
             }
         });
         Self {
+            options: options.iter().map(|option| option.into()).collect(),
             usage,
             input: process.stdin.take(),
             process,
             output,
             pending: String::new(),
+            checks: 0,
         }
     }
 
@@ -122,8 +127,14 @@ impl Guest {
     }
 
     fn send(&mut self, input: &str) {
+        let messages = input.bytes().map(Input::Serial);
+        self.apply(&messages.collect::<Vec<_>>());
+    }
+
+    fn apply(&mut self, inputs: &[Input]) {
+        let bytes: Vec<u8> = inputs.iter().flat_map(|input| input.encode()).collect();
         let pipe = self.input.as_mut().unwrap();
-        pipe.write_all(input.as_bytes()).unwrap();
+        pipe.write_all(&bytes).unwrap();
         pipe.flush().unwrap();
     }
 
@@ -144,6 +155,32 @@ impl Guest {
             assert!(Instant::now() < deadline, "aucune mesure reçue");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Exécute une commande, qui doit réussir, après une éventuelle reprise : la
+    /// console répète alors ce qu'elle avait déjà montré.
+    fn check(&mut self, command: &str) -> String {
+        self.checks += 1;
+        let number = self.checks;
+        self.send(&format!("{command}; echo code-$?-$(({number} + 0))=\n"));
+        let output = self.wait_for(&format!("-{number}="));
+        assert!(output.ends_with("code-0"), "{command} : {output}");
+        output
+    }
+
+    /// Met la VM en pause dans ce fichier, donné par `--state`, puis la reprend dans
+    /// un autre processus.
+    fn pause_and_resume(mut self, state: &Path) -> Self {
+        self.apply(&[Input::Pause]);
+        let (checks, options) = (self.checks, self.options.clone());
+        let started = Instant::now();
+        assert_eq!(self.wait_for_exit(), i32::from(vmm_cli::EXIT_PAUSED));
+        let size = std::fs::metadata(state).unwrap().len() >> 20;
+        println!("pause : {size} Mio en {:?}", started.elapsed());
+        std::thread::sleep(Duration::from_secs(1));
+        let mut guest = Self::spawn(&options);
+        guest.checks = checks;
+        guest
     }
 
     /// Attend que la VM s'éteigne d'elle-même, sans erreur.
@@ -523,9 +560,490 @@ fn installed_alpine_downloads_packages() {
     guest.wait_for_shutdown();
 }
 
+/// Le pilote de Linux joue un son dont la carte ne perd ni ne change un octet,
+/// avec chacun des deux genres d'interruptions.
+#[test]
+#[ignore = "nécessite un hyperviseur actif, l'image Alpine et Internet"]
+fn sound_reaches_the_host_untouched() {
+    let disk = install("son");
+    let recording = TempDisk(disk.0.with_extension("wav"));
+    let mut option = OsString::from("--sound=");
+    option.push(&recording.0);
+    let mut guest = Guest::boot_installed_with(&disk.0, &[&option]);
+    // Trois secondes de son, que l'hôte sait refaire.
+    guest.send("apk add alsa-utils && seq 200000 | head -c 576000 > son; echo pret-$?\n");
+    guest.wait_for("pret-0");
+    // Windows n'utilise que la ligne PCI ; Linux préfère MSI.
+    for (msi, interrupt) in [(1, "PCI-MSI"), (0, "IO-APIC")] {
+        guest.send(&format!(
+            "modprobe -r snd_hda_intel; modprobe snd_hda_intel enable_msi={msi}; sleep 1; \
+             aplay -l; time aplay -D hw:0,0 -t raw -f S16_LE -r 48000 -c 2 son; echo joue-$?; \
+             grep snd_hda /proc/interrupts; dmesg | grep -iE 'hda|irq 16'; echo fin-$((40 + 2))\n"
+        ));
+        let output = guest.wait_for("fin-42");
+        println!("{output}");
+        assert!(output.contains("joue-0"), "{output}");
+        assert!(output.contains(interrupt), "{output}");
+        assert!(output.contains("real\t0m 3."), "{output}");
+        assert!(!output.contains("timeout"), "{output}");
+    }
+    guest.send("poweroff\n");
+    guest.wait_for_shutdown();
+
+    let text: String = (1..=200_000).map(|i| format!("{i}\n")).collect();
+    let expected = &text.as_bytes()[..576_000];
+    let recorded = std::fs::read(&recording.0).unwrap();
+    let plays: Vec<_> = (44..recorded.len())
+        .step_by(4)
+        .filter(|&at| recorded[at..].starts_with(expected))
+        .collect();
+    assert_eq!(plays.len(), 2, "{} octets reçus", recorded.len());
+}
+
+/// Une VM Linux au travail se fige et reprend, plusieurs fois.
+#[test]
+#[ignore = "nécessite un hyperviseur actif, l'image Alpine et Internet"]
+fn paused_linux_resumes_where_it_was() {
+    let disk = install("pause");
+    let state = TempDisk(disk.0.with_extension("pause"));
+    let folder = TempFolder::new("pause");
+    let recording = TempDisk(disk.0.with_extension("wav"));
+    let mut sound = OsString::from("--sound=");
+    sound.push(&recording.0);
+    let mut guest = Guest::boot_installed_with(
+        &disk.0,
+        &[
+            "--share".as_ref(),
+            folder.0.as_ref(),
+            "--cpus".as_ref(),
+            "4".as_ref(),
+            "--memory".as_ref(),
+            "1024".as_ref(),
+            "--state".as_ref(),
+            state.0.as_ref(),
+            &sound,
+        ],
+    );
+    guest.check("apk add alsa-utils && modprobe snd_hda_intel && head -c 960000 /dev/zero > son");
+    guest.check("dmesg -c >/dev/null; head -c 100000000 /dev/urandom > a && md5sum a > a.md5");
+    guest.check("exec 3>/mnt/partage/ouvert && echo avant >&3");
+    guest.check("(n=0; while :; do n=$((n + 1)); echo $n > /tmp/m; mv /tmp/m /tmp/n; sleep 0.1; done) & true");
+    let count = |guest: &mut Guest| -> u32 {
+        let output = guest.check("echo compte=$(cat /tmp/n)=");
+        output
+            .rsplit("compte=")
+            .next()
+            .unwrap()
+            .split('=')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let mut last = count(&mut guest);
+    for round in 0..4 {
+        // Figée en pleine écriture, avec deux processeurs occupés.
+        guest.check(
+            "for i in 1 2; do (md5sum /dev/zero & echo $! >> /tmp/pids) >/dev/null; done; \
+             (cp a b && cmp a b && touch copie) & \
+             (aplay -D hw:0,0 -t raw -f S16_LE -r 48000 -c 2 son && touch joue) & true",
+        );
+        std::thread::sleep(Duration::from_millis(150 * round));
+        guest = guest.pause_and_resume(&state.0);
+        let next = count(&mut guest);
+        assert!(!state.0.exists());
+        assert!((last..last + 300).contains(&next), "{last} puis {next}");
+        last = next;
+        guest.check("until [ -e copie ] && [ -e joue ]; do sleep 0.2; done; rm b copie joue; kill $(cat /tmp/pids); rm /tmp/pids");
+        guest.check(&format!("echo {round} >&3"));
+        let started = Instant::now();
+        guest.check("sleep 2");
+        let elapsed = started.elapsed().as_secs_f64();
+        assert!((1.9..2.6).contains(&elapsed), "sleep 2 a duré {elapsed} s");
+        guest.check(
+            "ping -c 1 -W 5 10.0.2.2 && wget -q -O /dev/null http://dl-cdn.alpinelinux.org/alpine/",
+        );
+    }
+    guest.check("echo 3 > /proc/sys/vm/drop_caches; md5sum -c a.md5");
+    guest.check(QUIET_KERNEL);
+    let text = std::fs::read_to_string(folder.0.join("ouvert")).unwrap();
+    assert_eq!(text, "avant\n0\n1\n2\n3\n");
+    guest.send("poweroff\n");
+    guest.wait_for_shutdown();
+}
+
+/// Les outils de Linux se servent de la puce TPM, qui garde ses clés d'un démarrage
+/// à l'autre et reprend son travail après une pause.
+#[test]
+#[ignore = "nécessite un hyperviseur actif, l'image Alpine et Internet"]
+fn linux_uses_the_security_chip() {
+    let disk = install("puce");
+    let state = TempDisk(disk.0.with_extension("pause"));
+    let chip = TempDisk(disk.0.with_extension("tpm"));
+    // Le noyau « virt » de l'ISO n'a pas de pilote pour elle.
+    let folder = TempFolder::new("puce");
+    let mut guest = Guest::boot_installed_with(&disk.0, &["--share".as_ref(), folder.0.as_ref()]);
+    guest.check(
+        "apk add -q --no-progress linux-lts linux-firmware-none tpm2-tools tpm2-tss-tcti-device",
+    );
+    guest.check("cp /boot/vmlinuz-lts /boot/initramfs-lts /mnt/partage && sync");
+    guest.send("poweroff\n");
+    guest.wait_for_shutdown();
+
+    let (kernel, initrd) = (folder.0.join("vmlinuz-lts"), folder.0.join("initramfs-lts"));
+    let options: [&OsStr; 12] = [
+        "--kernel".as_ref(),
+        kernel.as_ref(),
+        "--initrd".as_ref(),
+        initrd.as_ref(),
+        "--disk".as_ref(),
+        disk.0.as_ref(),
+        "--append".as_ref(),
+        "root=/dev/vda rootfstype=ext4 modules=virtio_pci,virtio_blk,ext4".as_ref(),
+        "--tpm".as_ref(),
+        chip.0.as_ref(),
+        "--state".as_ref(),
+        state.0.as_ref(),
+    ];
+    let start = || {
+        let mut guest = Guest::spawn(&options);
+        guest.wait_for("login: ");
+        guest.send("root\n");
+        guest.wait_for(INSTALLED_PROMPT);
+        guest.check("modprobe tpm_crb; ls -l /dev/tpm*");
+        guest
+    };
+    let mut guest = start();
+    guest.check("export TPM2TOOLS_TCTI=device:/dev/tpmrm0; [ $(cat /sys/class/tpm/tpm0/tpm_version_major) = 2 ]");
+    guest.check("tpm2_selftest -f && tpm2_getcap properties-fixed | grep -A 2 MANUFACTURER");
+    guest.check("time tpm2_createprimary -C o -G rsa2048 -c srk.ctx && tpm2_evictcontrol -C o -c srk.ctx 0x81000001");
+    guest.check("echo secret | tpm2_create -C 0x81000001 -L sha256:7 -i - -u k.pub -r k.priv || tpm2_create -C 0x81000001 -i - -u k.pub -r k.priv </etc/hostname");
+    guest.check("tpm2_pcrextend 8:sha256=$(sha256sum /etc/hostname | cut -d ' ' -f 1) && tpm2_pcrread sha256:8 > avant");
+    let mut guest = guest.pause_and_resume(&state.0);
+    guest.check("tpm2_pcrread sha256:8 | cmp - avant");
+    const UNSEAL: &str =
+        "tpm2_load -C 0x81000001 -u k.pub -r k.priv -c k.ctx && tpm2_unseal -c k.ctx";
+    let secret = guest.check(UNSEAL);
+    println!("{secret}");
+    guest.send("poweroff\n");
+    guest.wait_for_shutdown();
+
+    let mut guest = start();
+    guest.check("export TPM2TOOLS_TCTI=device:/dev/tpmrm0");
+    guest.check("! tpm2_pcrread sha256:8 | cmp -s - avant");
+    guest.check(UNSEAL);
+    guest.check("dmesg | grep -i tpm; ! dmesg | grep -v 'error (256)' | grep -i 'tpm.*\\(error\\|fail\\|bug\\)'");
+    guest.send("poweroff\n");
+    guest.wait_for_shutdown();
+}
+
+/// Avec le démarrage sécurisé, le Linux signé de Debian démarre, et Alpine non.
+#[test]
+#[ignore = "nécessite un hyperviseur actif, l'image Alpine et Internet"]
+fn secure_boot_only_starts_signed_systems() {
+    /// Un disque avec le chargeur, le noyau et un système réduit à un script.
+    const PREPARE: &str = r#"set -e
+apk add -q --no-progress dosfstools mtools binutils xz busybox-static cpio
+site=http://deb.debian.org/debian
+wget -q -O - $site/dists/stable/main/binary-amd64/Packages.xz | xz -dc > list
+kernel=$(awk '/^Package: linux-image-amd64$/{f=1} f&&/^Depends/{print $2; exit}' list)
+for package in shim-signed grub-efi-amd64-signed $kernel; do
+    path=$(awk -v p=$package '/^Package: /{f=$2==p} f&&/^Filename/{print $2; exit}' list)
+    wget -q -O a.deb $site/$path
+    rm -f data.tar*
+    ar x a.deb
+    tar -xf data.tar.xz ./boot ./usr/lib/shim ./usr/lib/grub 2>/dev/null || true
+done
+mkdir -p root/bin root/proc root/sys
+cp /bin/busybox.static root/bin/busybox
+cat > root/init <<'END'
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t securityfs sec /sys/kernel/security
+dmesg | grep -iE "secure ?boot|tpm|lockdown"
+echo journal=$(wc -c < /sys/kernel/security/tpm0/binary_bios_measurements)=
+echo fini=$(uname -r)=
+poweroff -f
+END
+chmod +x root/init
+(cd root && find . | cpio -o -H newc --quiet | gzip) > initrd
+cat > grub.cfg <<END
+search --file --set=root /vmlinuz
+linux /vmlinuz console=ttyS0
+initrd /initrd
+boot
+END
+mkfs.vfat -F 32 /dev/vdb >/dev/null
+export MTOOLS_SKIP_CHECK=1
+mmd -i /dev/vdb ::EFI ::EFI/BOOT ::EFI/debian
+mcopy -i /dev/vdb usr/lib/shim/shimx64.efi.signed ::EFI/BOOT/BOOTX64.EFI
+mcopy -i /dev/vdb usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed ::EFI/BOOT/grubx64.efi
+mcopy -i /dev/vdb grub.cfg ::EFI/debian/grub.cfg
+mcopy -i /dev/vdb boot/vmlinuz-* ::vmlinuz
+mcopy -i /dev/vdb initrd ::initrd
+sync
+"#;
+    let system = install("signature");
+    let signed = create_disk("signe");
+    let folder = TempFolder::new("signature");
+    std::fs::write(folder.0.join("prepare.sh"), PREPARE).unwrap();
+    let mut guest = Guest::boot_installed_with(
+        &system.0,
+        &[
+            "--disk".as_ref(),
+            signed.0.as_ref(),
+            "--share".as_ref(),
+            folder.0.as_ref(),
+        ],
+    );
+    guest.check("sh /mnt/partage/prepare.sh");
+    guest.send("poweroff\n");
+    guest.wait_for_shutdown();
+
+    let chip = TempDisk(signed.0.with_extension("tpm"));
+    let disk: [&OsStr; 4] = [
+        "--disk".as_ref(),
+        signed.0.as_ref(),
+        "--tpm".as_ref(),
+        chip.0.as_ref(),
+    ];
+    for hardware in [&[][..], &["--windows".as_ref()]] {
+        let options = [&disk[..], &["--secure-boot".as_ref()], hardware].concat();
+        let mut guest = Guest::boot_uefi(&options);
+        let output = guest.wait_for("fini=");
+        println!("{output}");
+        assert!(output.contains("Secure boot enabled"));
+        assert!(!output.contains("journal=="), "aucune mesure du démarrage");
+        guest.wait_for_shutdown();
+    }
+    let mut guest = Guest::boot_uefi(&disk);
+    let output = guest.wait_for("fini=");
+    assert!(!output.contains("Secure boot enabled"));
+    guest.wait_for_shutdown();
+
+    let iso = iso();
+    let mut guest = Guest::boot_uefi(&[
+        "--secure-boot".as_ref(),
+        "--read-only-disk".as_ref(),
+        iso.as_ref(),
+    ]);
+    guest.wait_for("Access Denied");
+}
+
+/// Le matériel d'une VM Windows, sous Linux.
+#[test]
+#[ignore = "nécessite un hyperviseur actif et l'image Alpine"]
+fn a_paused_windows_machine_resumes_where_it_was() {
+    let disk = create_disk("pause-windows");
+    let state = TempDisk(disk.0.with_extension("pause"));
+    let clipboard = TempDisk(disk.0.with_extension("txt"));
+    std::fs::write(&clipboard.0, "texte").unwrap();
+    let mut shared = OsString::from("--clipboard=");
+    shared.push(&clipboard.0);
+    let iso = iso();
+    let options: [&OsStr; 15] = [
+        "--uefi".as_ref(),
+        "--windows".as_ref(),
+        "--display=1024x768".as_ref(),
+        "--cpus".as_ref(),
+        "4".as_ref(),
+        "--memory".as_ref(),
+        "1024".as_ref(),
+        "--disk".as_ref(),
+        disk.0.as_ref(),
+        "--read-only-disk".as_ref(),
+        iso.as_ref(),
+        "--nic=52:54:00:00:09:02,nat".as_ref(),
+        &shared,
+        "--state".as_ref(),
+        state.0.as_ref(),
+    ];
+    let mut guest = Guest::spawn(&options);
+    guest.wait_for("login: ");
+    guest.send("root\n");
+    guest.wait_for("~# ");
+    guest.check("dmesg -c >/dev/null; ip link set eth0 up && udhcpc -i eth0 -q");
+    guest.check("head -c 100000000 /dev/urandom > /tmp/a");
+    guest.check("(cat /dev/input/event* > /tmp/touches) & true");
+    for round in 0..3 {
+        guest.check(
+            "(dd if=/tmp/a of=/dev/sda bs=1M conv=fsync && touch /tmp/ecrit) 2>/dev/null & true",
+        );
+        std::thread::sleep(Duration::from_millis(100 * round));
+        guest = guest.pause_and_resume(&state.0);
+        guest.check("until [ -e /tmp/ecrit ]; do sleep 0.2; done; rm /tmp/ecrit");
+        guest.check("echo 3 > /proc/sys/vm/drop_caches; head -c 100000000 /dev/sda | cmp - /tmp/a");
+        guest.check("dd if=/dev/sr0 of=/dev/null bs=1M count=30 && ping -c 1 -W 5 10.0.2.2");
+        guest.check("wc -c < /tmp/touches > /tmp/avant");
+        guest.apply(&[
+            Input::Key(30, true),
+            Input::Key(30, false),
+            Input::Move(500, 700),
+        ]);
+        guest.check("sleep 1; [ $(wc -c < /tmp/touches) -gt $(cat /tmp/avant) ]");
+        guest.check("sleep 1; [ $(nproc) = 4 ]");
+    }
+    guest.check(QUIET_KERNEL);
+    guest.send("poweroff\n");
+    guest.wait_for_shutdown();
+}
+
+/// Le texte copié passe dans les deux sens, avec le programme des vrais bureaux.
+#[test]
+#[ignore = "nécessite un hyperviseur actif, l'image Alpine et Internet"]
+fn clipboard_is_shared_both_ways() {
+    let disk = install("presse-papiers");
+    let clipboard = TempDisk(disk.0.with_extension("txt"));
+    let long = "ligne é😀\n".repeat(100_000);
+    std::fs::write(&clipboard.0, "copié avant\n").unwrap();
+    let mut option = OsString::from("--clipboard=");
+    option.push(&clipboard.0);
+    let state = TempDisk(disk.0.with_extension("pause"));
+    let options: [&OsStr; 3] = [&option, "--state".as_ref(), state.0.as_ref()];
+    let mut guest = Guest::boot_installed_with(&disk.0, &options);
+    let mut check = |command: &str| {
+        guest.send(&format!("{command}; echo code-$((0 + $?))=\n"));
+        let output = guest.wait_for(INSTALLED_PROMPT);
+        assert!(output.contains("code-0="), "{output}");
+        output
+    };
+    check("apk add spice-vdagent dbus xvfb xclip && setup-devd udev");
+    // Sinon chargé au démarrage suivant.
+    check("modprobe uinput");
+    check("rc-service spice-vdagentd start && ls /dev/virtio-ports");
+    check("export DISPLAY=:0; (Xvfb :0 >/dev/null 2>&1 &); sleep 1");
+    check("until xclip -o -t TARGETS 2>&1 | grep available; do sleep 1; done");
+    check("spice-vdagent");
+    let paste = "timeout 20 xclip -selection clipboard -t UTF8_STRING -o";
+    // Sans accent : le shell les perd à la saisie.
+    let wait_for = |text| {
+        format!(
+            "n=0; until {paste} | grep '{text}' || [ $n = 20 ]; do sleep 1; n=$((n + 1)); done; [ $n != 20 ] || {{ grep spice /var/log/messages; false; }}"
+        )
+    };
+    check(&wait_for("avant"));
+
+    // Un nouveau texte sur l'hôte, long, remplace le premier.
+    std::fs::write(&clipboard.0, &long).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    check(&format!("{paste} > colle; ls -l colle"));
+    check("[ $(wc -c < colle) = 1300000 ] && [ $(sort -u colle | wc -l) = 1 ]");
+
+    // Copié dans la VM : court, long, puis court de nouveau.
+    let short = "de la VM : été\n";
+    check(r"printf 'de la VM : \303\251t\303\251\n' > court");
+    // Au-delà de 1 Mio, spice-vdagent refuse parfois le texte de xclip.
+    check("head -n 60000 colle > moyen");
+    let medium = "ligne é😀\n".repeat(60_000);
+    for (file, expected) in [("court", short), ("moyen", &medium), ("court", short)] {
+        check(&format!("sleep 1; xclip -selection clipboard -i {file}"));
+        let deadline = Instant::now() + TIMEOUT;
+        while std::fs::read_to_string(&clipboard.0).unwrap() != *expected {
+            assert!(Instant::now() < deadline, "{file} jamais reçu");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    // Le programme de la VM redémarre, comme à l'ouverture d'une session.
+    check("killall spice-vdagent; sleep 1");
+    std::fs::write(&clipboard.0, "après").unwrap();
+    check("spice-vdagent");
+    check(&wait_for("apr"));
+
+    // Une pause ne coupe pas l'échange, même si le texte change entre-temps.
+    std::fs::write(&clipboard.0, "vieux").unwrap();
+    check(&wait_for("vieux"));
+    let mut guest = guest.pause_and_resume(&state.0);
+    guest.check(&wait_for("vieux"));
+    std::fs::write(&clipboard.0, "repris").unwrap();
+    guest.check(&wait_for("repris"));
+    guest.check("printf retour > retour; sleep 1; xclip -selection clipboard -i retour");
+    let deadline = Instant::now() + TIMEOUT;
+    while std::fs::read_to_string(&clipboard.0).unwrap() != "retour" {
+        assert!(
+            Instant::now() < deadline,
+            "texte jamais reçu après la pause"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    guest.send("poweroff\n");
+    guest.wait_for_shutdown();
+}
+
+/// Le port série et le CD d'une VM Windows. Linux y tient le rôle du programme de
+/// ce CD, avec les mêmes messages.
+#[test]
+#[ignore = "nécessite un hyperviseur actif et l'image Alpine"]
+fn clipboard_reaches_a_windows_machine_over_a_serial_port() {
+    let name = format!("vmstudio-serie-{}.txt", std::process::id());
+    let clipboard = TempDisk(Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
+    let long = "x".repeat(1 << 20);
+    std::fs::write(&clipboard.0, &long).unwrap();
+    let mut option = OsString::from("--clipboard=");
+    option.push(&clipboard.0);
+    let mut guest = Guest::boot_uefi(&[
+        "--windows".as_ref(),
+        "--read-only-disk".as_ref(),
+        iso().as_ref(),
+        &option,
+    ]);
+    guest.wait_for("login: ");
+    guest.send("root\n");
+    guest.wait_for("~# ");
+    let mut check = |command: &str| {
+        guest.send(&format!("{command}; echo code-$?=\n"));
+        let output = guest.wait_for("code-0=");
+        guest.wait_for("# ");
+        output
+    };
+    // Le CD vient après celui d'Alpine.
+    check("mount -r /dev/sr1 /mnt && ls -l /mnt && head -c 2 /mnt/kernos.exe | grep MZ");
+    check("grep open=KERNOS.EXE /mnt/autorun.inf && blkid /dev/sr1 | grep KERNOS");
+
+    // Destinataire et longueur, puis version, type, champ libre et longueur.
+    let message = |kind: u8, len: u32| {
+        let words = [1, len + 20, 1, kind.into(), 0, 0, len];
+        let bytes = words.into_iter().flat_map(u32::to_le_bytes);
+        bytes
+            .map(|byte| format!("\\{byte:03o}"))
+            .collect::<String>()
+    };
+    // Alpine y a ouvert une invite de connexion.
+    check("sed -i /ttyS1/d /etc/inittab && kill -HUP 1 && sleep 1; ! fuser -k /dev/ttyS1");
+    check("stty -F /dev/ttyS1 115200 raw -echo crtscts && exec 3<>/dev/ttyS1");
+    // Rien avant que la VM ait parlé.
+    check("timeout 1 cat <&3 >rien; [ ! -s rien ]");
+    let ready = format!("{}\\001\\000\\000\\000\\040\\000\\000\\000", message(6, 8));
+    check(&format!(
+        "printf '{ready}' >&3; timeout 1 cat <&3 >offre; [ $(wc -c <offre) = 68 ]"
+    ));
+    // Un message, coupé en morceaux de 2 Kio.
+    let total = long.len() + 24 + (long.len() + 24).div_ceil(2048) * 8;
+    let ask = format!("{}\\001\\000\\000\\000", message(8, 4));
+    let started = Instant::now();
+    check(&format!(
+        "printf '{ask}' >&3; head -c {total} <&3 | tr -cd x | wc -c | grep 1048576"
+    ));
+    println!("1 Mio vers la VM en {:?}", started.elapsed());
+
+    let started = Instant::now();
+    let give = format!("{}\\001\\000\\000\\000", message(4, 500_004));
+    check(&format!(
+        "(printf '{give}'; tr '\\0' y </dev/zero | head -c 500000) >&3"
+    ));
+    let deadline = Instant::now() + TIMEOUT;
+    while std::fs::read_to_string(&clipboard.0).unwrap() != "y".repeat(500_000) {
+        assert!(Instant::now() < deadline, "texte de la VM jamais reçu");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("500 ko depuis la VM en {:?}", started.elapsed());
+}
+
 /// Le matériel et le partage d'une VM Windows, avec le client SMB de Linux.
 #[test]
-#[ignore = "nécessite un hyperviseur actif, l'image Alpine et le firmware"]
+#[ignore = "nécessite un hyperviseur actif et l'image Alpine"]
 fn shared_folder_is_served_over_the_network() {
     let folder = TempFolder::new("smb");
     let big: Vec<u8> = (0..20_000_000_u32).map(|i| (i / 3) as u8).collect();
@@ -560,7 +1078,7 @@ fn shared_folder_is_served_over_the_network() {
 }
 
 #[test]
-#[ignore = "nécessite un hyperviseur actif, l'image Alpine, le firmware et Internet"]
+#[ignore = "nécessite un hyperviseur actif, l'image Alpine et Internet"]
 fn uefi_installs_from_the_iso_then_boots_the_disk() {
     const LIVE_PROMPT: &str = "localhost:~# ";
     let disk = create_disk("uefi");

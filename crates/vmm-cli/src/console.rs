@@ -10,8 +10,7 @@ const ESCAPE: u8 = 0x1D;
 const CTRL_Z: u8 = 0x1A;
 
 /// Envoie la saisie à l'invité depuis un thread, jusqu'à la fin du programme.
-/// Avec `stop_at_end`, la fin de la saisie arrête la VM.
-pub fn forward_input(control: MachineControl, stop_at_end: bool) -> io::Result<()> {
+pub fn forward_input(control: MachineControl) -> io::Result<()> {
     thread::Builder::new()
         .name("console".into())
         .spawn(move || {
@@ -23,13 +22,7 @@ pub fn forward_input(control: MachineControl, stop_at_end: bool) -> io::Result<(
                     // Sous Windows, la bibliothèque standard traduit Ctrl+Z en
                     // fin de fichier ; l'invité doit pourtant le recevoir.
                     Ok(0) if interactive => control.send_serial(&[CTRL_Z]),
-                    Ok(0) | Err(_) if !stop_at_end => return,
-                    Ok(0) | Err(_) => {
-                        if let Err(e) = control.stop() {
-                            eprintln!("arrêt impossible : {e}");
-                        }
-                        return;
-                    }
+                    Ok(0) | Err(_) => return,
                     Ok(n) if interactive && buffer[..n].contains(&ESCAPE) => {
                         if let Err(e) = control.stop() {
                             eprintln!("arrêt impossible : {e}");

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use softbuffer::Surface;
+use vmm_core::screen::Image;
 use vmm_core::{Display, Pointer, PointerButton, RunningMachine};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -19,20 +20,30 @@ use winit::window::{Window, WindowId};
 
 pub use self::keys::from_scancode as linux_key;
 use self::scale::Viewport;
+use crate::Resizer;
 
 /// Intervalle entre deux lectures de l'écran, soit environ 60 images par seconde.
 const REFRESH: Duration = Duration::from_millis(16);
 
+/// Temps sans changement avant que la VM ne prenne la taille de la fenêtre.
+const SETTLED: Duration = Duration::from_millis(250);
+
 /// Affiche la VM jusqu'à ce qu'elle s'arrête. Fermer la fenêtre l'arrête de
 /// force, après confirmation. À appeler depuis le thread principal.
-pub fn show(running: &RunningMachine, display: Display) -> anyhow::Result<()> {
+pub(crate) fn show(
+    running: &RunningMachine,
+    display: Display,
+    resizer: Option<Resizer>,
+) -> anyhow::Result<()> {
     let event_loop = EventLoop::new().context("création de la fenêtre impossible")?;
     let mut screen = Screen {
         running,
         display,
         output: None,
-        image: Vec::new(),
-        next_image: Vec::new(),
+        resizer,
+        new_size: None,
+        image: Image::default(),
+        next_image: Image::default(),
         pressed: HashSet::new(),
         scrolled: (0.0, 0.0),
         next_refresh: Instant::now(),
@@ -51,9 +62,12 @@ struct Screen<'a> {
     running: &'a RunningMachine,
     display: Display,
     output: Option<Output>,
+    resizer: Option<Resizer>,
+    /// Taille de la fenêtre que la VM n'a pas encore, et depuis quand.
+    new_size: Option<(PhysicalSize<u32>, Instant)>,
     /// Image affichée, et tampon où lire la suivante.
-    image: Vec<u8>,
-    next_image: Vec<u8>,
+    image: Image,
+    next_image: Image,
     /// Touches et boutons enfoncés dans la VM.
     pressed: HashSet<Pressed>,
     /// Fractions de cran de molette pas encore envoyées.
@@ -105,11 +119,17 @@ impl Screen<'_> {
     }
 
     fn viewport(&self, window: PhysicalSize<u32>) -> Viewport {
-        let framebuffer = &self.display.framebuffer;
-        Viewport::fit(
-            (framebuffer.width, framebuffer.height),
-            (window.width, window.height),
-        )
+        // Pas encore d'image : une forme quelconque, dont rien ne sera dessiné.
+        let source = (self.image.width.max(1), self.image.height.max(1));
+        Viewport::fit(source, (window.width, window.height))
+    }
+
+    /// Donne à la VM la taille de la fenêtre, une fois celle-ci choisie.
+    fn follow_window(&mut self) {
+        let settled = self.new_size.take_if(|(_, at)| at.elapsed() > SETTLED);
+        if let (Some((size, _)), Some(resizer)) = (settled, &self.resizer) {
+            resizer.resize(size.width, size.height);
+        }
     }
 
     fn draw(&mut self) -> anyhow::Result<()> {
@@ -127,7 +147,7 @@ impl Screen<'_> {
         let error = |e: softbuffer::SoftBufferError| anyhow!("affichage impossible : {e}");
         output.surface.resize(width, height).map_err(error)?;
         let mut target = output.surface.buffer_mut().map_err(error)?;
-        viewport.draw(&self.image, &mut target);
+        viewport.draw(&self.image.pixels, &mut target);
         target.present().map_err(error)
     }
 
@@ -257,6 +277,7 @@ impl ApplicationHandler for Screen<'_> {
         let now = Instant::now();
         if now >= self.next_refresh {
             self.next_refresh = now + REFRESH;
+            self.follow_window();
             let changed = self.refresh();
             if let Some(output) = self.output.as_ref().filter(|_| changed) {
                 output.window.request_redraw();
@@ -272,7 +293,11 @@ impl ApplicationHandler for Screen<'_> {
                     self.fail(event_loop, error);
                 }
             }
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(size) => {
+                // Une fenêtre réduite n'a pas de taille.
+                if size.width > 0 && size.height > 0 {
+                    self.new_size = Some((size, Instant::now()));
+                }
                 if let Some(output) = &self.output {
                     output.window.request_redraw();
                 }

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use vmm_devices::BusDevice;
+use vmm_devices::state::{self, Archive, Stored};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BusError {
@@ -21,6 +22,16 @@ struct Entry {
 #[derive(Default)]
 pub struct Bus {
     entries: BTreeMap<u64, Entry>,
+}
+
+impl Stored for Bus {
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        for (base, entry) in &mut self.entries {
+            state.same(base)?;
+            entry.device.get_mut().unwrap().store(state)?;
+        }
+        Ok(())
+    }
 }
 
 impl Bus {

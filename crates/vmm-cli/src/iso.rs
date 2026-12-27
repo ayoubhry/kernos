@@ -1,5 +1,5 @@
-//! Lecture d'un fichier dans une image ISO 9660, avec les noms « Rock Ridge » des
-//! distributions Linux.
+//! Images ISO 9660 : lecture d'un fichier, avec les noms « Rock Ridge » des
+//! distributions Linux, et fabrication d'un petit CD.
 
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
@@ -29,6 +29,92 @@ pub fn read_file(iso: &Path, path: &str) -> io::Result<Vec<u8>> {
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("{path} n'y est pas")))?;
     }
     read_extent(&mut iso, found)
+}
+
+/// Fabrique un CD nommé `label`, avec ces fichiers à la racine. Les noms, au format
+/// `NOM.EXT` de MS-DOS, doivent être dans l'ordre alphabétique.
+pub fn build(label: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+    const LITTLE_PATHS: u32 = VOLUME_DESCRIPTOR + 2;
+    const BIG_PATHS: u32 = LITTLE_PATHS + 1;
+    const ROOT: u32 = BIG_PATHS + 1;
+    const FOLDER: u8 = 2;
+    // Dossier racine, noté 0, et seul dossier du CD.
+    const PATHS_LEN: u32 = 10;
+
+    let root = |name: &[u8]| new_record(name, (ROOT, SECTOR), FOLDER);
+    let mut folder = [root(&[0]), root(&[1])].concat();
+    let mut content = Vec::new();
+    for (name, data) in files {
+        let sector = ROOT + 1 + (content.len() / SECTOR) as u32;
+        folder.extend(new_record(
+            format!("{name};1").as_bytes(),
+            (sector, data.len()),
+            0,
+        ));
+        content.extend(*data);
+        content.resize(content.len().next_multiple_of(SECTOR), 0);
+    }
+    assert!(folder.len() <= SECTOR, "trop de fichiers");
+    let sectors = ROOT + 1 + (content.len() / SECTOR) as u32;
+
+    let mut volume = vec![0; SECTOR];
+    let mut put = |at: usize, bytes: &[u8]| volume[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, b"\x01CD001\x01");
+    put(8, &[b' '; 64]); // système et nom du volume
+    put(40, label.as_bytes());
+    put(80, &both_endian(sectors));
+    put(120, &[1, 0, 0, 1, 1, 0, 0, 1]); // un seul CD, le premier
+    put(128, &[0, 8, 8, 0]); // taille d'un secteur
+    put(132, &both_endian(PATHS_LEN));
+    put(140, &LITTLE_PATHS.to_le_bytes());
+    put(148, &BIG_PATHS.to_be_bytes());
+    put(ROOT_RECORD, &root(&[0]));
+    put(190, &[b' '; 623]); // auteurs
+    for date in 0..4 {
+        put(813 + date * 17, &[b'0'; 16]); // inconnue
+    }
+    put(881, &[1]);
+
+    let mut image = vec![0; VOLUME_DESCRIPTOR as usize * SECTOR];
+    let paths = |sector: u32, parent: [u8; 2]| {
+        let sector = match parent {
+            [1, 0] => sector.to_le_bytes(),
+            _ => sector.to_be_bytes(),
+        };
+        [&[1, 0], sector.as_slice(), &parent, &[0, 0]].concat()
+    };
+    for part in [
+        volume,
+        b"\xFFCD001\x01".to_vec(),
+        paths(ROOT, [1, 0]),
+        paths(ROOT, [0, 1]),
+        folder,
+        content,
+    ] {
+        image.extend(part);
+        image.resize(image.len().next_multiple_of(SECTOR), 0);
+    }
+    image
+}
+
+/// Entrée d'un dossier, datée du 1er janvier 2026.
+fn new_record(name: &[u8], (sector, len): Extent, flags: u8) -> Vec<u8> {
+    let mut record = vec![0, 0];
+    record.extend(both_endian(sector));
+    record.extend(both_endian(len as u32));
+    record.extend([126, 1, 1, 0, 0, 0, 0, flags, 0, 0, 1, 0, 0, 1]);
+    record.push(name.len() as u8);
+    record.extend(name);
+    record.resize(record.len().next_multiple_of(2), 0);
+    record[0] = record.len() as u8;
+    record
+}
+
+fn both_endian(value: u32) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&value.to_le_bytes());
+    bytes[4..].copy_from_slice(&value.to_be_bytes());
+    bytes
 }
 
 fn invalid(message: &'static str) -> io::Error {

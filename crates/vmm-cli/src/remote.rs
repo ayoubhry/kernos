@@ -1,15 +1,17 @@
 //! VM pilotée par un autre programme (`boot --supervised`).
 //!
-//! Il reçoit les [`Event`] sur la sortie d'erreur, une ligne chacun. Avec
-//! `--display`, il lit l'image directement dans la mémoire du processus de la VM
-//! et envoie clavier, souris et port série sur l'entrée standard ([`Input`]).
+//! Il reçoit les [`Event`] sur la sortie d'erreur, une ligne chacun, et envoie
+//! ses demandes sur l'entrée standard ([`Input`]). Avec `--display`, il lit
+//! l'image directement dans la mémoire du processus de la VM.
 
 use std::fmt;
 use std::io::{self, Read};
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use vmm_core::{Display, MachineControl, PointerButton, Usage};
+use crate::Resizer;
+use vmm_core::{Display, Keyboard, MachineControl, Pointer, PointerButton, Usage};
 
 /// Distingue un événement d'un message destiné à l'utilisateur.
 const EVENT_MARK: char = '\u{2}';
@@ -29,6 +31,10 @@ pub enum Input {
     Button(PointerButton, bool),
     /// Crans vers la droite, puis vers le haut.
     Scroll(i32, i32),
+    /// Taille voulue pour l'écran, en pixels.
+    Resize(u32, u32),
+    /// Met la VM en pause dans le fichier donné par `--state`.
+    Pause,
 }
 
 impl Input {
@@ -41,6 +47,8 @@ impl Input {
             Self::Move(x, y) => (2, x, y),
             Self::Button(button, pressed) => (3, button as i32, pressed.into()),
             Self::Scroll(x, y) => (4, x, y),
+            Self::Resize(width, height) => (5, width.cast_signed(), height.cast_signed()),
+            Self::Pause => (6, 0, 0),
         };
         let mut bytes = [kind; Self::LEN];
         bytes[1..5].copy_from_slice(&a.to_le_bytes());
@@ -66,6 +74,8 @@ impl Input {
                 Self::Button(button, b != 0)
             }
             4 => Self::Scroll(a, b),
+            5 => Self::Resize(a.cast_unsigned(), b.cast_unsigned()),
+            6 => Self::Pause,
             _ => return None,
         })
     }
@@ -73,16 +83,23 @@ impl Input {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
-    /// L'image, 4 octets par pixel (bleu, vert, rouge, ignoré), est à cette
-    /// adresse du processus de la VM jusqu'à ce qu'il se termine.
+    /// L'écran est à ces adresses du processus de la VM jusqu'à ce qu'il se
+    /// termine ; [`vmm_core::screen::read`] sait le lire.
     Screen {
+        /// Image du démarrage, et sa taille.
         address: usize,
         width: u32,
         height: u32,
+        /// Image d'un système qui pilote la carte.
+        live: usize,
+        /// La VM accepte [`Input::Resize`].
+        resizable: bool,
     },
     /// Le système de la VM écoute, ou non, le clavier et la souris. Tant qu'il
     /// ne le fait pas, seul le port série reçoit les touches.
     InputReady(bool),
+    /// La place manque sur le disque pour une pause : la VM continue.
+    PauseRefused,
     /// Ce que la VM a consommé depuis son démarrage.
     Usage {
         /// Instant de la mesure, depuis le démarrage.
@@ -100,8 +117,14 @@ impl fmt::Display for Event {
                 address,
                 width,
                 height,
-            } => write!(f, "{EVENT_MARK}screen {address} {width} {height}"),
+                live,
+                resizable,
+            } => write!(
+                f,
+                "{EVENT_MARK}screen {address} {width} {height} {live} {resizable}"
+            ),
             Self::InputReady(ready) => write!(f, "{EVENT_MARK}input {ready}"),
+            Self::PauseRefused => write!(f, "{EVENT_MARK}refused"),
             Self::Usage { at, total, memory } => write!(
                 f,
                 "{EVENT_MARK}usage {} {} {memory} {} {} {} {}",
@@ -125,8 +148,11 @@ impl Event {
                 address: words.next()?.parse().ok()?,
                 width: words.next()?.parse().ok()?,
                 height: words.next()?.parse().ok()?,
+                live: words.next()?.parse().ok()?,
+                resizable: words.next()?.parse().ok()?,
             }),
             "input" => Some(Self::InputReady(words.next()?.parse().ok()?)),
+            "refused" => Some(Self::PauseRefused),
             "usage" => {
                 let mut number = || words.next()?.parse().ok();
                 let at = Duration::from_micros(number()?);
@@ -187,13 +213,63 @@ fn resident_memory() -> u64 {
     0
 }
 
-/// Annonce l'écran et applique les entrées reçues, depuis des threads qui
+/// Annonce l'écran et applique les demandes reçues, depuis des threads qui
 /// durent jusqu'à la fin du programme. La fin de l'entrée arrête la VM.
-pub(crate) fn serve(control: MachineControl, display: Display) -> io::Result<()> {
+pub(crate) fn serve(
+    control: MachineControl,
+    display: Option<Display>,
+    resizer: Option<Resizer>,
+    state: Option<PathBuf>,
+) -> io::Result<()> {
+    let devices = match display {
+        Some(display) => Some(announce(display, resizer.is_some())?),
+        None => None,
+    };
+    let commands = control.clone();
+    let apply = move |input| match (input, &devices) {
+        (Input::Serial(byte), _) => commands.send_serial(&[byte]),
+        (Input::Pause, _) => {
+            let paused = state
+                .iter()
+                .try_for_each(|path| commands.pause(path.clone()));
+            if let Err(e) = paused {
+                eprintln!("{e}");
+                eprintln!("{}", Event::PauseRefused);
+            }
+        }
+        (Input::Resize(width, height), _) => {
+            if let Some(resizer) = &resizer {
+                resizer.resize(width, height);
+            }
+        }
+        (Input::Key(code, pressed), Some((keyboard, _))) => keyboard.send(code, pressed),
+        (Input::Move(x, y), Some((_, pointer))) => pointer.move_to(x, y),
+        (Input::Button(button, pressed), Some((_, pointer))) => pointer.button(button, pressed),
+        (Input::Scroll(x, y), Some((_, pointer))) => pointer.scroll(x, y),
+        (_, None) => {}
+    };
+    thread::Builder::new()
+        .name("entrees".into())
+        .spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut message = [0; Input::LEN];
+            while stdin.read_exact(&mut message).is_ok() {
+                Input::decode(&message).into_iter().for_each(&apply);
+            }
+            if let Err(e) = control.stop() {
+                eprintln!("arrêt impossible : {e}");
+            }
+        })?;
+    Ok(())
+}
+
+/// Annonce l'écran, puis dit quand l'invité écoute son clavier et sa souris.
+fn announce(display: Display, resizable: bool) -> io::Result<(Keyboard, Pointer)> {
     let Display {
         framebuffer,
         keyboard,
         pointer,
+        size: _,
     } = display;
     eprintln!(
         "{}",
@@ -201,6 +277,8 @@ pub(crate) fn serve(control: MachineControl, display: Display) -> io::Result<()>
             address: framebuffer.host_address(),
             width: framebuffer.width,
             height: framebuffer.height,
+            live: framebuffer.live_address(),
+            resizable,
         }
     );
     let listeners = (keyboard.clone(), pointer.clone());
@@ -219,26 +297,7 @@ pub(crate) fn serve(control: MachineControl, display: Display) -> io::Result<()>
                 thread::sleep(READY_POLL);
             }
         })?;
-    thread::Builder::new()
-        .name("entrees".into())
-        .spawn(move || {
-            let mut stdin = io::stdin().lock();
-            let mut message = [0; Input::LEN];
-            while stdin.read_exact(&mut message).is_ok() {
-                match Input::decode(&message) {
-                    Some(Input::Serial(byte)) => control.send_serial(&[byte]),
-                    Some(Input::Key(code, pressed)) => keyboard.send(code, pressed),
-                    Some(Input::Move(x, y)) => pointer.move_to(x, y),
-                    Some(Input::Button(button, pressed)) => pointer.button(button, pressed),
-                    Some(Input::Scroll(x, y)) => pointer.scroll(x, y),
-                    None => {}
-                }
-            }
-            if let Err(e) = control.stop() {
-                eprintln!("arrêt impossible : {e}");
-            }
-        })?;
-    Ok(())
+    Ok((keyboard, pointer))
 }
 
 #[cfg(test)]
@@ -253,6 +312,8 @@ mod tests {
             Input::Move(0, 0x7FFF),
             Input::Button(PointerButton::Middle, false),
             Input::Scroll(-1, 3),
+            Input::Resize(1920, u32::MAX),
+            Input::Pause,
         ] {
             assert_eq!(Input::decode(&input.encode()), Some(input));
         }
@@ -267,8 +328,11 @@ mod tests {
                 address: 0x7FF0_1234_5000,
                 width: 1280,
                 height: 720,
+                live: 4096,
+                resizable: true,
             },
             Event::InputReady(true),
+            Event::PauseRefused,
             Event::Usage {
                 at: Duration::from_millis(2500),
                 total: Usage {
@@ -284,7 +348,7 @@ mod tests {
             assert_eq!(Event::parse(&event.to_string()), Some(event));
         }
         assert_eq!(Event::parse("screen 1 2 3"), None);
-        assert_eq!(Event::parse("\u{2}screen 1 2"), None);
+        assert_eq!(Event::parse("\u{2}screen 1 2 3 4"), None);
         assert_eq!(Event::parse("\u{2}usage 1 2 3 4 5 6"), None);
     }
 }
