@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<!-- Source de « Manuel Kernos.pdf ». Pour refaire le PDF, avec Edge ou Chrome, depuis ce dossier :
+     msedge --headless --no-pdf-header-footer --generate-pdf-document-outline --print-to-pdf="<dossier>\Manuel Kernos.pdf" "file:///<dossier>/manuel.html" -->
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Manuel d’utilisation de Kernos 0.6.0</title>
+<style>
+@page{size:210mm 297mm;margin:0}
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--blue:#2868df;--deep:#1c50b8;--ink:#111827;--muted:#6b7280;--line:#dfe3ea}
+body{font:14px/1.5 "Segoe UI",sans-serif;color:var(--ink);background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.page{position:relative;width:210mm;height:297mm;padding:90px 68px 78px;overflow:hidden;break-after:page}
+.page:last-child{break-after:auto}
+.head{position:absolute;left:68px;right:68px;top:30px;height:34px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;font-weight:600;font-size:13px}
+.head img{width:20px}.head span:last-child{margin-left:auto;font-weight:400;color:var(--muted)}
+.foot{position:absolute;left:68px;right:68px;bottom:30px;height:34px;border-top:1px solid var(--line);display:flex;align-items:flex-end;justify-content:space-between;font-size:11px;color:var(--muted)}
+.foot b{background:var(--ink);color:#fff;border-radius:5px;min-width:31px;text-align:center;padding:2px 8px;font-size:12px}
+.tab{position:absolute;right:0;width:33px;height:54px;border-radius:7px 0 0 7px;background:var(--blue);color:#fff;font-weight:700;font-size:10.5px;display:flex;align-items:center;justify-content:center}
+h1{display:flex;align-items:center;gap:15px;font-size:25px;line-height:1.2;font-weight:700;border-bottom:2.5px solid var(--blue);padding-bottom:11px;margin:0 0 15px}
+h1 i{flex:none;width:47px;height:47px;border-radius:10px;background:var(--blue);color:#fff;font-style:normal;display:flex;align-items:center;justify-content:center;font-size:24px}
+*+h1{margin-top:26px}.head+h1{margin-top:0}
+h2{font-size:17px;line-height:1.3;color:var(--deep);margin:17px 0 7px;font-weight:700}
+h1+h2{margin-top:0}
+p{margin:0 0 8px}.lead{font-size:15.5px}.small{color:var(--muted);font-size:13px;margin-top:9px}
+a{color:var(--deep);text-decoration:none}
+ol,ul{list-style:none;margin:0 0 9px}
+ol{counter-reset:n}ol>li{counter-increment:n;position:relative;padding:1px 0 0 38px;margin-bottom:9px;min-height:25px}
+ol>li:before{content:counter(n);position:absolute;left:0;top:0;width:25px;height:25px;border-radius:50%;background:var(--ink);color:#fff;font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center}
+ul>li{position:relative;padding-left:19px;margin-bottom:4px}ul>li:before{content:"";position:absolute;left:5px;top:8px;width:5px;height:5px;border-radius:50%;background:var(--blue)}
+ol ul{margin:4px 0 0}
+.btn{background:#e6eefc;border:1px solid #b4cbf5;border-radius:5px;color:#173f96;font-weight:600;padding:0 6px;white-space:nowrap}
+kbd{font:12px "Segoe UI";border:1px solid #9aa3b2;border-bottom-width:2.5px;border-radius:4px;padding:0 5px;background:#fff}
+code{font:12.5px "Cascadia Mono",Consolas,monospace;background:#eff1f5;border-radius:4px;padding:1px 4px}
+pre{font:12.5px/1.6 "Cascadia Mono",Consolas,monospace;background:var(--ink);color:#fff;border-radius:7px;padding:9px 14px;margin:6px 0 9px}
+table{width:100%;border-collapse:collapse;margin:0 0 11px;font-size:13.5px}
+th{background:var(--ink);color:#fff;text-align:left;padding:6px 11px;font-weight:600}
+td{padding:5.5px 11px;border-bottom:1px solid var(--line);vertical-align:top}td:first-child{font-weight:600;width:33%}
+tr:nth-child(odd) td{background:#f6f7f9}
+.ic{width:20px;height:20px;border-radius:4px;background:var(--blue);padding:3px;vertical-align:-5px;margin-right:8px}
+.box{position:relative;border-left:4px solid;border-radius:7px;padding:10px 15px 10px 48px;margin:11px 0}
+.box:before{position:absolute;left:15px;top:10px;width:21px;height:21px;border-radius:50%;color:#fff;font-weight:700;font-size:13px;display:flex;align-items:center;justify-content:center}
+.ok{background:#e7f4ed;border-color:#238558}.ok:before{content:"✓";background:#238558}
+.info{background:#e9f0fd;border-color:var(--blue)}.info:before{content:"i";background:var(--blue)}
+.warn{background:#fff4de;border-color:#d98806}.warn:before{content:"!";background:#d98806}
+.stop{background:#fbeaea;border-color:#c22f2f}.stop:before{content:"!";background:#c22f2f}
+.shot{display:block;position:relative;margin:0 auto 5px}.shot img{width:100%;display:block;border:1px solid #cfd6e2;border-radius:8px}
+.cap{text-align:center;color:var(--muted);font-size:12px;margin-bottom:10px}
+.dot{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:#ec5427;color:#fff;font-weight:700;font-size:11.5px;line-height:1;vertical-align:1px}
+.shot .dot{position:absolute;transform:translate(-50%,-50%)}
+.cards{display:flex;gap:11px;margin-bottom:6px}.cards div{flex:1;background:#f4f5f8;border-top:2.5px solid var(--blue);padding:10px 11px;font-size:13px}.cards b{display:block;font-size:14px}
+.flow{display:flex;align-items:center;gap:13px;text-align:center;margin:14px 0}.flow div{flex:1;border:1.5px solid var(--blue);border-radius:9px;padding:13px 6px}.flow span{color:var(--blue);font-size:22px}
+.sys{display:flex;gap:10px;margin:10px 0 12px}.sys div{flex:1;text-align:center;font-size:12px}.sys img{display:block;width:46px;height:46px;margin:0 auto 5px;border:1px solid var(--line);border-radius:9px;padding:6px}.sys img.full{padding:0;border:0}
+.q{border-left:3px solid #d98806;padding-left:13px;margin-bottom:12px;font-size:13.5px}.q h3{font-size:14px;margin-bottom:1px}.q>*:last-child{margin-bottom:0}.q ol>li{margin-bottom:6px}.q pre{margin:5px 0 3px}
+.toc a{display:flex;align-items:center;gap:12px;color:var(--ink);height:32px;font-size:14.5px}.toc i{width:26px;height:25px;border-radius:5px;background:var(--blue);color:#fff;font-style:normal;font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center}.toc u{flex:1;border-bottom:1px dotted #8b93a1;text-decoration:none;height:8px}
+.dark{background:#0a0f1a;color:#fff}
+.fast{background:var(--ink);color:#fff;border-radius:8px;padding:13px 22px;margin:16px 0 14px}.fast b{color:#8fb5ff}
+.cover .brand{position:absolute;left:76px;top:74px;display:flex;align-items:center;gap:16px;font-size:34px;font-weight:700}.cover .brand img{width:66px}
+.cover .big{position:absolute;right:-150px;top:500px;width:610px;opacity:.2}
+.cover .t{position:absolute;left:76px;top:368px;font-size:62px;line-height:1.14;font-weight:700;letter-spacing:-.01em}
+.cover .s{position:absolute;left:76px;top:544px;width:530px;font-size:20px;line-height:1.45;color:#b5bdcc}
+.cover .v{position:absolute;left:76px;top:624px;background:var(--blue);border-radius:6px;padding:5px 18px;font-weight:700}
+.cover .b{position:absolute;left:76px;right:76px;bottom:40px;display:flex;justify-content:space-between;color:#98a2b5;font-size:13px}
+.back{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}.back img{width:150px}.back strong{font-size:38px;margin:14px 0 20px}.back a{color:#8fb5ff;margin-top:20px;font-size:15px}.back small{position:absolute;bottom:56px;color:#98a2b5;font-size:12px}
+</style>
+</head>
+<body>
+
+<section class="page dark cover">
+<img class="big" src="../docs/img/logo.svg" alt="">
+<div class="brand"><img src="../docs/img/logo.svg" alt="">Kernos</div>
+<div class="t">Manuel<br>d’utilisation</div>
+<div class="s">Vos machines virtuelles sous Windows, expliquées pas à pas, sans connaissances particulières.</div>
+<div class="v">Version 0.6.0</div>
+<div class="b"><span>Windows 10 / 11 · 64 bits</span><span>github.com/ayoubhry/kernos</span></div>
+</section>
+
+<section class="page" style="padding-top:66px" data-plain>
+<div style="font-size:38px;font-weight:700;line-height:1.3;margin-bottom:18px">Sommaire</div>
+<nav class="toc"></nav>
+<div class="fast"><b>Pressé ?</b> Lisez les parties 1 à 3 : vous aurez une machine qui tourne.</div>
+<h2>Repères de lecture</h2>
+<p><span class="btn">Nouvelle</span> bouton sur lequel cliquer &ensp; <kbd>Alt</kbd> touche du clavier &ensp; <code>root</code> texte à taper</p>
+<div class="box ok" style="margin:6px 0"><b>Conseil</b> ou résultat attendu.</div>
+<div class="box info" style="margin:6px 0"><b>Note</b> : information utile.</div>
+<div class="box warn" style="margin:6px 0"><b>Attention</b>, à lire avant d’agir.</div>
+<div class="box stop" style="margin:6px 0"><b>Important</b> : risque de perdre des données.</div>
+</section>
+
+<section class="page">
+<h1>Comprendre en une minute</h1>
+<p class="lead">Kernos crée des <b>machines virtuelles</b> : des ordinateurs simulés, qui s’ouvrent dans une fenêtre de votre PC. Chacune a son propre système, son propre disque et sa propre mémoire. Dans Kernos, on les appelle aussi des <b>VM</b>.</p>
+<p>Ce que vous faites dans une machine ne change pas votre PC, sauf dans un dossier que vous avez vous-même partagé avec elle.</p>
+<p>Pour installer un système, il faut en général son <b>image ISO</b> : un gros fichier qui remplace le DVD d’installation. On la télécharge sur le site officiel du système. Kernos ne fournit ni les systèmes, ni leurs licences.</p>
+<h1>Installer Kernos</h1>
+<h2>Il vous faut</h2>
+<div class="cards">
+<div><b>Un PC Windows</b>Windows 10 ou 11, en 64 bits. Testé sous Windows 11 avec un processeur Intel ; les autres devraient convenir, sans garantie.</div>
+<div><b>De la mémoire libre</b>8 Go en tout suffisent pour un petit Linux ; 16 Go sont conseillés pour faire tourner Windows dans une machine.</div>
+<div><b>De la place sur le disque</b>De moins de 1 Go pour Alpine Linux à plusieurs dizaines de Go pour Windows.</div>
+</div>
+<h2>Les étapes</h2>
+<ol>
+<li>Téléchargez <code>Kernos-0.6.0.msi</code> depuis la <a href="https://github.com/ayoubhry/kernos/releases/latest">dernière version</a>, puis ouvrez-le.</li>
+<li>Si Windows affiche « <b>Windows a protégé votre ordinateur</b> », cliquez sur <em>Informations complémentaires</em>, puis <em>Exécuter quand même</em>. C’est attendu : Kernos n’a pas encore de signature numérique, qui est payante.</li>
+<li>Suivez les étapes. Si l’installateur propose d’activer la <b>plateforme de l’hyperviseur Windows</b>, acceptez : c’est la partie de Windows qui fait tourner les machines.</li>
+<li>Redémarrez le PC si l’installateur vient de l’activer.</li>
+<li>Lancez <b>Kernos</b> depuis le menu Démarrer.</li>
+</ol>
+<div class="box ok"><b>Tout est prêt ?</b> En bas à gauche de la fenêtre, une pastille verte et « Hyperviseur Windows actif » l’indiquent. Sinon, voyez <a href="#c16">En cas de problème</a>.</div>
+</section>
+
+<section class="page">
+<h1>Créer sa première machine</h1>
+<h2>Le plus simple : Alpine Linux</h2>
+<p>Idéal pour un premier essai : Kernos s’occupe de tout.</p>
+<ol>
+<li>Cliquez sur <span class="btn">Nouvelle</span>.</li>
+<li>Choisissez <b>Alpine Linux, installé automatiquement</b>.</li>
+<li>Cliquez sur <span class="btn">Créer et installer</span>. Kernos télécharge le système (68 Mo) et l’installe.</li>
+<li>Quand la machine demande <code>login</code>, tapez <code>root</code>, puis <kbd>Entrée</kbd>. Il n’y a pas de mot de passe.</li>
+</ol>
+<div class="box info"><b>Bon à savoir.</b> Alpine s’utilise au clavier, sans bureau ni souris. Pour l’éteindre, tapez <code>poweroff</code>.</div>
+<h2>Un système avec un bureau</h2>
+<ol>
+<li>Téléchargez l’image ISO du système sur son site officiel, par exemple <a href="https://www.debian.org/distrib/">Debian</a>. Prenez la version <b>64 bits</b> (« amd64 » ou « x86_64 »).</li>
+<li>Cliquez sur <span class="btn">Nouvelle</span>, puis <b>Un autre système, depuis une image ISO</b>, et choisissez le fichier.</li>
+<li>Gardez les réglages proposés, ou changez-les. Pour un Linux avec un bureau, prévoyez au moins 2 Gio de mémoire et 20 Gio de disque.</li>
+<li>Cliquez sur <span class="btn">Créer et démarrer</span>, puis suivez l’installation comme sur un vrai PC.</li>
+<li>À la fin, si le système demande à redémarrer, cliquez sur <span class="btn">Éjecter l’ISO et redémarrer</span>.</li>
+</ol>
+<div class="box info"><b>Note.</b> La taille du disque est un maximum. Le fichier ne prend sur votre PC que la place réellement utilisée.</div>
+<div class="box ok"><b>Un bureau plus rapide.</b> Sous Linux, vous pouvez ensuite activer l’<a href="#a3d">accélération 3D</a>.</div>
+</section>
+
+<section class="page">
+<h1>Se repérer dans la fenêtre</h1>
+<div class="shot" style="width:405px"><img src="../assets/screenshots/Machines.png" alt="La fenêtre principale de Kernos">
+<span class="dot" style="left:77%;top:7.6%">A</span><span class="dot" style="left:2.8%;top:50%">B</span><span class="dot" style="left:22%;top:62%">C</span><span class="dot" style="left:78%;top:14%">D</span><span class="dot" style="left:18%;top:98.4%">E</span><span class="dot" style="left:89%;top:98.4%">F</span></div>
+<p class="cap"><b>A</b> boutons · <b>B</b> pages · <b>C</b> liste des machines · <b>D</b> onglets · <b>E</b> état de l’hyperviseur · <b>F</b> thème clair ou sombre</p>
+<h2><span class="dot">A</span> En haut : les boutons agissent sur la machine choisie</h2>
+<table><tr><th>Bouton<th>À quoi il sert
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/nouvelle.svg" alt="">Nouvelle<td>Créer une machine
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/importer.svg" alt="">Importer<td>Reprendre une machine venue d’un autre dossier ou d’un autre PC
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/configuration.svg" alt="">Configuration<td>Changer ses réglages, machine éteinte
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/demarrer.svg" alt="">Démarrer / Reprendre<td>L’allumer, ou la reprendre après une pause
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/pause.svg" alt="">Mettre en pause<td>La figer pour plus tard
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/arreter.svg" alt="">Forcer l’arrêt<td>La couper net, comme si on débranchait un PC
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/console.svg" alt="">Afficher<td>Rouvrir sa fenêtre
+</table>
+<h2><span class="dot">B</span> À gauche : les pages, de haut en bas</h2>
+<table><tr><th>Page<th>Contenu
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/machines.svg" alt="">Machines<td>La liste de vos machines
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/composants.svg" alt="">Composants &amp; Extensions<td>Ce dont Kernos a besoin, et les programmes que vous lui ajoutez
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/reseau.svg" alt="">Réseau<td>Les réseaux entre machines
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/labo.svg" alt="">Labo réseau<td>Le plan pour s’entraîner aux réseaux
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/stockage.svg" alt="">Stockage<td>La place prise par chaque machine
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/ressources.svg" alt="">Utilisation du PC<td>Processeur, mémoire et disque du PC
+</table>
+</section>
+
+<section class="page" data-same="4">
+<h2 style="margin-top:0"><span class="dot">C</span> Dans la liste : le logo du système</h2>
+<p>Chaque machine porte le logo de son système, reconnu d’après son image ISO. Les autres Linux ont le manchot, et un système inconnu a un disque.</p>
+<div class="sys">
+<div><img src="../crates/vmm-gui/assets/systemes/windows.svg" alt="">Windows</div>
+<div><img src="../crates/vmm-gui/assets/systemes/debian.svg" alt="">Debian</div>
+<div><img src="../crates/vmm-gui/assets/systemes/ubuntu.svg" alt="">Ubuntu</div>
+<div><img src="../crates/vmm-gui/assets/systemes/proxmox.svg" alt="">Proxmox</div>
+<div><img class="full" src="../crates/vmm-gui/assets/alpine.svg" alt="">Alpine</div>
+<div><img src="../crates/vmm-gui/assets/systemes/linux.svg" alt="">Autre Linux</div>
+<div><img class="full" src="../crates/vmm-gui/assets/iso.svg" alt="">Inconnu</div>
+</div>
+<p>Si le logo manque, mettez le nom du système dans celui de la machine.</p>
+<h2><span class="dot">D</span> Au centre : les onglets d’une machine</h2>
+<table><tr><th>Onglet<th>Contenu
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/details.svg" alt="">Détails<td>Un aperçu de son écran et ses réglages
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/instantane.svg" alt="">Instantanés<td>Les états du disque où revenir
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/ressources.svg" alt="">Ressources<td>Ce qu’elle consomme, en direct
+<tr><td><img class="ic" src="../crates/vmm-gui/assets/journal.svg" alt="">Journal<td>Ce qui lui est arrivé
+</table>
+<p><span class="dot">F</span> En bas à droite, vous pouvez passer du thème clair au thème sombre.</p>
+<h2 style="margin-top:24px">Ajouter une extension</h2>
+<p>Une extension est un programme à part, lancé depuis Kernos.</p>
+<ol>
+<li>Ouvrez <b>Composants &amp; Extensions</b>, puis <span class="btn">Importer une extension…</span>.</li>
+<li>Choisissez son fichier <code>addon.toml</code> : le programme doit être dans le même dossier.</li>
+<li>Lisez ce qui s’affiche, puis cliquez sur <span class="btn">Importer</span>. Son bouton apparaît dans la barre de gauche.</li>
+</ol>
+<p>Pour la mettre à jour, importez la nouvelle version. Pour l’enlever, cliquez sur <span class="btn">Supprimer…</span>, une fois l’extension fermée ; ce qu’elle a enregistré reste sur le PC.</p>
+<div class="box warn"><b>Attention.</b> Une extension peut lire et modifier vos fichiers comme vous, et Kernos ne la vérifie pas. N’importez que celles dont vous connaissez l’auteur.</div>
+</section>
+
+<section class="page">
+<h1>Utiliser une machine</h1>
+<h2>Clavier et souris</h2>
+<ul>
+<li><b>Cliquez dans l’écran</b> de la machine pour lui donner le clavier, et <b>en dehors</b> pour le reprendre.</li>
+<li>Pour envoyer <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Suppr</kbd> à la machine, utilisez le bouton <b>Ctrl+Alt+Suppr</b> de sa fenêtre.</li>
+<li><kbd>Alt</kbd>+<kbd>F4</kbd> ferme la fenêtre de Kernos, et <kbd>Alt</kbd>+<kbd>Tab</kbd> reste réservé à votre PC.</li>
+</ul>
+<h2>Éteindre</h2>
+<p>Éteignez-la <b>depuis son système</b>, comme un vrai PC : menu Démarrer sous Windows, menu du bureau ou commande <code>poweroff</code> sous Linux.</p>
+<div class="box warn"><b>Attention.</b> « Forcer l’arrêt » ne sert que si elle ne répond plus : le travail non enregistré est perdu.</div>
+<h2>Fermer la fenêtre</h2>
+<p>Si la machine est en marche, Kernos vous laisse choisir :</p>
+<table><tr><th>Choix<th>Effet
+<tr><td>Mettre en pause<td>Elle est figée, et vous la reprendrez au même endroit
+<tr><td>Laisser tourner<td>Elle continue sans fenêtre, et <b>Afficher</b> la rouvre
+<tr><td>Forcer l’arrêt<td>La couper net
+</table>
+<h2>Mettre en pause</h2>
+<p>La pause garde tout, programmes ouverts compris, même si vous quittez Kernos ou éteignez le PC. Elle libère la mémoire de votre PC. Cliquez sur <span class="btn">Reprendre</span> pour continuer.</p>
+<ul>
+<li>Il faut sur le disque un peu plus de place libre que la mémoire de la machine.</li>
+<li>Une machine avec l’accélération 3D ne se met pas en pause : le bouton est grisé.</li>
+<li>Pendant la pause, les réglages et les instantanés sont bloqués.</li>
+<li>Les téléchargements en cours dans la machine sont coupés.</li>
+</ul>
+<div class="box stop"><b>Important. Reprenez puis éteignez vos machines avant de mettre Kernos à jour</b> : une pause ne se reprend qu’avec la même version de Kernos, et sur le même PC.</div>
+</section>
+
+<section class="page">
+<h1>Installer Windows</h1>
+<div class="shot" style="width:560px"><img src="../assets/screenshots/Windows.png" alt="Windows Server 2016 dans une machine Kernos"></div>
+<p class="cap">Windows Server 2016 dans une machine Kernos</p>
+<ol>
+<li>Téléchargez l’image ISO sur le <a href="https://www.microsoft.com/fr-fr/software-download/">site de Microsoft</a>. Windows demande sa propre licence.</li>
+<li>Cliquez sur <span class="btn">Nouvelle</span>, puis <b>Un autre système, depuis une image ISO</b>. Kernos reconnaît Windows et choisit les bons réglages : 4 Gio de mémoire, 2 processeurs et 64 Gio de disque. S’il ne le reconnaît pas, cochez <b>C’est une version de Windows</b> : ce choix est définitif.</li>
+<li>Cliquez sur <span class="btn">Créer et démarrer</span> et suivez l’installation. Les redémarrages se font tout seuls.</li>
+<li>Une fois sur le bureau, lancez le programme du CD « Kernos » : voir <a href="#c8">Écran et copier-coller</a>.</li>
+</ol>
+<p><b>Windows 11</b> exige une puce de sécurité et un démarrage sécurisé. Kernos les active d’office. Il faut aussi que le processeur de votre PC soit accepté par Windows 11.</p>
+<div class="box stop"><b>Important.</b> La puce de la machine est un fichier, <code>puce.tpm</code>, rangé à côté de son disque. Si Windows a chiffré son disque (BitLocker), gardez toujours ce fichier avec le disque, et notez la clé de récupération.</div>
+<p class="small">Testés : Windows 11 Pro et Windows Server 2016. Windows 10 devrait convenir, mais n’a pas été essayé.</p>
+</section>
+
+<section class="page">
+<h1>Changer les réglages</h1>
+<p class="lead">Éteignez la machine, choisissez-la dans la liste, puis cliquez sur <span class="btn">Configuration</span>.</p>
+<table><tr><th>Réglage<th>Conseil
+<tr><td>Mémoire vive<td>Laissez au moins 4 Gio à votre PC
+<tr><td>Processeurs<td>1 à 16. Deux suffisent souvent ; ne dépassez pas la moitié de ceux du PC
+<tr><td>Résolution de l’écran<td>1280 × 720, 1600 × 900 ou 1920 × 1080
+<tr><td>Adapter ensuite le bureau à la taille de la fenêtre<td>À laisser coché, sauf si l’écran reste noir
+<tr><td>Accélération 3D<td>Linux seulement : la carte graphique du PC dessine l’écran de la machine. Désactivée d’office
+<tr><td>Son<td>Joue le son de la machine sur les haut-parleurs du PC
+<tr><td>Presse-papiers<td>Copier et coller du texte entre le PC et la machine. Désactivé d’office
+<tr><td>Sécurité<td>Puce TPM et démarrage sécurisé, exigés par Windows 11
+<tr><td>Cartes réseau<td>Jusqu’à 4 par machine
+<tr><td>ISO insérée<td>Changer ou éjecter l’image d’installation
+<tr><td>Dossier partagé avec la VM<td>Un dossier de votre PC, visible dans la machine
+</table>
+<div class="box info"><b>Cas particuliers.</b> Les machines Alpine installées par Kernos n’ont ni écran graphique ni son : elles ont donc moins de réglages. Avec « Sécurité », seuls les systèmes signés démarrent : Debian convient, l’ISO d’Alpine non.</div>
+<h2 id="a3d">L’accélération 3D, pour Linux</h2>
+<p>Elle rend le bureau, les pages web et les programmes 3D d’une machine Linux plus rapides.</p>
+<ul>
+<li>Gardez d’abord <b>Carte choisie par Windows</b>. Si le PC a une carte NVIDIA, vous pouvez l’essayer à la place : l’une ou l’autre sera plus rapide selon le programme.</li>
+<li>La machine ne pourra pas se mettre en pause : éteignez-la depuis son système.</li>
+<li>La carte utilisée est écrite dans l’onglet <b>Journal</b>.</li>
+</ul>
+<div class="box warn"><b>Attention.</b> Les programmes de la machine atteignent alors la carte graphique du PC. Laissez la case vide pour une machine à laquelle vous ne faites pas confiance.</div>
+</section>
+
+<section class="page">
+<h1>Écran et copier-coller</h1>
+<p class="lead">Agrandir la fenêtre peut agrandir le bureau de la machine, et le texte copié d’un côté peut se coller de l’autre.</p>
+<p>Pour le copier-coller, activez d’abord <b>Presse-papiers</b> dans <b>Configuration</b>.</p>
+<h2>Dans une machine Windows, une seule fois</h2>
+<ol>
+<li>Ouvrez l’Explorateur, puis le CD <b>Kernos</b>, et lancez <b>KERNOS</b>.</li>
+<li>Cliquez sur <span class="btn">OK</span>. Windows peut demander l’accord d’un administrateur : c’est pour le pilote de l’écran. L’image peut disparaître un instant.</li>
+<li>« C’est prêt » s’affiche. Il n’y a pas besoin de redémarrer.</li>
+</ol>
+<p>Relancez le même programme pour le retirer.</p>
+<h2>Dans une machine Linux</h2>
+<ul>
+<li>Avec un bureau GNOME ou KDE récent, l’écran s’adapte tout seul.</li>
+<li>Pour le copier-coller, et pour l’écran avec un bureau comme Xfce, installez <code>spice-vdagent</code>, puis redémarrez la machine :</li>
+</ul>
+<pre>sudo apt install spice-vdagent    # Debian, Ubuntu
+sudo dnf install spice-vdagent    # Fedora</pre>
+<p>Seul le <b>texte</b> se copie. Pour des fichiers, utilisez un <a href="#c9">dossier partagé</a>.</p>
+<div class="box warn"><b>Attention.</b> Quand le presse-papiers est activé, la machine peut lire tout texte que vous copiez sur votre PC. Ne l’activez que pour une machine de confiance.</div>
+</section>
+
+<section class="page">
+<h1>Partager un dossier</h1>
+<ol>
+<li>Machine éteinte, ouvrez <b>Configuration</b> et choisissez un dossier dans <b>Dossier partagé avec la VM</b>.</li>
+<li>Cochez <b>Lecture seule</b> si la machine ne doit rien y modifier.</li>
+<li>Démarrez la machine, puis ouvrez le dossier :</li>
+</ol>
+<table><tr><th>Système de la machine<th>Où le trouver
+<tr><td>Windows<td>Tapez <code>\\10.0.2.2\partage</code> dans la barre d’adresse de l’Explorateur. Identifiant et mot de passe : <code>kernos</code>
+<tr><td>Alpine installé par Kernos<td>Dans <code>/mnt/partage</code>
+<tr><td>Autre Linux<td>Tapez <code>sudo mount -t virtiofs partage /mnt</code> ; il est alors dans <code>/mnt</code>
+</table>
+<p>Avec Windows, la machine doit avoir une carte réseau « Internet (NAT) », ce qui est le cas d’office.</p>
+<div class="box warn"><b>Attention.</b> Un fichier supprimé dans la machine <b>ne passe pas par la corbeille</b> du PC.</div>
+<h1>Revenir en arrière avec les instantanés</h1>
+<p>Un <b>instantané</b> garde l’état du disque à un moment donné. Prenez-en un avant toute manipulation risquée.</p>
+<ol>
+<li>Éteignez la machine et ouvrez l’onglet <b>Instantanés</b>.</li>
+<li>Donnez-lui un nom, par exemple « Avant mise à jour », et créez-le.</li>
+<li>En cas de problème, éteignez la machine et cliquez sur <span class="btn">Y revenir…</span>.</li>
+</ol>
+<p>Revenir à un instantané efface ce qui a changé depuis. Pour garder l’état actuel, prenez-en d’abord un autre. Les réglages de la machine et le dossier partagé ne sont pas concernés.</p>
+<div class="box stop"><b>Important.</b> Un instantané n’est pas une sauvegarde : il disparaît avec la machine ou le PC.</div>
+</section>
+
+<section class="page">
+<h1>Relier des machines en réseau</h1>
+<p class="lead">Au départ, chaque machine a accès à Internet, mais ne voit pas les autres.</p>
+<h2>Pour les relier</h2>
+<ol>
+<li>Ouvrez la page <b>Réseau</b> et cliquez sur <span class="btn">Nouveau réseau</span>.</li>
+<li>Choisissez :
+<ul><li><b>Accès à Internet et au réseau local</b> : décochez-le pour un réseau isolé ;</li>
+<li><b>Donner une adresse aux VM (DHCP)</b> : à laisser coché, sauf si vous voulez régler les adresses vous-même.</li></ul></li>
+<li>Machines éteintes, choisissez ce réseau dans leurs <b>Cartes réseau</b>.</li>
+</ol>
+<h2>Joindre une machine depuis votre PC</h2>
+<p>Ajoutez une redirection avec <span class="btn">Rediriger un port</span>. Par exemple, le port 8080 du PC vers le port 80 de la machine : son site web s’ouvre alors sur votre PC à l’adresse <code>http://127.0.0.1:8080</code>.</p>
+<div class="flow"><div><b>Votre PC</b><br><code>127.0.0.1:8080</code></div><span>→</span><div><b>Redirection de port</b><br>8080 → 80</div><span>→</span><div><b>La machine</b><br>site web, port 80</div></div>
+<div class="box info"><b>Accès.</b> Seul votre PC y a accès, sauf si vous cochez « Ouvert aux autres appareils du réseau local ».</div>
+</section>
+
+<section class="page">
+<h1>S’entraîner avec le labo réseau</h1>
+<p>Le labo est un plan où poser des appareils simulés. Rien ne peut être abîmé.</p>
+<div class="shot" style="width:520px"><img src="../assets/screenshots/Labo.png" alt="Le labo réseau de Kernos"></div>
+<p class="cap">Le labo réseau de Kernos</p>
+<ol>
+<li>Ouvrez <b>Labo réseau</b>. Choisissez <span class="btn">PC</span>, <span class="btn">Serveur</span>, <span class="btn">Switch</span> ou <span class="btn">Routeur</span>, puis cliquez sur le plan pour le poser.</li>
+<li>Choisissez <span class="btn">Câble</span>, puis cliquez sur les deux appareils à relier. <kbd>Échap</kbd> pour finir.</li>
+<li>Cliquez sur un appareil pour régler ses adresses dans le volet de droite.</li>
+<li>Choisissez <span class="btn">Ping</span>, puis l’appareil de départ et celui à joindre. Le trajet s’affiche. En cas d’échec, Kernos dit quel appareil a bloqué, et pourquoi.</li>
+</ol>
+<div class="box ok"><b>Premier exercice, en deux minutes.</b> Posez deux PC et un switch, reliez chaque PC au switch, donnez l’adresse <code>192.168.1.1/24</code> au premier et <code>192.168.1.2/24</code> au second, puis lancez un ping.</div>
+<h2>Pour aller plus loin</h2>
+<ul>
+<li>La console des switchs et des routeurs reprend les commandes courantes de Cisco. Tapez <code>?</code> pour les voir.</li>
+<li>Un serveur peut donner une page web, des noms (DNS) et des adresses (DHCP).</li>
+<li>Avec <b>VM</b>, une vraie machine de Kernos rejoint le plan.</li>
+</ul>
+<p class="small">Les labos s’enregistrent tout seuls. Le <a href="https://github.com/ayoubhry/kernos/blob/main/GUIDE.md#labo-r%C3%A9seau">guide détaillé</a> décrit les VLAN, les routes et le filtrage.</p>
+</section>
+
+<section class="page">
+<h1>Surveiller une machine</h1>
+<ul>
+<li><b>Ressources</b> : processeur, mémoire, disque et réseau, sur les deux dernières minutes. Passez la souris sur une courbe pour lire ses valeurs.</li>
+<li><b>Journal</b> : démarrages, arrêts, instantanés et erreurs. À regarder en premier quand quelque chose ne va pas.</li>
+<li><b>Utilisation du PC</b>, à gauche : tout ce que consomment votre PC et vos machines.</li>
+</ul>
+<h1>Déplacer, sauvegarder, supprimer</h1>
+<p>Vos machines sont dans le dossier <code>Kernos</code> de votre dossier personnel, un dossier chacune dans <code>vms</code>.</p>
+<table><tr><th>Action<th>Marche à suivre
+<tr><td>Sauvegarder<td>Éteignez la machine, puis copiez son dossier <b>entier</b> sur un autre disque.
+<tr><td>Changer de PC<td>Copiez ce dossier sur l’autre PC, cliquez sur <b>Importer</b> et choisissez le fichier <code>vm.toml</code> qu’il contient. Les instantanés, le dossier partagé et les réseaux reliés ne sont pas repris.
+<tr><td>Supprimer<td>Machine éteinte, <b>Configuration</b>, puis <b>Supprimer la VM…</b>. Son disque est effacé.
+</table>
+<div class="box warn"><b>Attention.</b> Ne modifiez pas à la main les fichiers d’une machine, en particulier ceux en <code>.instantane</code>.</div>
+<h1>Mettre à jour ou désinstaller Kernos</h1>
+<ul>
+<li><b>Mettre à jour</b> : éteignez vos machines, reprenez puis éteignez celles en pause, et ouvrez l’installateur de la nouvelle version. Vos machines sont conservées.</li>
+<li><b>Désinstaller</b> : Paramètres de Windows, puis Applications. Vos machines <b>restent</b> dans le dossier <code>Kernos</code> ; supprimez-le vous-même si vous n’en voulez plus.</li>
+</ul>
+</section>
+
+<section class="page">
+<h1>En cas de problème</h1>
+<div class="q"><h3>Kernos indique « Virtualisation indisponible »</h3>
+<ol>
+<li>Ouvrez le menu Démarrer, tapez <code>PowerShell</code>, puis choisissez <b>Exécuter en tant qu’administrateur</b>.</li>
+<li>Tapez la commande suivante, puis redémarrez le PC :<pre>Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform</pre></li>
+<li>Si le message reste, tapez <code>bcdedit /set hypervisorlaunchtype auto</code> au même endroit, puis redémarrez.</li>
+<li>Toujours rien ? Activez la virtualisation dans le BIOS du PC (« Intel VT-x », « AMD-V » ou « SVM »).</li>
+</ol></div>
+<div class="q"><h3>L’installation recommence à chaque démarrage</h3><p>L’image ISO est encore insérée. Éteignez la machine, ouvrez <b>Configuration</b> et éjectez-la.</p></div>
+<div class="q"><h3>L’écran de la machine reste noir</h3><p>Attendez d’abord une minute. Si rien ne vient, éteignez la machine et décochez <b>Adapter ensuite le bureau à la taille de la fenêtre</b> dans <b>Configuration</b>.</p></div>
+<div class="q"><h3>« L’accélération 3D ne démarre pas »</h3><p>Mettez à jour le pilote de la carte graphique du PC, sur le site de son fabricant. Sinon, éteignez la machine et désactivez <b>Accélération 3D</b> dans <b>Configuration</b>. Faites de même si son écran s’affiche mal.</p></div>
+<div class="q"><h3>Mon Linux ne démarre pas depuis son ISO</h3><p>Vérifiez que c’est une version 64 bits pour PC (« amd64 » ou « x86_64 », pas « arm64 »). Dans <b>Configuration</b>, essayez aussi en désactivant <b>Sécurité</b>.</p></div>
+<div class="q"><h3>Windows ouvre un écran de réparation</h3><p>Cela arrive après un arrêt forcé. Choisissez <b>Continuer</b> : Windows redémarre normalement. Cela peut prendre une minute.</p></div>
+<div class="q"><h3>Le bureau ne suit pas la taille de la fenêtre, ou le copier-coller ne marche pas</h3><p>Refaites les étapes de <a href="#c8">Écran et copier-coller</a>. Pour le copier-coller, vérifiez que <b>Presse-papiers</b> est activé. Chaque utilisateur d’une machine Windows doit lancer le programme du CD.</p></div>
+<div class="q"><h3>La machine est lente</h3><ul>
+<li>Regardez <b>Utilisation du PC</b> : si la mémoire est pleine, fermez des programmes ou une machine.</li>
+<li>Donnez-lui 2 processeurs ou plus. Sur un portable, branchez le chargeur.</li>
+<li>Sous Linux avec un bureau, activez <b>Accélération 3D</b> dans <b>Configuration</b>. Une machine Windows n’y a pas droit : les jeux et les logiciels 3D n’y conviennent pas.</li>
+</ul></div>
+</section>
+
+<section class="page" data-same="16">
+<div class="q"><h3>Je n’ai pas Internet dans la machine</h3><p>Dans <b>Configuration</b>, vérifiez que sa carte réseau est sur « Internet (NAT) ». La commande <code>ping</code> vers Internet peut échouer alors que tout va bien : essayez plutôt d’ouvrir un site.</p></div>
+<div class="q"><h3>Mon problème n’est pas dans la liste</h3><p>Regardez l’onglet <b>Journal</b> de la machine, puis décrivez le problème sur <a href="https://github.com/ayoubhry/kernos/issues">la page des signalements</a>, avec votre version de Windows et le système installé dans la machine.</p></div>
+<h2>Ce que Kernos ne fait pas encore</h2>
+<ul>
+<li>L’accélération 3D dans une machine Windows, et Vulkan dans une machine Linux.</li>
+<li>Brancher une clé USB ou un autre appareil USB dans une machine.</li>
+<li>Copier-coller des fichiers ou des images.</li>
+<li>Prendre un instantané d’une machine en marche.</li>
+<li>Faire tourner macOS ou Android.</li>
+<li>S’installer sur un PC sous Linux ou sur un Mac.</li>
+</ul>
+<h1>Petit lexique</h1>
+<table><tr><th>Mot<th>Signification
+<tr><td>Machine virtuelle (VM)<td>Un ordinateur simulé, qui tourne dans une fenêtre
+<tr><td>Hyperviseur<td>La partie de Windows qui fait tourner les machines virtuelles
+<tr><td>Image ISO<td>Un fichier qui remplace un DVD d’installation
+<tr><td>Instantané<td>L’état du disque à un moment donné, où l’on peut revenir
+<tr><td>Extension<td>Un programme à part, ajouté à Kernos et lancé depuis sa fenêtre
+<tr><td>Accélération 3D<td>La carte graphique du PC dessine l’écran de la machine
+<tr><td>NAT<td>La machine va sur Internet à travers votre PC, sans être visible de l’extérieur
+<tr><td>DHCP<td>Le service qui donne une adresse aux machines d’un réseau
+<tr><td>Port<td>Un numéro qui distingue les services d’une machine : 80 pour un site web, par exemple
+<tr><td>Puce TPM<td>Un composant qui garde des clés secrètes ; Kernos en simule une
+<tr><td>Démarrage sécurisé<td>Seuls les systèmes signés peuvent démarrer
+<tr><td>Gio, Mio<td>Unités de mémoire et de disque, proches du Go et du Mo
+</table>
+<p class="small">Pour la ligne de commande et le fonctionnement interne, voyez le <a href="https://github.com/ayoubhry/kernos/blob/main/GUIDE.md">guide détaillé</a>.</p>
+</section>
+
+<section class="page dark back">
+<img src="../docs/img/logo.svg" alt=""><strong>Kernos</strong>
+<div>Retrouvez le projet sur GitHub</div>
+<a href="https://github.com/ayoubhry/kernos">github.com/ayoubhry/kernos</a>
+<small>Manuel d’utilisation · Version 0.6.0</small>
+</section>
+
+<script>
+// Numéros, sommaire, en-têtes et pieds de page.
+let chapter = 0, title = "";
+const toc = document.querySelector(".toc");
+document.querySelectorAll(".page").forEach((page, index) => {
+  const number = index + 1, here = [];
+  page.querySelectorAll("h1").forEach(h => {
+    title = h.textContent; here.push(++chapter); h.id = "c" + chapter;
+    toc.insertAdjacentHTML("beforeend", `<a href="#c${chapter}"><i>${chapter}</i><span>${title}</span><u></u><b>${number}</b></a>`);
+    h.insertAdjacentHTML("afterbegin", `<i>${chapter}</i>`);
+  });
+  if (page.classList.contains("dark")) return;
+  page.insertAdjacentHTML("beforeend", `<div class="foot"><span>Kernos · Manuel d’utilisation · v0.6.0</span><b>${number}</b></div>`);
+  if ("plain" in page.dataset) return;
+  const first = page.querySelector("h1"), same = page.dataset.same;
+  const name = same ? document.getElementById("c" + same).lastChild.textContent + " (suite)" : first.lastChild.textContent;
+  const from = same ? +same : here[0], to = here.at(-1) ?? from;
+  page.insertAdjacentHTML("afterbegin", `<div class="head"><img src="../docs/img/logo.svg" alt=""><span>Kernos</span><span>${name}</span></div>`);
+  page.insertAdjacentHTML("beforeend", `<div class="tab" style="top:${105 + (from - 1) * 52}px">${from === to ? from : from + "–" + to}</div>`);
+});
+// Espaces insécables de la typographie française.
+const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+for (let node; (node = walker.nextNode());) {
+  if (node.parentElement.closest("pre,code,script")) continue;
+  node.data = node.data.replace(/« /g, "«\u00a0").replace(/ ([»:;?!])/g, "\u00a0$1").replace(/(\d) (Gio|Go|Mo|bits)/g, "$1\u00a0$2");
+}
+</script>
+</body>
+</html>
