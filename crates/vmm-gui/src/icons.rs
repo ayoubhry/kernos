@@ -111,6 +111,7 @@ pub fn paint_system(ui: &Ui, rect: Rect, system: Option<System>) {
         Some(System::Ubuntu) => include_image!("../assets/systemes/ubuntu.svg"),
         Some(System::Proxmox) => include_image!("../assets/systemes/proxmox.svg"),
         Some(System::MacOs) => include_image!("../assets/systemes/macos.svg"),
+        Some(System::Android) => include_image!("../assets/systemes/android.svg"),
         Some(System::Linux) => include_image!("../assets/systemes/linux.svg"),
         // Ces deux images ont déjà leur fond.
         Some(System::Alpine) => {

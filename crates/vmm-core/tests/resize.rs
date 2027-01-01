@@ -44,10 +44,22 @@ fn linux_drives_the_card_and_follows_the_host() {
 #[test]
 #[ignore = "nécessite aussi une carte graphique avec OpenGL"]
 fn linux_drives_the_accelerated_card() {
-    drive_the_card(Graphics::Accelerated(Acceleration {
+    drive_the_card(accelerated(false));
+}
+
+/// Avec la bibliothèque et la zone partagée de Vulkan.
+#[test]
+#[ignore = "nécessite aussi une carte graphique avec Vulkan"]
+fn linux_drives_the_card_that_offers_vulkan() {
+    drive_the_card(accelerated(true));
+}
+
+fn accelerated(vulkan: bool) -> Graphics {
+    Graphics::Accelerated(Acceleration {
         libraries: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../3d"),
         nvidia: false,
-    }));
+        vulkan,
+    })
 }
 
 fn drive_the_card(graphics: Graphics) {
@@ -107,7 +119,8 @@ fn drive_the_card(graphics: Graphics) {
     // L'hôte change la taille : la carte prévient le noyau, qui relit les tailles
     // possibles quand un bureau les demande.
     assert_eq!(size.set(1605, 901), (1600, 900));
-    let count = "sleep 1; awk '/virtio1-config/ {print \"recu-\" ($2 + $3 > 0)}' /proc/interrupts";
+    let count = "sleep 1; n=$(ls /sys/class/drm/card?/device | grep ^virtio); \
+                 awk \"/$n-config/\"' {print \"recu-\" ($2 + $3 > 0)}' /proc/interrupts";
     let output = run(&machine, &serial, count);
     assert!(output.contains("\nrecu-1"), "{output}");
     let modes = run(

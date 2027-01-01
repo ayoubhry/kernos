@@ -47,6 +47,8 @@ struct Update {
 
 pub struct Screen {
     input: SharedInput,
+    /// La VM a un écran tactile, donc pas de curseur à elle.
+    touch: bool,
     /// Le système de la VM écoute le clavier et la souris.
     ready: AtomicBool,
     /// La VM peut changer la taille de son écran.
@@ -63,9 +65,10 @@ pub struct Screen {
 }
 
 impl Screen {
-    pub fn new(input: SharedInput) -> Self {
+    pub fn new(input: SharedInput, touch: bool) -> Self {
         Self {
             input,
+            touch,
             ready: AtomicBool::new(false),
             resizable: AtomicBool::new(false),
             room: Mutex::default(),
@@ -228,7 +231,7 @@ impl Screen {
     /// touches par le port série.
     pub fn interact(&self, ui: &Ui, response: &Response, image: Rect) {
         let hovered = response.contains_pointer();
-        if hovered && self.is_ready() {
+        if hovered && self.is_ready() && !self.touch {
             // La VM dessine son propre curseur.
             ui.ctx().set_cursor_icon(CursorIcon::None);
         }

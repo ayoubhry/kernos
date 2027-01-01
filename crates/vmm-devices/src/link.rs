@@ -302,6 +302,11 @@ impl LinkWriter {
         self.0.update(state);
         true
     }
+
+    /// Octets que l'invité n'a pas encore lus.
+    pub fn pending(&self) -> usize {
+        self.0.state.lock().unwrap().to_guest.len()
+    }
 }
 
 impl SerialLink {

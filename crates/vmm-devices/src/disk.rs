@@ -2,16 +2,18 @@
 //! [couche](layer) ne contient que ce qui a changé depuis un instantané.
 
 mod layer;
+mod qcow2;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Traffic;
 use crate::state::{self, Archive, Stored};
 use layer::{Footer, Layer, Map};
+use qcow2::Qcow2;
 
 pub const SECTOR_SIZE: u64 = 512;
 /// Limite de couches empilées ; arrête aussi une couche qui se désigne elle-même.
@@ -29,6 +31,11 @@ pub struct DiskImage {
 enum Content {
     File(File),
     Memory(Vec<u8>),
+    /// Morceau d'un disque, à partir de `start`.
+    Part {
+        whole: Arc<Mutex<DiskImage>>,
+        start: u64,
+    },
 }
 
 impl DiskImage {
@@ -61,8 +68,60 @@ impl DiskImage {
         file.set_len(size)
     }
 
+    /// Fait d'une image qcow2 ou brute un nouveau disque, sans écraser un fichier existant.
+    pub fn convert(source: &Path, path: &Path) -> io::Result<()> {
+        let mut file = open_file(source, false)?;
+        let image = Qcow2::open(file.try_clone()?)?;
+        let size = match &image {
+            Some(image) => image.size,
+            None => file.metadata()?.len(),
+        };
+        Self::create(path, size)?;
+        let result = open_file(path, true).and_then(|mut target| {
+            match image {
+                Some(image) => qcow2::write_all(image, &mut target)?,
+                None => copy_sparse(&mut file, &mut target)?,
+            }
+            target.sync_all()
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    /// Fait deux disques d'un seul, coupé à `at` octets : Android garde ses données sur
+    /// un second disque, mais une VM n'a ainsi qu'un fichier.
+    pub fn split(self, at: u64) -> io::Result<[Self; 2]> {
+        if at == 0 || at >= self.size || !at.is_multiple_of(SECTOR_SIZE) {
+            return Err(invalid("le disque ne peut pas être coupé à cet endroit"));
+        }
+        let (size, read_only) = (self.size, self.read_only);
+        let whole = Arc::new(Mutex::new(self));
+        Ok([(0, at), (at, size)].map(|(start, end)| Self {
+            content: Content::Part {
+                whole: whole.clone(),
+                start,
+            },
+            size: end - start,
+            read_only,
+            layer: None,
+            traffic: Arc::default(),
+        }))
+    }
+
+    /// Agrandit un disque brut, sans occuper plus de place.
+    pub fn grow(path: &Path, size: u64) -> io::Result<()> {
+        let file = open_file(path, true)?;
+        if size < file.metadata()?.len() || !size.is_multiple_of(SECTOR_SIZE) {
+            return Err(invalid("taille de disque impossible"));
+        }
+        file.set_len(size)
+    }
+
     /// Crée une couche vide au-dessus de `parent`, dans le même dossier. Le
-    /// parent ne doit ensuite plus être modifié.
+    /// parent ne doit ensuite plus être modifié. Même contenu, donc même date : une
+    /// VM en pause reconnaît son disque.
     pub fn create_layer(path: &Path, parent: &Path) -> io::Result<()> {
         let name = parent.file_name().and_then(|name| name.to_str());
         let footer = Footer {
@@ -70,7 +129,12 @@ impl DiskImage {
             capacity: Self::open_layers(parent, false, 1)?.size,
             parent: name.unwrap_or_default().to_owned(),
         };
-        let result = footer.write(&mut File::create_new(path)?);
+        let date = std::fs::metadata(parent)?.modified()?;
+        let mut file = File::create_new(path)?;
+        let result = footer
+            .write(&mut file)
+            .and_then(|()| file.set_modified(date));
+        drop(file);
         if result.is_err() {
             let _ = std::fs::remove_file(path);
         }
@@ -155,6 +219,8 @@ impl DiskImage {
     ///
     /// Une coupure à n'importe quel moment laisse le disque intact : la couche
     /// masque tout ce qui a déjà été versé. Il suffit alors de recommencer.
+    ///
+    /// Le contenu ne change pas, donc la date non plus.
     pub fn merge_into_parent(path: &Path) -> io::Result<()> {
         const CHUNK: u64 = 1 << 20;
         let mut file = open_file(path, false)?;
@@ -177,6 +243,9 @@ impl DiskImage {
             }
         }
         parent.flush()?;
+        if let Content::File(target) = &parent.content {
+            target.set_modified(file.metadata()?.modified()?)?;
+        }
         drop((parent, file));
         std::fs::rename(parent_path, path)
     }
@@ -226,6 +295,7 @@ impl DiskImage {
                 data.copy_from_slice(&bytes[offset as usize..][..data.len()]);
                 return Ok(());
             }
+            Content::Part { whole, start } => return lock(whole).read_at(*start + offset, data),
         };
         if let Some(layer) = &mut self.layer {
             return layer.read_at(file, offset, data);
@@ -236,10 +306,15 @@ impl DiskImage {
 
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.check_bounds(offset, data.len())?;
-        let Content::File(file) = &mut self.content else {
+        if self.read_only {
             return Err(io::ErrorKind::ReadOnlyFilesystem.into());
-        };
+        }
         self.traffic.send(data.len());
+        let file = match &mut self.content {
+            Content::File(file) => file,
+            Content::Memory(_) => return Err(io::ErrorKind::ReadOnlyFilesystem.into()),
+            Content::Part { whole, start } => return lock(whole).write_at(*start + offset, data),
+        };
         if let Some(layer) = &mut self.layer {
             return layer.write_at(file, offset, data);
         }
@@ -249,8 +324,10 @@ impl DiskImage {
 
     /// Garantit que les écritures survivent à une coupure de courant.
     pub fn flush(&mut self) -> io::Result<()> {
-        let Content::File(file) = &mut self.content else {
-            return Ok(());
+        let file = match &mut self.content {
+            Content::File(file) => file,
+            Content::Memory(_) => return Ok(()),
+            Content::Part { whole, .. } => return lock(whole).flush(),
         };
         file.sync_data()?;
         match &mut self.layer {
@@ -265,6 +342,9 @@ impl DiskImage {
     /// corromprait : la mémoire de la VM en garde une partie.
     pub fn store(&mut self, state: &mut Archive) -> state::Result {
         state.same(&self.size)?;
+        if let Content::Part { whole, .. } = &self.content {
+            return lock(whole).store(state);
+        }
         if self.read_only {
             return Ok(());
         }
@@ -307,6 +387,11 @@ impl Drop for DiskImage {
     }
 }
 
+/// Une erreur d'écriture ne laisse rien d'incohérent : on continue après une panique.
+fn lock(whole: &Mutex<DiskImage>) -> std::sync::MutexGuard<'_, DiskImage> {
+    whole.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
@@ -314,6 +399,25 @@ fn seconds(time: SystemTime) -> u64 {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Copie un fichier sans écrire ses zones nulles.
+fn copy_sparse(source: &mut File, target: &mut File) -> io::Result<()> {
+    let mut buffer = vec![0; 1 << 20];
+    source.seek(SeekFrom::Start(0))?;
+    loop {
+        let len = source.read(&mut buffer)?;
+        if len == 0 {
+            return Ok(());
+        }
+        for part in buffer[..len].chunks(64 << 10) {
+            if part.iter().all(|&byte| byte == 0) {
+                target.seek_relative(part.len() as i64)?;
+            } else {
+                target.write_all(part)?;
+            }
+        }
+    }
 }
 
 fn open_file(path: &Path, writable: bool) -> io::Result<File> {
@@ -413,6 +517,34 @@ pub mod tests {
 
     /// La fin du disque tombe au milieu d'un bloc.
     const SIZE: usize = 300 * 1024 + 512;
+
+    #[test]
+    fn one_file_can_be_two_disks() {
+        const AT: u64 = 100 * 1024;
+        let file = TempDisk::new("coupe", SIZE as u64);
+        let open = || DiskImage::open(&file.0, false).unwrap();
+        for bad in [0, 513, SIZE as u64, u64::MAX / 512 * 512] {
+            assert!(open().split(bad).is_err());
+        }
+        let [mut first, mut second] = open().split(AT).unwrap();
+        assert_eq!((first.size(), second.size()), (AT, SIZE as u64 - AT));
+        first.write_at(AT - 4, &[1; 4]).unwrap();
+        second.write_at(0, &[2; 4]).unwrap();
+        assert!(
+            first.write_at(AT - 4, &[3; 8]).is_err(),
+            "déborde sur le second"
+        );
+        assert!(second.read_at(SIZE as u64 - AT, &mut [0]).is_err());
+        second.flush().unwrap();
+        drop((first, second));
+        let mut joint = [0; 8];
+        open().read_at(AT - 4, &mut joint).unwrap();
+        assert_eq!(joint, [1, 1, 1, 1, 2, 2, 2, 2]);
+
+        DiskImage::grow(&file.0, 1 << 20).unwrap();
+        assert_eq!(open().size(), 1 << 20);
+        assert!(DiskImage::grow(&file.0, 512).is_err(), "perdrait la fin");
+    }
 
     /// Dossier temporaire d'un disque « base » et de ses couches.
     struct Stack(PathBuf);

@@ -45,6 +45,9 @@ pub(super) struct Hosts {
     asking: HashMap<u32, (u32, bool)>,
     last_id: u32,
     asked_at: Option<Instant>,
+    /// Adresses IPv6 que donnent les routeurs, et leur dernière annonce aux VM.
+    pub offers: six::Offers,
+    pub announced_at: Option<Instant>,
 }
 
 impl Hosts {
@@ -249,10 +252,11 @@ impl Run<'_> {
                     address: Some(address),
                     gateway: message.gateway,
                     dns: message.dns,
+                    ..Pc::default()
                 };
                 self.hosts.asking.remove(&device.id);
                 self.hosts.leases.insert(device.id, Lease { card, from_vm });
-                let from = server;
+                let from = server.into();
                 self.finish_for(device, Outcome::Reply { from, ttl: PC_TTL });
             }
             DhcpKind::Nak => {
@@ -537,10 +541,12 @@ impl Run<'_> {
         let (from, ttl) = (packet.from, packet.ttl);
         let Some(tcp) = segment.tcp else {
             probe.data = segment.data.to_vec();
+            let from = from.into();
             return self.finish(Outcome::Reply { from, ttl });
         };
         if tcp.has(Tcp::RST) {
             self.explain(device, &format!("{from} refuse la connexion"));
+            let from = from.into();
             return self.finish(Outcome::Unreachable { from });
         }
         let mut flags = Tcp::ACK;
@@ -559,7 +565,10 @@ impl Run<'_> {
             if tcp.has(Tcp::FIN) {
                 probe.next = probe.next.wrapping_add(1);
                 flags |= Tcp::FIN;
-                probe.outcome = probe.outcome.or(Some(Outcome::Reply { from, ttl }));
+                probe.outcome = probe.outcome.or(Some(Outcome::Reply {
+                    from: from.into(),
+                    ttl,
+                }));
             }
         }
         let header = Tcp {
@@ -573,9 +582,9 @@ impl Run<'_> {
 }
 
 pub(super) fn ttl_of(device: &Device) -> u8 {
-    match is_router(device) {
-        true => ROUTER_TTL,
-        false => PC_TTL,
+    match device.kind {
+        Kind::Router(_) | Kind::Switch(_) => ROUTER_TTL,
+        _ => PC_TTL,
     }
 }
 

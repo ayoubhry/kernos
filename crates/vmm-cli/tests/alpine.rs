@@ -5,13 +5,15 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use vmm_cli::remote::{Event, Input};
+use vmm_cli::remote::{self, Event, Input, Transfer};
+use vmm_cli::usb;
 use vmm_core::DiskImage;
 use vmm_core::net::{Mac, NetworkSettings, Subnet, Switch};
 use vmm_lab::{Kind, Lab, Outcome, Record, Session, Vm};
@@ -41,6 +43,9 @@ struct Guest {
     pending: String,
     /// Dernière mesure de ce que la VM a consommé.
     usage: Arc<Mutex<Option<Event>>>,
+    transfer: Arc<Mutex<Option<Transfer>>>,
+    /// Dernière nouvelle d'une clé USB.
+    usb: Arc<Mutex<Option<Event>>>,
     /// Nombre d'appels à `check`.
     checks: u32,
 }
@@ -89,10 +94,21 @@ impl Guest {
         let stderr = BufReader::new(process.stderr.take().unwrap());
         let usage = Arc::new(Mutex::new(None));
         let latest = usage.clone();
+        let transfer = Arc::new(Mutex::new(None));
+        let news = transfer.clone();
+        let usb = Arc::new(Mutex::new(None));
+        let plugged = usb.clone();
         std::thread::spawn(move || {
             for line in stderr.lines().map_while(Result::ok) {
                 match Event::parse(&line) {
                     Some(event @ Event::Usage { .. }) => *latest.lock().unwrap() = Some(event),
+                    Some(Event::Transfer(transfer)) => *news.lock().unwrap() = Some(transfer),
+                    Some(
+                        event @ (Event::UsbPlugged(_)
+                        | Event::UsbReleased(_)
+                        | Event::UsbFailed
+                        | Event::PauseRefused),
+                    ) => *plugged.lock().unwrap() = Some(event),
                     Some(_) => {}
                     None => eprintln!("{line}"),
                 }
@@ -101,6 +117,8 @@ impl Guest {
         Self {
             options: options.iter().map(|option| option.into()).collect(),
             usage,
+            transfer,
+            usb,
             input: process.stdin.take(),
             process,
             output,
@@ -137,6 +155,31 @@ impl Guest {
         let pipe = self.input.as_mut().unwrap();
         pipe.write_all(&bytes).unwrap();
         pipe.flush().unwrap();
+    }
+
+    /// Copie des fichiers dans la VM par le lien de son bureau.
+    fn send_files(&mut self, paths: &[&Path]) -> Transfer {
+        *self.transfer.lock().unwrap() = None;
+        let inputs = paths.iter().flat_map(|path| remote::send_file(path));
+        self.apply(&inputs.collect::<Vec<_>>());
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match *self.transfer.lock().unwrap() {
+                None | Some(Transfer::Sending(_)) => {}
+                Some(end) => return end,
+            }
+            assert!(Instant::now() < deadline, "fichier jamais arrivé");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Attend que la clé d'essai soit branchée, ou rendue au PC.
+    fn wait_for_usb(&self, wanted: Event) {
+        let deadline = Instant::now() + TIMEOUT;
+        while *self.usb.lock().unwrap() != Some(wanted) {
+            assert!(Instant::now() < deadline, "{wanted:?} jamais reçu");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Exécute une commande et renvoie sa sortie, écho compris.
@@ -282,6 +325,60 @@ fn alpine_shell_is_interactive() {
     guest.send("\x03");
     guest.wait_for(PROMPT);
 
+    guest.send("poweroff\n");
+    guest.wait_for_shutdown();
+}
+
+/// Une clé se branche, sert et se retire pendant que la VM tourne.
+#[test]
+#[ignore = "nécessite un hyperviseur actif et l'image Alpine"]
+fn a_usb_stick_is_used_while_running() {
+    const NUMBER: u32 = u32::MAX;
+    let (disk, stick) = (install("usb"), create_disk("cle"));
+    let state = TempDisk(disk.0.with_extension("pause"));
+    let options = ["--state".as_ref(), state.0.as_ref()];
+    let mut guest = Guest::boot_installed_with(&disk.0, &options);
+    guest.check("modprobe -a xhci_pci usb_storage sd_mod; mkdir -p /mnt/cle; dmesg -c > /dev/null");
+    let plug: Vec<_> = remote::plug_usb(&usb::image(&stick.0)).collect();
+    let present = "until [ -b /dev/sda ]; do sleep 0.1; done";
+    let absent = "until [ ! -b /dev/sda ]; do sleep 0.1; done";
+
+    guest.apply(&plug);
+    guest.wait_for_usb(Event::UsbPlugged(NUMBER));
+    let size = guest.check(&format!(
+        "{present}; echo taille=$(cat /sys/block/sda/size)="
+    ));
+    assert!(size.contains("taille=2097152="), "{size}");
+    let speed = guest.check(
+        "mkfs.ext4 -q /dev/sda && mount /dev/sda /mnt/cle && head -c 300000000 /dev/urandom > a && \
+         time sh -c 'cp a /mnt/cle/a && sync' && md5sum a | sed s,a$,/mnt/cle/a, > a.md5",
+    );
+    println!("300 Mo vers la clé : {speed}");
+    guest.check("echo 3 > /proc/sys/vm/drop_caches; time md5sum -c a.md5");
+
+    // Une clé branchée empêche la pause, sans gêner la VM.
+    guest.apply(&[Input::Pause]);
+    guest.wait_for_usb(Event::PauseRefused);
+    guest.check("umount /mnt/cle");
+    guest.apply(&[Input::UnplugUsb(NUMBER)]);
+    guest.wait_for_usb(Event::UsbReleased(NUMBER));
+    guest.check(absent);
+
+    // Les prises marchent encore après une pause, et la clé a tout gardé.
+    let mut guest = guest.pause_and_resume(&state.0);
+    guest.apply(&plug);
+    guest.wait_for_usb(Event::UsbPlugged(NUMBER));
+    guest.check(&format!(
+        "{present}; mount /dev/sda /mnt/cle && md5sum -c a.md5"
+    ));
+    guest.check(QUIET_KERNEL);
+
+    // Retirée sans prévenir : la VM continue.
+    guest.apply(&[Input::UnplugUsb(NUMBER)]);
+    guest.wait_for_usb(Event::UsbReleased(NUMBER));
+    guest.check(&format!("{absent}; umount /mnt/cle"));
+    guest.apply(&remote::plug_usb("file absent").collect::<Vec<_>>());
+    guest.wait_for_usb(Event::UsbFailed);
     guest.send("poweroff\n");
     guest.wait_for_shutdown();
 }
@@ -549,13 +646,40 @@ fn shared_folder_works_both_ways() {
 #[ignore = "nécessite un hyperviseur actif, l'image Alpine et Internet"]
 fn installed_alpine_downloads_packages() {
     let disk = install("reseau");
-    let mut guest = Guest::boot_installed(&disk.0);
+    let inbox = TempFolder::new("depot");
+    let mut option = OsString::from("--inbox=");
+    option.push(&inbox.0);
+    let mut guest = Guest::boot_installed_with(&disk.0, &[&option]);
     guest.send(
         "ping -c 1 10.0.2.2 && apk update && apk add curl && curl -sI https://alpinelinux.org | head -1; echo fin-$?\n",
     );
     let output = guest.wait_for("fin-0");
     assert!(output.contains("OK: "), "{output}");
     assert!(output.contains("HTTP/"), "{output}");
+    // La VM dépose ensuite des fichiers sur l'hôte, sans dossier partagé.
+    let commands = [
+        "curl -s http://10.0.2.2 | grep -q Kernos",
+        "F=$(printf '/tmp/\\303\\251t\\303\\251 1.bin')",
+        "dd if=/dev/urandom of=\"$F\" bs=1M count=40 2> /dev/null",
+        "sha256sum \"$F\" | cut -c 1-64 > /tmp/empreinte",
+        "curl -sf -T \"$F\" http://10.0.2.2/",
+        "curl -sf -T /tmp/empreinte http://10.0.2.2/",
+        "! curl -sf -H 'Origin: http://ailleurs' -T /tmp/empreinte http://10.0.2.2/",
+    ];
+    let started = Instant::now();
+    commands
+        .iter()
+        .for_each(|command| drop(guest.check(command)));
+    println!("dépôt : {:?}", started.elapsed());
+    let hash = Command::new("certutil")
+        .arg("-hashfile")
+        .arg(inbox.0.join("été 1.bin"))
+        .arg("SHA256")
+        .output()
+        .unwrap();
+    let expected = std::fs::read_to_string(inbox.0.join("empreinte")).unwrap();
+    assert!(String::from_utf8_lossy(&hash.stdout).contains(expected.trim()));
+    assert_eq!(std::fs::read_dir(&inbox.0).unwrap().count(), 2);
     guest.wait_for(INSTALLED_PROMPT);
     guest.send("poweroff\n");
     guest.wait_for_shutdown();
@@ -599,6 +723,61 @@ fn sound_reaches_the_host_untouched() {
         .filter(|&at| recorded[at..].starts_with(expected))
         .collect();
     assert_eq!(plays.len(), 2, "{} octets reçus", recorded.len());
+}
+
+/// Le pilote Vulkan de Mesa dessine avec chaque carte graphique de l'hôte.
+#[test]
+#[ignore = "nécessite aussi une carte graphique avec Vulkan, et Internet"]
+fn linux_draws_with_vulkan() {
+    let libraries = repository().join("3d");
+    let mut guest = Guest::boot_uefi(&[
+        "--memory=2048".as_ref(),
+        "--read-only-disk".as_ref(),
+        iso().as_ref(),
+        "--display=1024x768".as_ref(),
+        "--resizable".as_ref(),
+        "--acceleration".as_ref(),
+        libraries.as_ref(),
+        "--vulkan".as_ref(),
+    ]);
+    guest.wait_for("login: ");
+    guest.send("root\n");
+    guest.wait_for("localhost:~# ");
+    guest.send(
+        "printf 'auto eth0\\niface eth0 inet dhcp\\n' > /etc/network/interfaces; \
+         rc-service networking start; setup-apkrepos -c -1; modprobe virtio_gpu; \
+         apk add -q --no-progress vulkan-loader mesa-vulkan-virtio vkmark; echo pret-$?\n",
+    );
+    guest.wait_for("pret-0");
+    guest.send("vkmark -L | grep -i uuid | sed 's/.*: *//' > cartes; echo liste-$?\n");
+    guest.wait_for("liste-0");
+    // Sur chaque carte du PC ; « vertex » et « texture » lisent la mémoire partagée.
+    guest.send(
+        "for carte in $(cat cartes); do vkmark --winsys headless -D $carte -b vertex:duration=1 \
+         -b texture:duration=1 -b shading:duration=1 -b cube:duration=1 || echo rate; done; \
+         echo fin-$((40 + 2))\n",
+    );
+    let output = guest.wait_for("fin-42");
+    println!("{output}");
+    let drawn = output.matches(" FPS: ").count();
+    assert!(drawn >= 4 && drawn.is_multiple_of(4), "{output}");
+    assert!(output.contains("Virtio-GPU Venus"), "{output}");
+    assert!(!output.contains("\nrate"), "{output}");
+    assert!(!output.contains(" FPS: 0 "), "{output}");
+
+    // La carte n'est pas perdue en route, et un redémarrage en plein dessin aboutit.
+    guest.send(
+        "for carte in $(cat cartes); do vkmark --winsys headless -D $carte \
+         -b shading:duration=15 || echo rate; done; echo long-$((40 + 2))\n",
+    );
+    let output = guest.wait_for("long-42");
+    println!("{output}");
+    assert!(!output.contains("\nrate"), "{output}");
+    guest.send("vkmark --winsys headless -b shading:duration=60 > /dev/null &\n");
+    guest.send("sleep 3; pidof vkmark && echo dessine-$?\n");
+    guest.wait_for("dessine-0");
+    guest.send("reboot -f\n");
+    assert_eq!(guest.wait_for_exit(), i32::from(vmm_cli::EXIT_REBOOT));
 }
 
 /// Une VM Linux au travail se fige et reprend, plusieurs fois.
@@ -892,7 +1071,8 @@ fn a_paused_windows_machine_resumes_where_it_was() {
     guest.wait_for_shutdown();
 }
 
-/// Le texte copié passe dans les deux sens, avec le programme des vrais bureaux.
+/// Texte et images passent dans les deux sens, et les fichiers vers la VM, avec le
+/// programme des vrais bureaux.
 #[test]
 #[ignore = "nécessite un hyperviseur actif, l'image Alpine et Internet"]
 fn clipboard_is_shared_both_ways() {
@@ -968,6 +1148,36 @@ fn clipboard_is_shared_both_ways() {
             Instant::now() < deadline,
             "texte jamais reçu après la pause"
         );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Des fichiers, dont le nom et le contenu doivent arriver intacts.
+    guest.check("killall spice-vdagent; mkdir recus; sleep 1; spice-vdagent -f /root/recus -o 0");
+    guest.check("sleep 2");
+    let folder = TempFolder::new("envoi");
+    let (big, image) = (
+        folder.0.join("gros fichier.txt"),
+        folder.0.join("photo.png"),
+    );
+    std::fs::write(&big, "ligne\n".repeat(10_000_000)).unwrap();
+    let mut pixels = b"\x89PNG\r\n\x1a\n".to_vec();
+    pixels.extend((0..3_000_000_u32).map(|i| (i / 5) as u8));
+    std::fs::write(&image, &pixels).unwrap();
+    let started = Instant::now();
+    assert_eq!(guest.send_files(&[&big, &image]), Transfer::Received);
+    println!("63 Mo vers la VM en {:?}", started.elapsed());
+    guest.check("yes ligne | head -n 10000000 | cmp - 'recus/gros fichier.txt'");
+    assert_eq!(guest.send_files(&[&folder.0]), Transfer::Failed);
+
+    // Une image, comparée au fichier qui vient d'arriver.
+    std::fs::copy(&image, &clipboard.0).unwrap();
+    guest.check("sleep 1; timeout 20 xclip -selection clipboard -t image/png -o >colle.png");
+    guest.check("cmp colle.png recus/photo.png");
+    guest.check("head -c 500000 recus/photo.png >b.png");
+    guest.check("xclip -selection clipboard -t image/png -i b.png");
+    let deadline = Instant::now() + TIMEOUT;
+    while std::fs::read(&clipboard.0).unwrap() != pixels[..500_000] {
+        assert!(Instant::now() < deadline, "image jamais reçue");
         std::thread::sleep(Duration::from_millis(50));
     }
     guest.send("poweroff\n");
@@ -1364,7 +1574,7 @@ fn machines_talk_through_the_simulated_lab() {
     println!("{}", left.wait_for("copie-0"));
 
     // Du PC simulé vers la VM derrière le routeur.
-    let echo = lab.ping(pc, "192.168.2.20".parse().unwrap());
+    let echo = lab.ping(pc, Ipv4Addr::new(192, 168, 2, 20));
     assert!(
         matches!(echo.outcome, Outcome::Reply { ttl: 63, .. }),
         "{echo:?}"

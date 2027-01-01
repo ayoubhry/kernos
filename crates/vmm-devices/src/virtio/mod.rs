@@ -70,14 +70,16 @@ pub trait VirtioDevice: Send + 'static {
     }
     /// Traite une requête et renvoie le nombre d'octets écrits chez l'invité.
     fn handle(&mut self, queue: usize, memory: &GuestMemoryMmap, chain: &Chain) -> u32;
-    /// Étape que doit atteindre un travail lancé par [`Self::handle`] avant que la
-    /// requête ne soit rendue à l'invité ; `None` pour la rendre aussitôt.
+    /// Travail lancé par [`Self::handle`] qui doit finir avant que la requête ne
+    /// soit rendue à l'invité ; `None` pour la rendre aussitôt.
     fn take_ticket(&mut self) -> Option<u64> {
         None
     }
-    /// Dernière étape atteinte, à relire après chaque [`Notifier::progress`].
-    fn reached(&mut self) -> u64 {
-        u64::MAX
+    /// Relève ce qui a avancé, après chaque [`Notifier::progress`].
+    fn advance(&mut self) {}
+    /// Ce travail était-il fini au dernier [`Self::advance`] ?
+    fn is_done(&self, _ticket: u64) -> bool {
+        true
     }
     /// Enregistre ou restaure ce que l'invité a changé.
     fn store(&mut self, _state: &mut Archive) -> state::Result {
@@ -118,7 +120,7 @@ impl Notifier {
         let _ = self.events.send(Event::Queue(queue));
     }
 
-    /// Fait relire [`VirtioDevice::reached`]. S'appelle depuis n'importe quel thread.
+    /// Provoque un [`VirtioDevice::advance`]. S'appelle depuis n'importe quel thread.
     #[cfg_attr(not(windows), expect(dead_code, reason = "seule la 3D s'en sert"))]
     pub fn progress(&self) {
         let _ = self.events.send(Event::Progress);
@@ -536,8 +538,14 @@ impl<D: VirtioDevice> Worker<D> {
 
     /// Rend les requêtes dont le travail est terminé.
     fn complete(&mut self) -> Result<(), InvalidQueue> {
-        let reached = self.device.reached();
-        while let Some(late) = self.late.pop_front_if(|late| late.ticket <= reached) {
+        self.device.advance();
+        let mut index = 0;
+        while let Some(late) = self.late.get(index) {
+            if !self.device.is_done(late.ticket) {
+                index += 1;
+                continue;
+            }
+            let late = self.late.remove(index).expect("trouvée juste avant");
             let mut queue = self.queues[late.queue].lock().unwrap();
             if late.resets == self.resets.load(Ordering::Relaxed)
                 && queue.push_used(&self.memory, &late.chain, late.written)?

@@ -77,6 +77,11 @@ impl PortWriter {
         }
         true
     }
+
+    /// Octets que l'invité n'a pas encore lus.
+    pub fn pending(&self) -> usize {
+        self.0.pending.lock().unwrap().data.len()
+    }
 }
 
 pub struct Port {

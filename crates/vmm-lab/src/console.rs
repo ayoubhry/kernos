@@ -2,13 +2,17 @@
 //! routeurs, de Windows pour les PC et serveurs. Les mots peuvent être abrégés.
 
 use std::fmt::Write as _;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::address::Address;
+use crate::address::{Address, Address6};
 use crate::engine::{Echo, Hop, Lab, Outcome};
 use crate::filter::{Acl, Rule};
+use crate::routing::{Eigrp, Neighbor, Ospf, OspfNetwork, Rip, Sharing, classful};
 use crate::services::{WEB, web_result};
-use crate::topology::{Device, End, Interface, Kind, Pool, PortMode, Range, Route, Router, Switch};
+use crate::topology::{
+    Device, End, Interface, Kind, NatPool, NatPorts, NatRule, NatSide, NatStatic, NatTarget, Pool,
+    PortMode, Range, Route, Route6, Router, Svi, Switch,
+};
 
 type Answer = Result<String, String>;
 
@@ -20,9 +24,14 @@ enum Mode {
     /// Ports du switch, ou interfaces du routeur, réglés ensemble.
     Interface(Vec<usize>),
     Vlan(u16),
+    /// Interface d'un switch dans ce VLAN.
+    Svi(u16),
     /// Plage DHCP, puis liste de filtrage, désignées par leur nom.
     Pool(String),
     Acl(String),
+    Rip,
+    Ospf,
+    Eigrp,
 }
 
 #[derive(Clone)]
@@ -45,20 +54,25 @@ const SERVER: u8 = 8;
 const HOST: u8 = PC | SERVER;
 const CISCO: u8 = SWITCH | ROUTER;
 
-const USER: u8 = 1;
-const ENABLED: u8 = 2;
-const EXEC: u8 = USER | ENABLED;
-const GLOBAL: u8 = 4;
-const INTERFACE: u8 = 8;
-const VLAN: u8 = 16;
-const POOL: u8 = 32;
-const ACL: u8 = 64;
-const CONFIG: u8 = GLOBAL | INTERFACE | VLAN | POOL | ACL;
-const ANY: u8 = EXEC | CONFIG;
+const USER: u16 = 1;
+const ENABLED: u16 = 2;
+const EXEC: u16 = USER | ENABLED;
+const GLOBAL: u16 = 4;
+const INTERFACE: u16 = 8;
+const VLAN: u16 = 16;
+const POOL: u16 = 32;
+const ACL: u16 = 64;
+const RIP: u16 = 128;
+const OSPF: u16 = 256;
+const EIGRP: u16 = 512;
+const SVI: u16 = 1024;
+const ROUTING: u16 = RIP | OSPF | EIGRP;
+const CONFIG: u16 = GLOBAL | INTERFACE | VLAN | SVI | POOL | ACL | ROUTING;
+const ANY: u16 = EXEC | CONFIG;
 
 struct Command {
     on: u8,
-    modes: u8,
+    modes: u16,
     /// `_` est un mot à fournir, `*` tout le reste de la ligne.
     pattern: &'static str,
     /// Ce qu'il faut fournir, puis ce que fait la commande.
@@ -85,6 +99,9 @@ const COMMANDS: &[Command] = commands! {
     HOST, ANY, "ip _ _ _", "adresse/24 passerelle dns", "Régler aussi le serveur DNS", Session::set_card;
     HOST, ANY, "ip _ _", "adresse/24 passerelle", "Régler l'adresse et la passerelle", Session::set_card;
     HOST, ANY, "ip _", "adresse/24", "Régler l'adresse, sans passerelle", Session::set_card;
+    HOST, ANY, "ipv6 auto", "", "Prendre l'adresse IPv6 qu'annonce un routeur", Session::set_card6;
+    HOST, ANY, "ipv6 _ _", "adresse/64 passerelle", "Régler l'adresse IPv6 et la passerelle", Session::set_card6;
+    HOST, ANY, "ipv6 _", "adresse/64", "Régler l'adresse IPv6", Session::set_card6;
     HOST, ANY, "nslookup _", "nom", "Demander une adresse au serveur DNS", Session::lookup;
     HOST, ANY, "curl _", "http://adresse", "Afficher une page web", Session::curl;
     HOST, ANY, "arp -a", "", "Afficher les adresses MAC apprises", Session::arp;
@@ -93,13 +110,36 @@ const COMMANDS: &[Command] = commands! {
     SWITCH, INTERFACE, "switchport mode trunk", "", "Port qui transporte plusieurs VLAN", |s, lab, _| s.set_ports(lab, |p| p.trunk = true);
     SWITCH, INTERFACE, "switchport access vlan _", "numéro", "VLAN de ce port", Session::access_vlan;
     SWITCH, INTERFACE, "switchport trunk allowed vlan _", "10,20 ou all", "VLAN que laisse passer le trunk", Session::allow_vlans;
+    SWITCH, SVI, "ip address _ _", "adresse masque", "Régler l'adresse du switch", Session::set_svi;
+    SWITCH, SVI, "ip address _", "adresse/24", "Régler l'adresse du switch", Session::set_svi;
+    SWITCH, SVI, "no ip address", "", "Retirer l'adresse", |s, lab, _| s.change_svi(lab, |svi| svi.address = None);
+    SWITCH, SVI, "no shutdown", "", "Allumer l'interface", |s, lab, _| s.change_svi(lab, |svi| svi.enabled = true);
+    SWITCH, SVI, "shutdown", "", "Éteindre l'interface", |s, lab, _| s.change_svi(lab, |svi| svi.enabled = false);
     ROUTER, INTERFACE, "ip address _ _", "adresse masque", "Régler l'adresse de l'interface", Session::set_address;
     ROUTER, INTERFACE, "ip address _", "adresse/24", "Régler l'adresse de l'interface", Session::set_address;
     ROUTER, INTERFACE, "no ip address", "", "Retirer l'adresse", Session::clear_address;
+    ROUTER, INTERFACE, "ipv6 address _ link-local", "fe80::1", "Choisir l'adresse de lien local", Session::set_local6;
+    ROUTER, INTERFACE, "ipv6 address _ eui-64", "réseau/64", "Adresse IPv6 complétée avec la MAC", |s, lab, args| s.add_address6(lab, args, true);
+    ROUTER, INTERFACE, "ipv6 address _", "adresse/64", "Ajouter une adresse IPv6", |s, lab, args| s.add_address6(lab, args, false);
+    ROUTER, INTERFACE, "no ipv6 address _ link-local", "fe80::1", "Revenir à l'adresse de lien local habituelle", |s, lab, _| s.change_interfaces(lab, |i| i.local6 = None);
+    ROUTER, INTERFACE, "no ipv6 address _", "adresse/64", "Retirer cette adresse IPv6", Session::remove_address6;
+    ROUTER, INTERFACE, "no ipv6 address", "", "Retirer toutes les adresses IPv6", |s, lab, _| s.change_interfaces(lab, |i| { i.addresses6.clear(); i.local6 = None; });
+    ROUTER, INTERFACE, "ipv6 enable", "", "Parler IPv6, même sans adresse globale", |s, lab, _| s.change_interfaces(lab, |i| i.enabled6 = true);
+    ROUTER, INTERFACE, "no ipv6 enable", "", "Ne plus parler IPv6 sans adresse globale", |s, lab, _| s.change_interfaces(lab, |i| i.enabled6 = false);
     ROUTER, INTERFACE, "ip access-group _ _", "liste in|out", "Filtrer ce qui entre ou sort ici", Session::filter;
     ROUTER, INTERFACE, "no ip access-group _ _", "liste in|out", "Ne plus filtrer", Session::unfilter;
     ROUTER, INTERFACE, "ip helper-address _", "adresse", "Transmettre les demandes DHCP à ce serveur", Session::set_helper;
     ROUTER, INTERFACE, "no ip helper-address", "", "Ne plus transmettre les demandes DHCP", Session::set_helper;
+    ROUTER, INTERFACE, "ip nat inside", "", "Côté intérieur du NAT", |s, lab, _| s.set_side(lab, Some(NatSide::Inside));
+    ROUTER, INTERFACE, "ip nat outside", "", "Côté extérieur du NAT", |s, lab, _| s.set_side(lab, Some(NatSide::Outside));
+    ROUTER, INTERFACE, "no ip nat inside", "", "Hors du NAT", |s, lab, _| s.set_side(lab, None);
+    ROUTER, INTERFACE, "no ip nat outside", "", "Hors du NAT", |s, lab, _| s.set_side(lab, None);
+    ROUTER, INTERFACE, "ip ospf cost _", "nombre", "Coût de cette interface pour OSPF", Session::set_cost;
+    ROUTER, INTERFACE, "no ip ospf cost", "", "Revenir au coût habituel", Session::set_cost;
+    ROUTER, INTERFACE, "bandwidth _", "kbit/s", "Débit annoncé à OSPF et à EIGRP", |s, lab, args| s.set_speed(lab, args, |i| &mut i.bandwidth);
+    ROUTER, INTERFACE, "no bandwidth", "", "Revenir au débit habituel", |s, lab, args| s.set_speed(lab, args, |i| &mut i.bandwidth);
+    ROUTER, INTERFACE, "delay _", "dizaines de µs", "Délai annoncé à EIGRP", |s, lab, args| s.set_speed(lab, args, |i| &mut i.delay);
+    ROUTER, INTERFACE, "no delay", "", "Revenir au délai habituel", |s, lab, args| s.set_speed(lab, args, |i| &mut i.delay);
     ROUTER, INTERFACE, "encapsulation dot1q _", "numéro", "VLAN de la sous-interface", Session::encapsulate;
     CISCO, INTERFACE, "no shutdown", "", "Allumer l'interface", |s, lab, _| s.power(lab, true);
     CISCO, INTERFACE, "shutdown", "", "Éteindre l'interface", |s, lab, _| s.power(lab, false);
@@ -113,18 +153,73 @@ const COMMANDS: &[Command] = commands! {
     ROUTER, ACL, "permit *", "protocole source destination", "Laisser passer", |s, lab, args| s.add_rule(lab, "permit", args);
     ROUTER, ACL, "deny *", "protocole source destination", "Bloquer", |s, lab, args| s.add_rule(lab, "deny", args);
     ROUTER, ACL, "no _", "numéro", "Retirer une règle", Session::remove_rule;
+    ROUTER, RIP, "version _", "1 ou 2", "Version de RIP : la 2 connaît les masques", Session::rip_version;
+    ROUTER, RIP, "network _", "réseau", "Réseau à annoncer, comme 192.168.1.0", |s, lab, args| s.rip_network(lab, args, true);
+    ROUTER, RIP, "no network _", "réseau", "Ne plus annoncer ce réseau", |s, lab, args| s.rip_network(lab, args, false);
+    ROUTER, RIP, "auto-summary", "", "Résumer les sous-réseaux à leur classe", |s, lab, _| s.summarize(lab, true);
+    ROUTER, RIP, "no auto-summary", "", "Annoncer chaque sous-réseau", |s, lab, _| s.summarize(lab, false);
+    ROUTER, OSPF, "network _ _ area _", "réseau masque-inversé zone", "Interfaces qui participent", |s, lab, args| s.ospf_network(lab, args, true);
+    ROUTER, OSPF, "no network _ _ area _", "réseau masque-inversé zone", "Retirer ces interfaces", |s, lab, args| s.ospf_network(lab, args, false);
+    ROUTER, EIGRP, "network _ _", "réseau masque-inversé", "Interfaces qui participent", |s, lab, args| s.eigrp_network(lab, args, true);
+    ROUTER, EIGRP, "network _", "réseau", "Interfaces qui participent", |s, lab, args| s.eigrp_network(lab, args, true);
+    ROUTER, EIGRP, "no network _ _", "réseau masque-inversé", "Retirer ces interfaces", |s, lab, args| s.eigrp_network(lab, args, false);
+    ROUTER, EIGRP, "no network _", "réseau", "Retirer ces interfaces", |s, lab, args| s.eigrp_network(lab, args, false);
+    ROUTER, EIGRP, "eigrp router-id _", "adresse", "Identifiant de ce routeur", Session::eigrp_id;
+    ROUTER, EIGRP, "no auto-summary", "", "Annoncer chaque sous-réseau (déjà le cas ici)", |_, _, _| Ok(String::new());
+    ROUTER, ROUTING, "passive-interface *", "interface", "Ne rien annoncer par cette interface", |s, lab, args| s.set_passive(lab, args, true);
+    ROUTER, ROUTING, "no passive-interface *", "interface", "Annoncer aussi par cette interface", |s, lab, args| s.set_passive(lab, args, false);
+    ROUTER, RIP | OSPF, "default-information originate", "", "Annoncer une route par défaut", |s, lab, _| s.share(lab, |p| p.default_route = true);
+    ROUTER, RIP | OSPF, "no default-information originate", "", "Ne plus annoncer de route par défaut", |s, lab, _| s.share(lab, |p| p.default_route = false);
+    ROUTER, OSPF, "redistribute static subnets", "", "Annoncer les routes ajoutées à la main", |s, lab, _| s.share(lab, |p| p.statics = true);
+    ROUTER, OSPF, "redistribute connected subnets", "", "Annoncer les réseaux reliés", |s, lab, _| s.share(lab, |p| p.connected = true);
+    ROUTER, ROUTING, "redistribute static", "", "Annoncer les routes ajoutées à la main", |s, lab, _| s.share(lab, |p| p.statics = true);
+    ROUTER, ROUTING, "redistribute connected", "", "Annoncer les réseaux reliés", |s, lab, _| s.share(lab, |p| p.connected = true);
+    ROUTER, ROUTING, "no redistribute static", "", "Ne plus les annoncer", |s, lab, _| s.share(lab, |p| p.statics = false);
+    ROUTER, ROUTING, "no redistribute connected", "", "Ne plus les annoncer", |s, lab, _| s.share(lab, |p| p.connected = false);
 
     CISCO, EXEC, "enable", "", "Passer en mode privilégié", |s, _, _| s.enter(Mode::Enabled);
     CISCO, ENABLED, "configure terminal", "", "Passer en mode de configuration", |s, _, _| s.enter(Mode::Config);
     CISCO, CONFIG, "interface range _", "fa0/1-4", "Régler plusieurs interfaces", Session::choose_interfaces;
     CISCO, CONFIG, "interface *", "nom", "Régler une interface", Session::choose_interfaces;
-    ROUTER, CONFIG, "no interface *", "sous-interface", "Supprimer une sous-interface", Session::remove_interface;
+    ROUTER, CONFIG, "no interface *", "nom", "Supprimer une sous-interface ou une loopback", Session::remove_interface;
+    SWITCH, CONFIG, "no interface *", "vlan 10", "Retirer l'adresse du switch dans ce VLAN", Session::remove_svi;
+    SWITCH, CONFIG, "ip default-gateway _", "adresse", "Routeur par lequel le switch répond au loin", Session::set_gateway;
+    SWITCH, CONFIG, "no ip default-gateway", "", "Retirer la passerelle", Session::set_gateway;
     SWITCH, CONFIG, "vlan _", "numéro", "Créer un VLAN et le régler", Session::choose_vlan;
     SWITCH, CONFIG, "no vlan _", "numéro", "Supprimer un VLAN", Session::remove_vlan;
+    ROUTER, CONFIG, "router rip", "", "Apprendre les routes par RIP", Session::open_rip;
+    ROUTER, CONFIG, "no router rip", "", "Arrêter RIP", Session::close_rip;
+    ROUTER, CONFIG, "router ospf _", "numéro", "Apprendre les routes par OSPF", Session::open_ospf;
+    ROUTER, CONFIG, "no router ospf _", "numéro", "Arrêter OSPF", Session::close_ospf;
+    ROUTER, CONFIG, "router eigrp _", "numéro", "Apprendre les routes par EIGRP", Session::open_eigrp;
+    ROUTER, CONFIG, "no router eigrp _", "numéro", "Arrêter EIGRP", Session::close_eigrp;
+    // Après « router rip », dont « router » est aussi l'abréviation.
+    ROUTER, OSPF, "router-id _", "adresse", "Identifiant de ce routeur", Session::ospf_id;
+    ROUTER, CONFIG, "ip nat pool _ _ _ netmask _", "nom première dernière masque", "Adresses publiques à donner", Session::add_nat_pool;
+    ROUTER, CONFIG, "no ip nat pool _", "nom", "Supprimer ces adresses", Session::remove_nat_pool;
+    ROUTER, CONFIG, "ip nat inside source static tcp _ _ _ _", "adresse port publique port", "Rediriger un port vers l'intérieur", |s, lab, args| s.nat_static(lab, args, Some(true), true);
+    ROUTER, CONFIG, "ip nat inside source static udp _ _ _ _", "adresse port publique port", "Rediriger un port vers l'intérieur", |s, lab, args| s.nat_static(lab, args, Some(false), true);
+    ROUTER, CONFIG, "ip nat inside source static _ _", "adresse publique", "Adresse publique d'un appareil", |s, lab, args| s.nat_static(lab, args, None, true);
+    ROUTER, CONFIG, "no ip nat inside source static tcp _ _ _ _", "adresse port publique port", "Ne plus rediriger", |s, lab, args| s.nat_static(lab, args, Some(true), false);
+    ROUTER, CONFIG, "no ip nat inside source static udp _ _ _ _", "adresse port publique port", "Ne plus rediriger", |s, lab, args| s.nat_static(lab, args, Some(false), false);
+    ROUTER, CONFIG, "no ip nat inside source static _ _", "adresse publique", "Retirer cette adresse publique", |s, lab, args| s.nat_static(lab, args, None, false);
+    ROUTER, CONFIG, "ip nat inside source list _ interface _ overload", "liste interface", "Partager l'adresse d'une interface", |s, lab, args| s.add_nat_rule(lab, args, true, true);
+    ROUTER, CONFIG, "ip nat inside source list _ pool _ overload", "liste plage", "Partager les adresses d'une plage", |s, lab, args| s.add_nat_rule(lab, args, false, true);
+    ROUTER, CONFIG, "ip nat inside source list _ pool _", "liste plage", "Donner une adresse publique à chacun", |s, lab, args| s.add_nat_rule(lab, args, false, false);
+    ROUTER, CONFIG, "no ip nat inside source list _", "liste", "Ne plus traduire ces adresses", Session::remove_nat_rule;
+    ROUTER, CONFIG, "no ip nat inside source list _ *", "liste …", "Ne plus traduire ces adresses", Session::remove_nat_rule;
+    ROUTER, CONFIG, "ip route _ _ _ _", "réseau masque passerelle distance", "Ajouter une route de secours", Session::add_route;
     ROUTER, CONFIG, "ip route _ _ _", "réseau masque passerelle", "Ajouter une route", Session::add_route;
     ROUTER, CONFIG, "ip route _ _", "réseau/24 passerelle", "Ajouter une route", Session::add_route;
+    ROUTER, CONFIG, "no ip route _ _ _ _", "réseau masque passerelle distance", "Retirer une route", Session::remove_route;
     ROUTER, CONFIG, "no ip route _ _ _", "réseau masque passerelle", "Retirer une route", Session::remove_route;
     ROUTER, CONFIG, "no ip route _ _", "réseau/24 passerelle", "Retirer une route", Session::remove_route;
+    ROUTER, CONFIG, "ipv6 unicast-routing", "", "Transmettre l'IPv6, et l'annoncer aux appareils", |s, lab, _| { s.router(lab)?.unicast6 = true; Ok(String::new()) };
+    ROUTER, CONFIG, "no ipv6 unicast-routing", "", "Ne plus transmettre l'IPv6", |s, lab, _| { s.router(lab)?.unicast6 = false; Ok(String::new()) };
+    ROUTER, CONFIG, "ipv6 route _ _ _", "réseau/64 interface passerelle", "Ajouter une route IPv6", Session::add_route6;
+    ROUTER, CONFIG, "ipv6 route _ _", "réseau/64 passerelle", "Ajouter une route IPv6", Session::add_route6;
+    ROUTER, CONFIG, "no ipv6 route _ _ _", "réseau/64 interface passerelle", "Retirer une route IPv6", Session::remove_route6;
+    ROUTER, CONFIG, "no ipv6 route _ _", "réseau/64 passerelle", "Retirer une route IPv6", Session::remove_route6;
     ROUTER, CONFIG, "ip dhcp pool _", "nom", "Régler une plage DHCP", Session::choose_pool;
     ROUTER, CONFIG, "no ip dhcp pool _", "nom", "Supprimer une plage DHCP", Session::remove_pool;
     ROUTER, CONFIG, "ip dhcp excluded-address _ _", "première dernière", "Adresses à ne pas donner", Session::exclude;
@@ -140,8 +235,8 @@ const COMMANDS: &[Command] = commands! {
     CISCO, CONFIG, "hostname _", "nom", "Renommer l'appareil", Session::rename;
     CISCO, CONFIG, "do *", "commande", "Lancer une commande du mode privilégié", Session::do_exec;
 
-    ROUTER, EXEC, "ping _", "adresse", "Tester la liaison avec une adresse", Session::ping;
-    ROUTER, EXEC, "traceroute _", "adresse", "Lister les routeurs traversés", Session::trace;
+    CISCO, EXEC, "ping _", "adresse", "Tester la liaison avec une adresse", Session::ping;
+    CISCO, EXEC, "traceroute _", "adresse", "Lister les routeurs traversés", Session::trace;
     CISCO, ENABLED, "show running-config", "", "Configuration complète", Session::running_config;
     SWITCH, EXEC, "show vlan brief", "", "VLAN et leurs ports", Session::show_vlans;
     SWITCH, EXEC, "show vlan", "", "VLAN et leurs ports", Session::show_vlans;
@@ -149,11 +244,20 @@ const COMMANDS: &[Command] = commands! {
     SWITCH, EXEC, "show interfaces trunk", "", "Trunks", Session::show_trunks;
     SWITCH, EXEC, "show interfaces status", "", "État des ports", Session::show_ports;
     SWITCH, EXEC, "show spanning-tree", "", "Ports coupés pour éviter les boucles", Session::show_tree;
-    ROUTER, EXEC, "show ip interface brief", "", "Adresses et état des interfaces", Session::show_addresses;
+    CISCO, EXEC, "show ip interface brief", "", "Adresses et état des interfaces", Session::show_addresses;
     ROUTER, EXEC, "show ip route", "", "Table de routage", Session::show_routes;
+    ROUTER, EXEC, "show ip protocols", "", "Réglages de RIP, d'OSPF et d'EIGRP", Session::show_protocols;
+    ROUTER, EXEC, "show ip ospf neighbor", "", "Routeurs voisins par OSPF", Session::show_neighbors;
+    ROUTER, EXEC, "show ip eigrp neighbors", "", "Routeurs voisins par EIGRP", Session::show_eigrp;
+    ROUTER, EXEC, "show ip nat translations", "", "Adresses traduites", Session::show_translations;
+    ROUTER, EXEC, "show ip nat statistics", "", "Réglages et activité du NAT", Session::show_nat;
+    ROUTER, ENABLED, "clear ip nat translation _", "*", "Oublier les traductions", Session::clear_translations;
     ROUTER, EXEC, "show ip dhcp binding", "", "Adresses données par le DHCP", Session::show_bindings;
+    ROUTER, EXEC, "show ipv6 interface brief", "", "Adresses IPv6 des interfaces", Session::show_addresses6;
+    ROUTER, EXEC, "show ipv6 route", "", "Table de routage IPv6", Session::show_routes6;
+    ROUTER, EXEC, "show ipv6 neighbors", "", "Adresses MAC apprises en IPv6", Session::show_neighbors6;
     ROUTER, EXEC, "show access-lists", "", "Listes de filtrage et paquets concernés", Session::show_acls;
-    ROUTER, EXEC, "show arp", "", "Adresses MAC apprises", Session::arp;
+    CISCO, EXEC, "show arp", "", "Adresses MAC apprises", Session::arp;
     CISCO, ENABLED, "write memory", "", "Enregistrer (Kernos le fait déjà)", |_, _, _| Ok("[OK]".into());
     CISCO, ENABLED, "write", "", "Enregistrer (Kernos le fait déjà)", |_, _, _| Ok("[OK]".into());
     CISCO, ENABLED, "copy running-config startup-config", "", "Enregistrer (Kernos le fait déjà)", |_, _, _| Ok("[OK]".into());
@@ -174,6 +278,10 @@ fn is_literal(word: &str) -> bool {
 }
 
 fn abbreviates(word: &str, full: &str) -> bool {
+    // « ip » est un mot entier, pas le début de celui-ci.
+    if full == "ipv6" && word.len() < 3 {
+        return false;
+    }
     !word.is_empty() && full.starts_with(&word.to_lowercase())
 }
 
@@ -235,13 +343,22 @@ fn parse_ip(text: &str) -> Result<Ipv4Addr, String> {
         .map_err(|_| format!("« {text} » n'est pas une adresse IP"))
 }
 
+fn parse_ip6(text: &str) -> Result<Ipv6Addr, String> {
+    text.parse()
+        .map_err(|_| format!("« {text} » n'est pas une adresse IPv6"))
+}
+
 fn join(numbers: &[u16]) -> String {
     let texts: Vec<_> = numbers.iter().map(u16::to_string).collect();
     texts.join(",")
 }
 
-fn long_name(interface: &Interface) -> String {
-    interface.name().replacen('G', "GigabitEthernet", 1)
+/// Nom entier d'une interface, depuis son nom court.
+fn long_name(name: &str) -> String {
+    match name.strip_prefix("Lo") {
+        Some(number) => format!("Loopback{number}"),
+        None => name.replacen('G', "GigabitEthernet", 1),
+    }
 }
 
 impl Session {
@@ -273,7 +390,7 @@ impl Session {
                 }
             }
             (_, Mode::Interface(list)) if list.len() > 1 => "(config-if-range)#",
-            (_, Mode::Interface(_)) => "(config-if)#",
+            (_, Mode::Interface(_) | Mode::Svi(_)) => "(config-if)#",
             (_, Mode::Vlan(_)) => "(config-vlan)#",
             (_, Mode::Pool(_)) => "(dhcp-config)#",
             (Kind::Router(router), Mode::Acl(name)) => match router.acl(name) {
@@ -281,6 +398,7 @@ impl Session {
                 _ => "(config-std-nacl)#",
             },
             (_, Mode::Acl(_)) => "#",
+            (_, Mode::Rip | Mode::Ospf | Mode::Eigrp) => "(config-router)#",
         };
         format!("{}{end}", device.name)
     }
@@ -301,6 +419,10 @@ impl Session {
             Mode::Vlan(_) => VLAN,
             Mode::Pool(_) => POOL,
             Mode::Acl(_) => ACL,
+            Mode::Rip => RIP,
+            Mode::Ospf => OSPF,
+            Mode::Eigrp => EIGRP,
+            Mode::Svi(_) => SVI,
         };
         let usable = move |c: &&Command| c.on & on != 0 && c.modes & mode != 0;
         COMMANDS.iter().filter(usable)
@@ -352,6 +474,12 @@ impl Session {
                 router.dhcp.pools.iter().any(|pool| pool.name == *name)
             }
             (Mode::Acl(name), Some(Kind::Router(router))) => router.acl(name).is_some(),
+            (Mode::Rip, Some(Kind::Router(router))) => router.rip.is_some(),
+            (Mode::Ospf, Some(Kind::Router(router))) => router.ospf.is_some(),
+            (Mode::Eigrp, Some(Kind::Router(router))) => router.eigrp.is_some(),
+            (Mode::Svi(vlan), Some(Kind::Switch(switch))) => {
+                switch.svis.iter().any(|svi| svi.vlan == *vlan)
+            }
             _ => true,
         };
         if !exists {
@@ -434,7 +562,7 @@ impl Session {
         self.enter(match self.mode {
             Mode::User | Mode::Enabled => Mode::User,
             Mode::Config => Mode::Enabled,
-            Mode::Interface(_) | Mode::Vlan(_) | Mode::Pool(_) | Mode::Acl(_) => Mode::Config,
+            _ => Mode::Config,
         })
     }
 
@@ -475,19 +603,32 @@ impl Session {
 
     fn ipconfig(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
         let card = lab.card(self.device).ok_or("réservé aux PC")?;
+        let six = lab.card6(self.device).map_or_else(String::new, |card| {
+            let mut text = format!("\n   Adresse IPv6 de lien local : {}", card.local);
+            if let Some(address) = card.address {
+                let origin = if card.auto { " (automatique)" } else { "" };
+                let _ = write!(text, "\n   Adresse IPv6 . . . . . . . : {address}{origin}");
+            }
+            if let Some(gateway) = card.gateway {
+                let _ = write!(text, "\n   Passerelle IPv6. . . . . . : {gateway}");
+            }
+            text
+        });
         let Some(address) = card.address else {
-            return Ok(match card.auto {
-                true => "Aucune adresse IP : aucun serveur DHCP n'a répondu.\n\
-                         Réessayez avec « ipconfig /renew »."
-                    .into(),
-                false => "Aucune adresse IP. Réglez-la dans le volet, ou avec « ip ».".into(),
-            });
+            let text = match card.auto {
+                true => {
+                    "Aucune adresse IPv4 : aucun serveur DHCP n'a répondu.\n\
+                     Réessayez avec « ipconfig /renew »."
+                }
+                false => "Aucune adresse IPv4. Réglez-la dans le volet, ou avec « ip ».",
+            };
+            return Ok(text.to_owned() + &six);
         };
         let or_none = |ip: Option<Ipv4Addr>| ip.map_or("aucun".into(), |ip| ip.to_string());
         Ok(format!(
             "   DHCP activé. . . . . . . . : {}\n   Adresse IPv4 . . . . . . . : {}\n   \
              Masque de sous-réseau. . . : {}\n   Passerelle par défaut. . . : {}\n   \
-             Serveur DNS. . . . . . . . : {}\n   Adresse physique . . . . . : {}",
+             Serveur DNS. . . . . . . . : {}\n   Adresse physique . . . . . : {}{six}",
             if card.auto { "oui" } else { "non" },
             address.ip(),
             address.subnet().mask(),
@@ -514,10 +655,22 @@ impl Session {
         Ok(String::new())
     }
 
+    /// Sans adresse, celle d'un routeur sert.
+    fn set_card6(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let address = args.first().map(|text| text.parse()).transpose()?;
+        let gateway = args.get(1).map(|text| parse_ip6(text)).transpose()?;
+        if let Some(card) = self.device(lab)?.kind.card_mut() {
+            (card.address6, card.gateway6) = (address, gateway);
+        }
+        Ok(String::new())
+    }
+
     fn use_dhcp(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
         if let Some(card) = self.device(lab)?.kind.card_mut() {
             *card = crate::Pc {
                 auto: true,
+                address6: card.address6,
+                gateway6: card.gateway6,
                 ..crate::Pc::default()
             };
         }
@@ -538,16 +691,16 @@ impl Session {
     }
 
     /// Adresse écrite telle quelle, ou donnée par le DNS.
-    fn find(&mut self, lab: &mut Lab, text: &str) -> Result<Ipv4Addr, String> {
+    fn find(&mut self, lab: &mut Lab, text: &str) -> Result<IpAddr, String> {
         if let Ok(ip) = text.parse() {
             return Ok(ip);
         }
         if lab.card(self.device).is_none() {
-            return parse_ip(text);
+            return parse_ip(text).map(IpAddr::V4);
         }
         let (mut echo, found) = lab.resolve(self.device, text)?;
         if let Some(ip) = found {
-            return Ok(ip);
+            return Ok(ip.into());
         }
         self.hops = std::mem::take(&mut echo.hops);
         Err(match echo.outcome {
@@ -583,7 +736,9 @@ impl Session {
             }
             None => (place, WEB),
         };
-        let to = self.find(lab, host)?;
+        let IpAddr::V4(to) = self.find(lab, host)? else {
+            return Err("Les pages web ne se lisent ici qu'en IPv4".into());
+        };
         let mut echo = lab.fetch(self.device, (to, port), place, &format!("/{path}"));
         self.hops = std::mem::take(&mut echo.hops);
         if !matches!(echo.outcome, Outcome::Reply { .. }) {
@@ -608,7 +763,7 @@ impl Session {
 
     fn ping(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
         let to = self.find(lab, &args[0])?;
-        let cisco = matches!(self.device(lab)?.kind, Kind::Router(_));
+        let cisco = matches!(self.device(lab)?.kind, Kind::Router(_) | Kind::Switch(_));
         let count = if cisco { 5 } else { 4 };
         let mut echoes: Vec<Echo> = Vec::new();
         for _ in 0..count {
@@ -699,6 +854,11 @@ impl Session {
         let list = match &mut self.device(lab)?.kind {
             Kind::Pc(_) | Kind::Server(_) | Kind::Vm(_) => return Err(unknown()),
             Kind::Switch(switch) => {
+                if let Some(vlan) = port_number(&text, "vlan", "") {
+                    let vlan = vlan_number(vlan)?;
+                    switch.open_svi(vlan);
+                    return self.enter(Mode::Svi(vlan));
+                }
                 let numbers = port_number(&text, "fastethernet", "0/").and_then(number_list);
                 let numbers = numbers.ok_or_else(unknown)?;
                 if numbers
@@ -713,6 +873,11 @@ impl Session {
                 numbers.iter().map(|&n| usize::from(n) - 1).collect()
             }
             Kind::Router(router) => {
+                if let Some(number) = port_number(&text, "loopback", "") {
+                    let number = number.parse().map_err(|_| unknown())?;
+                    let place = router.open_loopback(number);
+                    return self.enter(Mode::Interface(vec![place]));
+                }
                 let number = port_number(&text, "gigabitethernet", "0/").ok_or_else(unknown)?;
                 if let Some((port, sub)) = number.split_once('.') {
                     let port: u8 = port.parse().map_err(|_| unknown())?;
@@ -733,14 +898,15 @@ impl Session {
     }
 
     fn remove_interface(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
-        let text = args[0].to_lowercase();
         let router = self.router(lab)?;
-        let wanted = port_number(&text, "gigabitethernet", "").map(|n| format!("G{n}"));
+        let wanted = short_name(&args[0]);
+        let can_go = |i: &Interface| i.sub.is_some() || i.loopback.is_some();
         let place = router
             .interfaces
             .iter()
-            .position(|i| i.sub.is_some() && Some(i.name()) == wanted);
-        let place = place.ok_or("Seule une sous-interface existante se supprime")?;
+            .position(|i| can_go(i) && Some(i.name()) == wanted);
+        let place =
+            place.ok_or("Seule une sous-interface ou une loopback existante se supprime")?;
         router.interfaces.remove(place);
         self.enter(Mode::Config)
     }
@@ -804,6 +970,41 @@ impl Session {
         if let Some(vlan) = vlans.iter_mut().find(|v| mode == Mode::Vlan(v.id)) {
             vlan.name.clone_from(&args[0]);
         }
+        Ok(String::new())
+    }
+
+    /// Change l'interface du switch que règle ce mode.
+    fn change_svi(&mut self, lab: &mut Lab, change: impl FnOnce(&mut Svi)) -> Answer {
+        if let Mode::Svi(vlan) = self.mode {
+            change(self.switch(lab)?.open_svi(vlan));
+        }
+        Ok(String::new())
+    }
+
+    fn set_svi(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let Mode::Svi(vlan) = self.mode else {
+            return Err("réservé à une interface vlan".into());
+        };
+        let switch = self.switch(lab)?;
+        switch.set_address(vlan, args.join(" ").parse()?)?;
+        Ok(match switch.has_vlan(vlan) {
+            true => String::new(),
+            false => format!("Sans effet tant que le VLAN {vlan} n'existe pas"),
+        })
+    }
+
+    fn remove_svi(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let vlan = port_number(&args[0].to_lowercase(), "vlan", "").map(vlan_number);
+        let vlan = vlan.ok_or("Seule une interface vlan se supprime")??;
+        let svis = &mut self.switch(lab)?.svis;
+        let place = svis.iter().position(|svi| svi.vlan == vlan);
+        svis.remove(place.ok_or("Cette interface n'existe pas")?);
+        self.enter(Mode::Config)
+    }
+
+    fn set_gateway(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let gateway = args.first().map(|ip| parse_ip(ip)).transpose()?;
+        self.switch(lab)?.gateway = gateway;
         Ok(String::new())
     }
 
@@ -912,8 +1113,136 @@ impl Session {
         if interface.sub.is_some() && interface.vlan.is_none() {
             return Err("Donnez d'abord son VLAN, avec « encapsulation dot1q »".into());
         }
-        router.set_address(index, args.join(" ").parse()?)?;
+        let address = interface.parse_address(&args.join(" "))?;
+        router.set_address(index, address)?;
         Ok(String::new())
+    }
+
+    fn change_interfaces(&mut self, lab: &mut Lab, change: impl Fn(&mut Interface)) -> Answer {
+        let list = self.chosen();
+        let router = self.router(lab)?;
+        for index in list {
+            change(&mut router.interfaces[index]);
+        }
+        Ok(String::new())
+    }
+
+    fn add_address6(&mut self, lab: &mut Lab, args: &[String], complete: bool) -> Answer {
+        let index = self.one_interface()?;
+        let device = self.device;
+        let router = self.router(lab)?;
+        let address: Address6 = match complete {
+            true => {
+                let network: crate::Subnet6 = args[0].parse()?;
+                if network.prefix_len() != 64 {
+                    return Err("« eui-64 » demande un réseau en /64".into());
+                }
+                network.complete(crate::Mac::of(device, router.interfaces[index].port))
+            }
+            false => args[0].parse()?,
+        };
+        router.add_address6(index, address)?;
+        Ok(String::new())
+    }
+
+    fn remove_address6(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let address: Address6 = args[0].parse()?;
+        self.change_interfaces(lab, |i| i.addresses6.retain(|other| *other != address))
+    }
+
+    fn set_local6(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let ip = parse_ip6(&args[0])?;
+        if !ip.is_unicast_link_local() {
+            return Err("Une adresse de lien local commence par fe80".into());
+        }
+        self.change_interfaces(lab, |i| i.local6 = Some(ip))
+    }
+
+    /// `réseau [interface] passerelle`.
+    fn route6(&self, lab: &mut Lab, args: &[String]) -> Result<Route6, String> {
+        let interface = match args {
+            [_, name, _] => Some(interface_name(self.router(lab)?, name)?),
+            _ => None,
+        };
+        Ok(Route6 {
+            to: args[0].parse()?,
+            via: parse_ip6(&args[args.len() - 1])?,
+            interface,
+        })
+    }
+
+    fn add_route6(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let route = self.route6(lab, args)?;
+        let router = self.router(lab)?;
+        router.add_route6(route)?;
+        Ok(match router.unicast6 {
+            true => String::new(),
+            false => "Il manque « ipv6 unicast-routing » pour transmettre l'IPv6".into(),
+        })
+    }
+
+    fn remove_route6(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let route = self.route6(lab, args)?;
+        let routes = &mut self.router(lab)?.routes6;
+        let place = routes.iter().position(|other| *other == route);
+        routes.remove(place.ok_or("Cette route n'existe pas")?);
+        Ok(String::new())
+    }
+
+    fn show_addresses6(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
+        let device = self.device;
+        let interfaces = self.router(lab)?.interfaces.clone();
+        let lines = interfaces.iter().map(|interface| {
+            let state = match (interface.enabled, lab.topology.is_ready(device, interface)) {
+                (false, _) => "administratively down",
+                (true, false) => "down",
+                (true, true) => "up",
+            };
+            let mut text = format!("{:<26}{state}", long_name(&interface.name()));
+            if !interface.speaks6() {
+                text += "\n    unassigned";
+                return text;
+            }
+            let _ = write!(text, "\n    {}", interface.local_address(device));
+            for address in &interface.addresses6 {
+                let _ = write!(text, "\n    {}", address.ip());
+            }
+            text
+        });
+        Ok(lines.collect::<Vec<_>>().join("\n"))
+    }
+
+    fn show_routes6(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
+        let forwards = self.router(lab)?.unicast6;
+        let mut text = String::from("C : relié directement, S : route ajoutée");
+        if !forwards {
+            text += "\nCe routeur ne transmet pas l'IPv6 : « ipv6 unicast-routing » l'active";
+        }
+        let mut routes = lab.routes6(self.device);
+        routes.sort_by_key(|known| (known.via.is_some(), known.to));
+        for known in routes {
+            let (to, interface) = (known.to, known.interface);
+            let _ = match known.via {
+                None => write!(text, "\nC    {to}, {interface}"),
+                Some(via) => write!(text, "\nS    {to} [1/0] via {via}, {interface}"),
+            };
+        }
+        Ok(text)
+    }
+
+    fn show_neighbors6(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
+        let interfaces = self.router(lab)?.interfaces.clone();
+        let table = lab.neighbors6(self.device);
+        if table.is_empty() {
+            return Ok("Aucune adresse apprise : lancez un ping.".into());
+        }
+        let mut text = format!("{:<40}{:<20}Interface", "IPv6 Address", "MAC");
+        for (ip, mac, place) in table {
+            let name = interfaces.get(place).map(Interface::name);
+            let (ip, mac) = (ip.to_string(), mac.to_string());
+            let _ = write!(text, "\n{ip:<40}{mac:<20}{}", name.unwrap_or_default());
+        }
+        Ok(text)
     }
 
     fn clear_address(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
@@ -943,10 +1272,19 @@ impl Session {
     }
 
     fn route(args: &[String]) -> Result<Route, String> {
+        let is_distance = |text: &&String| text.parse::<u16>().is_ok();
+        let distance = args.last().filter(is_distance);
+        let args = &args[..args.len() - usize::from(distance.is_some())];
+        let distance = distance.map(|text| text.parse().ok().filter(|d| *d > 0));
+        let distance = match distance {
+            Some(None) => return Err("Distance attendue : de 1 à 255".into()),
+            distance => distance.flatten().filter(|distance| *distance != 1),
+        };
         let (via, to) = args.split_last().ok_or("Commande incomplète")?;
         Ok(Route {
             to: to.join(" ").parse()?,
             via: parse_ip(via)?,
+            distance,
         })
     }
 
@@ -959,11 +1297,486 @@ impl Session {
         let route = Self::route(args)?;
         let routes = &mut self.router(lab)?.routes;
         let count = routes.len();
-        routes.retain(|r| *r != route);
+        routes.retain(|r| (r.to, r.via) != (route.to, route.via));
         match routes.len() == count {
             true => Err("Cette route n'existe pas".into()),
             false => Ok(String::new()),
         }
+    }
+
+    // --- Routage dynamique ---
+
+    fn open_rip(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
+        self.router(lab)?.rip.get_or_insert_default();
+        self.enter(Mode::Rip)
+    }
+
+    fn close_rip(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
+        self.router(lab)?.rip = None;
+        self.enter(Mode::Config)
+    }
+
+    fn open_ospf(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let process = args[0].parse().ok().filter(|number| *number > 0);
+        let process = process.ok_or("Numéro attendu : de 1 à 65535")?;
+        let ospf = &mut self.router(lab)?.ospf;
+        if let Some(other) = ospf.as_ref().filter(|ospf| ospf.process != process) {
+            let other = other.process;
+            return Err(format!(
+                "Un seul OSPF par routeur ici, et le {other} existe déjà"
+            ));
+        }
+        ospf.get_or_insert_default().process = process;
+        self.enter(Mode::Ospf)
+    }
+
+    fn close_ospf(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let ospf = &mut self.router(lab)?.ospf;
+        let is_it = |ospf: &mut Ospf| args[0].parse() == Ok(ospf.process);
+        ospf.take_if(is_it).ok_or("Cet OSPF n'existe pas")?;
+        self.enter(Mode::Config)
+    }
+
+    fn rip<'a>(&self, lab: &'a mut Lab) -> Result<&'a mut Rip, String> {
+        let rip = self.router(lab)?.rip.as_mut();
+        rip.ok_or_else(|| "RIP a été arrêté".into())
+    }
+
+    fn ospf<'a>(&self, lab: &'a mut Lab) -> Result<&'a mut Ospf, String> {
+        let ospf = self.router(lab)?.ospf.as_mut();
+        ospf.ok_or_else(|| "OSPF a été arrêté".into())
+    }
+
+    fn eigrp<'a>(&self, lab: &'a mut Lab) -> Result<&'a mut Eigrp, String> {
+        let eigrp = self.router(lab)?.eigrp.as_mut();
+        eigrp.ok_or_else(|| "EIGRP a été arrêté".into())
+    }
+
+    fn open_eigrp(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let system = args[0].parse().ok().filter(|number| *number > 0);
+        let system = system.ok_or("Numéro attendu : de 1 à 65535")?;
+        let eigrp = &mut self.router(lab)?.eigrp;
+        if let Some(other) = eigrp.as_ref().filter(|eigrp| eigrp.system != system) {
+            let other = other.system;
+            return Err(format!(
+                "Un seul EIGRP par routeur ici, et le {other} existe déjà"
+            ));
+        }
+        eigrp.get_or_insert_default().system = system;
+        self.enter(Mode::Eigrp)
+    }
+
+    fn close_eigrp(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let eigrp = &mut self.router(lab)?.eigrp;
+        let is_it = |eigrp: &mut Eigrp| args[0].parse() == Ok(eigrp.system);
+        eigrp.take_if(is_it).ok_or("Cet EIGRP n'existe pas")?;
+        self.enter(Mode::Config)
+    }
+
+    fn eigrp_id(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        self.eigrp(lab)?.router_id = Some(parse_ip(&args[0])?);
+        Ok(String::new())
+    }
+
+    /// Sans masque inversé, c'est la classe entière.
+    fn eigrp_network(&mut self, lab: &mut Lab, args: &[String], add: bool) -> Answer {
+        let ip = parse_ip(&args[0])?;
+        let network = match args.get(1) {
+            Some(wildcard) => wildcard_range(ip, wildcard)?,
+            None => classful(ip),
+        };
+        let networks = &mut self.eigrp(lab)?.networks;
+        let count = networks.len();
+        networks.retain(|other| *other != network);
+        if add {
+            networks.push(network);
+        } else if networks.len() == count {
+            return Err("Ce réseau n'y est pas".into());
+        }
+        Ok(String::new())
+    }
+
+    fn rip_version(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let version = args[0].parse().ok().filter(|v| matches!(v, 1 | 2));
+        self.rip(lab)?.version = Some(version.ok_or("Version attendue : 1 ou 2")?);
+        Ok(String::new())
+    }
+
+    fn rip_network(&mut self, lab: &mut Lab, args: &[String], add: bool) -> Answer {
+        let typed = parse_ip(&args[0])?;
+        let network = classful(typed).ip();
+        let networks = &mut self.rip(lab)?.networks;
+        let known = networks.contains(&network);
+        match add {
+            true if !known => networks.push(network),
+            true => {}
+            false if known => networks.retain(|other| *other != network),
+            false => return Err("Ce réseau n'y est pas".into()),
+        }
+        Ok(match network == typed {
+            true => String::new(),
+            false => format!("RIP raisonne par classe : c'est {network} qui est retenu"),
+        })
+    }
+
+    fn summarize(&mut self, lab: &mut Lab, on: bool) -> Answer {
+        let rip = self.rip(lab)?;
+        rip.auto_summary = on;
+        Ok(match !on && rip.version != Some(2) {
+            true => "Sans effet avant « version 2 » : la 1 ne transmet pas les masques".into(),
+            false => String::new(),
+        })
+    }
+
+    fn ospf_id(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        self.ospf(lab)?.router_id = Some(parse_ip(&args[0])?);
+        Ok(String::new())
+    }
+
+    fn ospf_network(&mut self, lab: &mut Lab, args: &[String], add: bool) -> Answer {
+        let range = wildcard_range(parse_ip(&args[0])?, &args[1])?;
+        // Une zone peut s'écrire comme une adresse.
+        let area = args[2]
+            .parse()
+            .or_else(|_| parse_ip(&args[2]).map(u32::from));
+        let area = area.map_err(|_| "Zone attendue, comme 0")?;
+        let network = OspfNetwork { range, area };
+        let networks = &mut self.ospf(lab)?.networks;
+        let count = networks.len();
+        networks.retain(|other| match add {
+            true => other.range != range,
+            false => *other != network,
+        });
+        if add {
+            networks.push(network);
+        } else if networks.len() == count {
+            return Err("Ce réseau n'y est pas".into());
+        }
+        Ok(String::new())
+    }
+
+    fn sharing<'a>(&self, lab: &'a mut Lab) -> Result<&'a mut Sharing, String> {
+        match self.mode {
+            Mode::Rip => Ok(&mut self.rip(lab)?.sharing),
+            Mode::Eigrp => Ok(&mut self.eigrp(lab)?.sharing),
+            _ => Ok(&mut self.ospf(lab)?.sharing),
+        }
+    }
+
+    fn share(&mut self, lab: &mut Lab, set: impl FnOnce(&mut Sharing)) -> Answer {
+        set(self.sharing(lab)?);
+        Ok(String::new())
+    }
+
+    fn set_passive(&mut self, lab: &mut Lab, args: &[String], on: bool) -> Answer {
+        let name = interface_name(self.router(lab)?, &args[0])?;
+        let passive = &mut self.sharing(lab)?.passive;
+        passive.retain(|other| *other != name);
+        passive.extend(on.then_some(name));
+        Ok(String::new())
+    }
+
+    fn set_cost(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let cost = args
+            .first()
+            .map(|text| text.parse().ok().filter(|c| *c > 0));
+        if cost == Some(None) {
+            return Err("Coût attendu : de 1 à 65535".into());
+        }
+        let list = self.chosen();
+        let router = self.router(lab)?;
+        for index in list {
+            router.interfaces[index].ospf_cost = cost.flatten();
+        }
+        Ok(String::new())
+    }
+
+    /// Débit ou délai annoncé par ces interfaces.
+    fn set_speed(
+        &mut self,
+        lab: &mut Lab,
+        args: &[String],
+        place: fn(&mut Interface) -> &mut Option<u32>,
+    ) -> Answer {
+        let value = args.first().map(|text| {
+            let value = text.parse().ok();
+            value.filter(|value| (1..=10_000_000).contains(value))
+        });
+        if value == Some(None) {
+            return Err("Nombre attendu : de 1 à 10000000".into());
+        }
+        let list = self.chosen();
+        let router = self.router(lab)?;
+        for index in list {
+            *place(&mut router.interfaces[index]) = value.flatten();
+        }
+        Ok(String::new())
+    }
+
+    fn show_protocols(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
+        let router = self.router(lab)?;
+        let mut text = String::new();
+        let list = |title: &str, items: Vec<String>| match items.is_empty() {
+            true => String::new(),
+            false => format!("  {title} {}\n", items.join(", ")),
+        };
+        if let Some(rip) = &router.rip {
+            let version = rip
+                .version
+                .map_or("1".into(), |version| version.to_string());
+            let summary = if rip.auto_summary { "oui" } else { "non" };
+            let _ = writeln!(text, "RIP, version {version}");
+            let _ = writeln!(text, "  Résumé par classe : {summary}");
+            let networks = rip.networks.iter().map(ToString::to_string);
+            text += &list("Réseaux :", networks.collect());
+            text += &list("Interfaces passives :", rip.sharing.passive.clone());
+        }
+        if let Some(ospf) = &router.ospf {
+            let _ = writeln!(text, "OSPF {}", ospf.process);
+            let id = ospf.router_id.map(|id| id.to_string());
+            text += &list("Identifiant :", id.into_iter().collect());
+            let networks = ospf.networks.iter();
+            let networks = networks.map(|n| format!("{} zone {}", n.range, n.area));
+            text += &list("Réseaux :", networks.collect());
+            text += &list("Interfaces passives :", ospf.sharing.passive.clone());
+        }
+        if let Some(eigrp) = &router.eigrp {
+            let _ = writeln!(text, "EIGRP {}", eigrp.system);
+            let id = eigrp.router_id.map(|id| id.to_string());
+            text += &list("Identifiant :", id.into_iter().collect());
+            let networks = eigrp.networks.iter().map(ToString::to_string);
+            text += &list("Réseaux :", networks.collect());
+            text += &list("Interfaces passives :", eigrp.sharing.passive.clone());
+        }
+        Ok(match text.is_empty() {
+            true => "Aucun routage dynamique.".into(),
+            false => text.trim_end().to_owned(),
+        })
+    }
+
+    fn show_neighbors(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
+        let neighbors = lab.neighbors(self.device);
+        if neighbors.is_empty() {
+            return Ok(
+                "Aucun voisin : il faut le même réseau et la même zone des deux côtés.".into(),
+            );
+        }
+        let (id, state) = ("Neighbor ID", "State");
+        let mut text = format!("{id:<17}{state:<14}{:<17}Interface", "Address");
+        for neighbor in neighbors {
+            let (id, address) = (neighbor.id.to_string(), neighbor.address.to_string());
+            let (role, interface) = (neighbor.role, neighbor.interface);
+            let _ = write!(text, "\n{id:<17}{role:<14}{address:<17}{interface}");
+        }
+        Ok(text)
+    }
+
+    fn show_eigrp(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
+        let neighbors = lab.eigrp_neighbors(self.device);
+        if neighbors.is_empty() {
+            return Ok(
+                "Aucun voisin : il faut le même réseau et le même numéro des deux côtés.".into(),
+            );
+        }
+        let mut text = format!("{:<17}{:<17}Interface", "Address", "Router ID");
+        for Neighbor {
+            id,
+            address,
+            interface,
+            ..
+        } in neighbors
+        {
+            let (id, address) = (id.to_string(), address.to_string());
+            let _ = write!(text, "\n{address:<17}{id:<17}{interface}");
+        }
+        Ok(text)
+    }
+
+    // --- Traduction d'adresses ---
+
+    fn set_side(&mut self, lab: &mut Lab, side: Option<NatSide>) -> Answer {
+        let list = self.chosen();
+        let router = self.router(lab)?;
+        list.iter().for_each(|&i| router.interfaces[i].nat = side);
+        Ok(String::new())
+    }
+
+    fn add_nat_pool(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let range: Range = args[1..3].join("-").parse()?;
+        let mask = parse_ip(&args[3])?;
+        // Vérifie aussi que le masque en est un.
+        let network = crate::Subnet::with_wildcard(range.first, !mask);
+        let network = network.ok_or_else(|| format!("{mask} n'est pas un masque"))?;
+        if !network.contains(range.last) {
+            return Err(format!("Ces adresses ne tiennent pas dans {network}"));
+        }
+        let pool = NatPool {
+            name: args[0].clone(),
+            mask,
+            range,
+        };
+        let pools = &mut self.router(lab)?.nat.pools;
+        pools.retain(|other| other.name != pool.name);
+        pools.push(pool);
+        Ok(String::new())
+    }
+
+    fn remove_nat_pool(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let pools = &mut self.router(lab)?.nat.pools;
+        let place = pools.iter().position(|pool| pool.name == args[0]);
+        pools.remove(place.ok_or("Cette plage n'existe pas")?);
+        Ok(String::new())
+    }
+
+    /// `tcp` est absent si l'adresse entière est donnée.
+    fn nat_static(
+        &mut self,
+        lab: &mut Lab,
+        args: &[String],
+        tcp: Option<bool>,
+        add: bool,
+    ) -> Answer {
+        let port = |text: &str| crate::filter::parse_port(&text.to_lowercase());
+        let fixed = match tcp {
+            Some(tcp) => NatStatic {
+                local: parse_ip(&args[0])?,
+                global: parse_ip(&args[2])?,
+                ports: Some(NatPorts {
+                    tcp,
+                    local: port(&args[1])?,
+                    global: port(&args[3])?,
+                }),
+            },
+            None => NatStatic {
+                local: parse_ip(&args[0])?,
+                global: parse_ip(&args[1])?,
+                ports: None,
+            },
+        };
+        let statics = &mut self.router(lab)?.nat.statics;
+        let place = statics.iter().position(|other| *other == fixed);
+        if !add {
+            statics.remove(place.ok_or("Cette traduction n'existe pas")?);
+            return Ok(String::new());
+        }
+        let public = |s: &NatStatic| (s.global, s.ports.map(|p| (p.tcp, p.global)));
+        if statics.iter().any(|other| public(other) == public(&fixed)) && place.is_none() {
+            return Err(format!("{} sert déjà à une autre traduction", fixed.global));
+        }
+        if place.is_none() {
+            statics.push(fixed);
+        }
+        Ok(String::new())
+    }
+
+    fn add_nat_rule(
+        &mut self,
+        lab: &mut Lab,
+        args: &[String],
+        by_interface: bool,
+        overload: bool,
+    ) -> Answer {
+        let router = self.router(lab)?;
+        let to = match by_interface {
+            true => NatTarget::Interface(interface_name(router, &args[1])?),
+            false => NatTarget::Pool(args[1].clone()),
+        };
+        let mut missing = Vec::new();
+        if router.acl(&args[0]).is_none() {
+            missing.push(format!("la liste {}", args[0]));
+        }
+        if !by_interface && router.nat.pools.iter().all(|pool| pool.name != args[1]) {
+            missing.push(format!("la plage {}", args[1]));
+        }
+        router.nat.rules.retain(|rule| rule.list != args[0]);
+        router.nat.rules.push(NatRule {
+            list: args[0].clone(),
+            overload,
+            to,
+        });
+        Ok(match missing.is_empty() {
+            true => String::new(),
+            false => format!("Sans effet tant que manque : {}", missing.join(" et ")),
+        })
+    }
+
+    fn remove_nat_rule(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        let rules = &mut self.router(lab)?.nat.rules;
+        let place = rules.iter().position(|rule| rule.list == args[0]);
+        rules.remove(place.ok_or("Cette liste ne sert pas au NAT")?);
+        Ok(String::new())
+    }
+
+    fn show_translations(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
+        let statics = self.router(lab)?.nat.statics.clone();
+        let table = lab.translations(self.device);
+        let line = |protocol: &str, [global, local, outside]: [String; 3]| {
+            format!("\n{protocol:<5}{global:<23}{local:<23}{outside}")
+        };
+        let none = || "---".to_owned();
+        let full = |(ip, port): (Ipv4Addr, u16)| format!("{ip}:{port}");
+        let mut text = String::new();
+        for NatStatic {
+            local,
+            global,
+            ports,
+        } in &statics
+        {
+            text += &match ports {
+                Some(ports) => {
+                    let (global, local) = ((*global, ports.global), (*local, ports.local));
+                    line(ports.protocol(), [full(global), full(local), none()])
+                }
+                None => line("---", [global.to_string(), local.to_string(), none()]),
+            };
+        }
+        for (local, global) in &table.addresses {
+            text += &line("---", [global.to_string(), local.to_string(), none()]);
+        }
+        for flow in &table.flows {
+            let speakers = [flow.global, flow.local, flow.outside].map(full);
+            text += &line(flow.protocol, speakers);
+        }
+        if text.is_empty() {
+            return Ok("Aucune traduction : lancez un ping vers l'extérieur.".into());
+        }
+        let titles = ["Inside global", "Inside local", "Outside"].map(String::from);
+        Ok(line("Pro", titles).trim_start().to_owned() + &text)
+    }
+
+    fn show_nat(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
+        let router = self.router(lab)?.clone();
+        let table = lab.translations(self.device);
+        let (fixed, lent) = (router.nat.statics.len(), table.addresses.len());
+        let shared = table.flows.len();
+        let sides = |side| {
+            let chosen = router.interfaces.iter().filter(|i| i.nat == Some(side));
+            let names: Vec<_> = chosen.map(Interface::name).collect();
+            match names.is_empty() {
+                true => "aucune".into(),
+                false => names.join(", "),
+            }
+        };
+        let (inside, outside) = (sides(NatSide::Inside), sides(NatSide::Outside));
+        let mut text = format!(
+            "Traductions : {} ({fixed} fixes, {lent} d'une plage, {shared} en partage)\n\
+             Interfaces extérieures : {outside}\nInterfaces intérieures : {inside}\n\
+             Paquets traduits : {}",
+            fixed + lent + shared,
+            table.hits
+        );
+        for rule in &router.nat.rules {
+            let _ = write!(text, "\n{}", nat_rule(rule));
+        }
+        Ok(text)
+    }
+
+    fn clear_translations(&mut self, lab: &mut Lab, args: &[String]) -> Answer {
+        if args[0] != "*" {
+            return Err("Seul « * », pour toutes, est possible ici".into());
+        }
+        lab.forget_translations(self.device);
+        Ok(String::new())
     }
 
     // --- DHCP d'un routeur ---
@@ -1156,30 +1969,47 @@ impl Session {
         })
     }
 
-    /// Le port de cette interface a-t-il un câble en service ?
-    fn is_live(&self, lab: &Lab, interface: &Interface) -> bool {
-        let end = End {
-            device: self.device,
-            port: interface.port,
-        };
-        interface.enabled && lab.topology.peer(end).is_some()
-    }
-
     fn show_addresses(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
-        let interfaces = self.router(lab)?.interfaces.clone();
+        let device = self.device(lab)?.clone();
+        let topology = &lab.topology;
+        // Nom, adresse, allumée, en service.
+        let lines: Vec<_> = match &device.kind {
+            Kind::Router(router) => router
+                .interfaces
+                .iter()
+                .map(|i| {
+                    let port = End {
+                        device: device.id,
+                        port: i.port,
+                    };
+                    let live = i.enabled && (i.loopback.is_some() || topology.peer(port).is_some());
+                    (long_name(&i.name()), i.address, i.enabled, live)
+                })
+                .collect(),
+            Kind::Switch(switch) => switch
+                .svis
+                .iter()
+                .map(|svi| {
+                    let live = topology.is_svi_ready(device.id, switch, svi);
+                    (format!("Vlan{}", svi.vlan), svi.address, svi.enabled, live)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if lines.is_empty() {
+            return Ok("Ce switch n'a pas d'adresse : « interface vlan 1 » en crée une.".into());
+        }
         let mut text = format!(
             "{:<26}{:<17}{:<23}{}",
             "Interface", "IP-Address", "Status", "Protocol"
         );
-        for interface in &interfaces {
-            let address = interface.address.map(|a| a.ip().to_string());
-            let live = self.is_live(lab, interface);
+        for (name, address, enabled, live) in lines {
+            let address = address.map(|a| a.ip().to_string());
             let _ = write!(
                 text,
-                "\n{:<26}{:<17}{:<23}{}",
-                long_name(interface),
+                "\n{name:<26}{:<17}{:<23}{}",
                 address.as_deref().unwrap_or("unassigned"),
-                match (interface.enabled, live) {
+                match (enabled, live) {
                     (false, _) => "administratively down",
                     (true, false) => "down",
                     (true, true) => "up",
@@ -1191,18 +2021,23 @@ impl Session {
     }
 
     fn show_routes(&mut self, lab: &mut Lab, _: &[String]) -> Answer {
-        let router = self.router(lab)?.clone();
-        let mut text = String::from("C : relié directement, S : route ajoutée");
-        for interface in &router.interfaces {
-            if let Some(address) = interface.address
-                && self.is_live(lab, interface)
-            {
-                let _ = write!(text, "\nC    {}, {}", address.subnet(), interface.name());
-            }
-        }
-        for route in &router.routes {
-            let star = if route.to.is_default() { "*" } else { " " };
-            let _ = write!(text, "\nS{star}   {} via {}", route.to, route.via);
+        let mut text = String::from(
+            "C : relié directement, S : route ajoutée, R : RIP, O : OSPF (IA : autre zone, E2 : \
+             venue d'ailleurs), D : EIGRP (EX : venue d'ailleurs)",
+        );
+        let mut routes = lab.routes(self.device);
+        routes.sort_by_key(|known| (known.source as u8, known.to));
+        for known in routes {
+            let star = if known.to.is_default() { "*" } else { "" };
+            let code = format!("{}{star}", known.source.code());
+            let (to, interface) = (known.to, known.interface);
+            let _ = match known.via {
+                None => write!(text, "\n{code:<5}{to}, {interface}"),
+                Some(via) => {
+                    let weight = format!("[{}/{}]", known.distance, known.metric);
+                    write!(text, "\n{code:<5}{to} {weight} via {via}, {interface}")
+                }
+            };
         }
         Ok(text)
     }
@@ -1233,8 +2068,22 @@ impl Session {
                         "\n shutdown\n!"
                     });
                 }
+                for svi in &switch.svis {
+                    let _ = write!(text, "\ninterface Vlan{}", svi.vlan);
+                    let _ = match svi.address {
+                        Some(a) => write!(text, "\n ip address {} {}", a.ip(), a.subnet().mask()),
+                        None => write!(text, "\n no ip address"),
+                    };
+                    text.push_str(if svi.enabled { "\n!" } else { "\n shutdown\n!" });
+                }
+                if let Some(gateway) = switch.gateway {
+                    let _ = write!(text, "\nip default-gateway {gateway}");
+                }
             }
             Kind::Router(router) => {
+                if router.unicast6 {
+                    text.push_str("\nipv6 unicast-routing\n!");
+                }
                 for Range { first, last } in &router.dhcp.excluded {
                     let _ = write!(text, "\nip dhcp excluded-address {first}");
                     if first != last {
@@ -1254,7 +2103,7 @@ impl Session {
                     text.push_str("\n!");
                 }
                 for interface in &router.interfaces {
-                    let _ = write!(text, "\ninterface {}", long_name(interface));
+                    let _ = write!(text, "\ninterface {}", long_name(&interface.name()));
                     if let Some(vlan) = interface.vlan {
                         let _ = write!(text, "\n encapsulation dot1Q {vlan}");
                     }
@@ -1270,6 +2119,33 @@ impl Session {
                     if let Some(helper) = interface.helper {
                         let _ = write!(text, "\n ip helper-address {helper}");
                     }
+                    if let Some(side) = interface.nat {
+                        let side = match side {
+                            NatSide::Inside => "inside",
+                            NatSide::Outside => "outside",
+                        };
+                        let _ = write!(text, "\n ip nat {side}");
+                    }
+                    if let Some(cost) = interface.ospf_cost {
+                        let _ = write!(text, "\n ip ospf cost {cost}");
+                    }
+                    if interface.enabled6 {
+                        text.push_str("\n ipv6 enable");
+                    }
+                    if let Some(local) = interface.local6 {
+                        let _ = write!(text, "\n ipv6 address {local} link-local");
+                    }
+                    for address in &interface.addresses6 {
+                        let _ = write!(text, "\n ipv6 address {address}");
+                    }
+                    for (name, value) in [
+                        ("bandwidth", interface.bandwidth),
+                        ("delay", interface.delay),
+                    ] {
+                        if let Some(value) = value {
+                            let _ = write!(text, "\n {name} {value}");
+                        }
+                    }
                     let power = if interface.enabled {
                         "\n!"
                     } else {
@@ -1277,8 +2153,19 @@ impl Session {
                     };
                     text.push_str(power);
                 }
-                for Route { to, via } in &router.routes {
+                routing_config(&mut text, router);
+                for Route { to, via, distance } in &router.routes {
                     let _ = write!(text, "\nip route {} {} {via}", to.ip(), to.mask());
+                    if let Some(distance) = distance {
+                        let _ = write!(text, " {distance}");
+                    }
+                }
+                for Route6 { to, via, interface } in &router.routes6 {
+                    let _ = write!(text, "\nipv6 route {to} ");
+                    if let Some(name) = interface {
+                        let _ = write!(text, "{} ", long_name(name));
+                    }
+                    let _ = write!(text, "{via}");
                 }
                 for acl in &router.acls {
                     if Acl::is_extended_number(&acl.name).is_some() {
@@ -1294,10 +2181,127 @@ impl Session {
                     }
                     text.push_str("\n!");
                 }
+                nat_config(&mut text, router);
             }
         }
         Ok(text)
     }
+}
+
+fn routing_config(text: &mut String, router: &Router) {
+    if let Some(eigrp) = &router.eigrp {
+        let _ = write!(text, "\nrouter eigrp {}", eigrp.system);
+        if let Some(id) = eigrp.router_id {
+            let _ = write!(text, "\n eigrp router-id {id}");
+        }
+        sharing_config(text, &eigrp.sharing, "");
+        for network in &eigrp.networks {
+            let _ = write!(text, "\n network {}", network.ip());
+            if classful(network.ip()) != *network {
+                let _ = write!(text, " {}", network.wildcard());
+            }
+        }
+        text.push_str("\n!");
+    }
+    if let Some(ospf) = &router.ospf {
+        let _ = write!(text, "\nrouter ospf {}", ospf.process);
+        if let Some(id) = ospf.router_id {
+            let _ = write!(text, "\n router-id {id}");
+        }
+        sharing_config(text, &ospf.sharing, " subnets");
+        for OspfNetwork { range, area } in &ospf.networks {
+            let (ip, wildcard) = (range.ip(), range.wildcard());
+            let _ = write!(text, "\n network {ip} {wildcard} area {area}");
+        }
+        text.push_str("\n!");
+    }
+    if let Some(rip) = &router.rip {
+        text.push_str("\nrouter rip");
+        if let Some(version) = rip.version {
+            let _ = write!(text, "\n version {version}");
+        }
+        sharing_config(text, &rip.sharing, "");
+        for network in &rip.networks {
+            let _ = write!(text, "\n network {network}");
+        }
+        if !rip.auto_summary {
+            text.push_str("\n no auto-summary");
+        }
+        text.push_str("\n!");
+    }
+}
+
+fn sharing_config(text: &mut String, sharing: &Sharing, suffix: &str) {
+    if sharing.connected {
+        let _ = write!(text, "\n redistribute connected{suffix}");
+    }
+    if sharing.statics {
+        let _ = write!(text, "\n redistribute static{suffix}");
+    }
+    for name in &sharing.passive {
+        let _ = write!(text, "\n passive-interface {}", long_name(name));
+    }
+    if sharing.default_route {
+        text.push_str("\n default-information originate");
+    }
+}
+
+fn nat_config(text: &mut String, router: &Router) {
+    for NatPool { name, mask, range } in &router.nat.pools {
+        let Range { first, last } = range;
+        let _ = write!(text, "\nip nat pool {name} {first} {last} netmask {mask}");
+    }
+    for rule in &router.nat.rules {
+        let _ = write!(text, "\n{}", nat_rule(rule));
+    }
+    for NatStatic {
+        local,
+        global,
+        ports,
+    } in &router.nat.statics
+    {
+        text.push_str("\nip nat inside source static ");
+        let _ = match ports {
+            None => write!(text, "{local} {global}"),
+            Some(p) => {
+                let (protocol, inner, outer) = (p.protocol(), p.local, p.global);
+                write!(text, "{protocol} {local} {inner} {global} {outer}")
+            }
+        };
+    }
+}
+
+fn nat_rule(rule: &NatRule) -> String {
+    let to = match &rule.to {
+        NatTarget::Interface(name) => format!("interface {}", long_name(name)),
+        NatTarget::Pool(name) => format!("pool {name}"),
+    };
+    let overload = if rule.overload { " overload" } else { "" };
+    format!("ip nat inside source list {} {to}{overload}", rule.list)
+}
+
+/// Nom court que désigne ce texte.
+fn short_name(text: &str) -> Option<String> {
+    let text = text.to_lowercase();
+    let port = port_number(&text, "gigabitethernet", "").map(|number| format!("G{number}"));
+    port.or_else(|| port_number(&text, "loopback", "").map(|number| format!("Lo{number}")))
+}
+
+/// Nom court d'une interface de ce routeur.
+fn interface_name(router: &Router, text: &str) -> Result<String, String> {
+    let wanted = short_name(text);
+    let mut names = router.interfaces.iter().map(Interface::name);
+    names
+        .find(|name| Some(name) == wanted.as_ref())
+        .ok_or_else(|| format!("Interface inconnue : {text}"))
+}
+
+/// Réseau désigné par une adresse et un masque inversé.
+fn wildcard_range(ip: Ipv4Addr, wildcard: &str) -> Result<crate::Subnet, String> {
+    let wildcard = parse_ip(wildcard)?;
+    crate::Subnet::with_wildcard(ip, wildcard).ok_or_else(|| {
+        format!("{wildcard} n'est pas un masque inversé, comme 0.0.0.255 pour un /24")
+    })
 }
 
 /// Échec, suivi de ce qui l'explique.
@@ -1340,7 +2344,8 @@ fn vlan_number(text: &str) -> Result<u16, String> {
 
 /// Place de la sous-interface, créée si elle manque.
 fn sub_interface(router: &mut Router, port: u8, sub: u16) -> Option<usize> {
-    if !router.interfaces.iter().any(|i| i.port == port) {
+    let is_port = |i: &Interface| i.port == port && i.loopback.is_none();
+    if !router.interfaces.iter().any(is_port) {
         return None;
     }
     let same = |i: &Interface| i.port == port && i.sub == Some(sub);

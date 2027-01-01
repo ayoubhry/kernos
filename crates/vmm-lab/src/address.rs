@@ -1,7 +1,7 @@
 //! Adresses IP et MAC du labo.
 
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,7 @@ fn parse_pair(text: &str) -> Option<(Ipv4Addr, u8)> {
     Some((ip.trim().parse().ok()?, parse_len(len.trim())?))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Subnet {
     ip: Ipv4Addr,
@@ -128,6 +128,19 @@ pub struct Address {
 }
 
 impl Address {
+    /// Adresse d'une interface loopback : un /32 y est permis.
+    pub fn loopback(text: &str) -> Result<Self, String> {
+        match parse_pair(text) {
+            Some((ip, 32)) => {
+                // Mêmes refus que pour une adresse ordinaire.
+                let usual = !matches!(ip.octets()[0], 0 | 127 | 224..);
+                let address = usual.then_some(Self { ip, len: 32 });
+                address.ok_or_else(|| format!("{ip} est réservée à un autre usage"))
+            }
+            _ => text.parse(),
+        }
+    }
+
     pub fn ip(self) -> Ipv4Addr {
         self.ip
     }
@@ -167,13 +180,130 @@ impl FromStr for Address {
     }
 }
 
+fn bits6(len: u8) -> u128 {
+    u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0)
+}
+
+/// Lit « 2001:db8::1/64 ».
+fn parse_pair6(text: &str) -> Option<(Ipv6Addr, u8)> {
+    let (ip, len) = text.trim().split_once('/')?;
+    let len = len.trim().parse().ok().filter(|len| *len <= 128)?;
+    Some((ip.trim().parse().ok()?, len))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Subnet6 {
+    ip: Ipv6Addr,
+    len: u8,
+}
+
+impl Subnet6 {
+    fn new(ip: Ipv6Addr, len: u8) -> Self {
+        let ip = Ipv6Addr::from_bits(ip.to_bits() & bits6(len));
+        Self { ip, len }
+    }
+
+    pub fn ip(self) -> Ipv6Addr {
+        self.ip
+    }
+
+    pub fn prefix_len(self) -> u8 {
+        self.len
+    }
+
+    pub fn contains(self, ip: Ipv6Addr) -> bool {
+        ip.to_bits() & bits6(self.len) == self.ip.to_bits()
+    }
+
+    /// Adresse qu'une carte se donne dans ce /64, tirée de sa MAC.
+    pub fn complete(self, mac: Mac) -> Address6 {
+        let low = mac.local_address().to_bits() & !bits6(64);
+        let ip = Ipv6Addr::from_bits(self.ip.to_bits() | low);
+        Address6 { ip, len: self.len }
+    }
+}
+
+impl fmt::Display for Subnet6 {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}/{}", self.ip, self.len)
+    }
+}
+
+impl FromStr for Subnet6 {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (ip, len) = parse_pair6(text)
+            .ok_or_else(|| format!("« {text} » n'est pas un réseau, comme 2001:db8:2::/64"))?;
+        let subnet = Self::new(ip, len);
+        match subnet.ip == ip {
+            true => Ok(subnet),
+            false => Err(format!(
+                "{ip} n'est pas un début de réseau : essayez {subnet}"
+            )),
+        }
+    }
+}
+
+/// Adresse IPv6 globale d'une carte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Address6 {
+    ip: Ipv6Addr,
+    len: u8,
+}
+
+impl Address6 {
+    pub fn ip(self) -> Ipv6Addr {
+        self.ip
+    }
+
+    pub fn subnet(self) -> Subnet6 {
+        Subnet6::new(self.ip, self.len)
+    }
+}
+
+impl fmt::Display for Address6 {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}/{}", self.ip, self.len)
+    }
+}
+
+impl FromStr for Address6 {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (ip, len) = parse_pair6(text)
+            .ok_or_else(|| format!("« {text} » n'est pas une adresse, comme 2001:db8:1::10/64"))?;
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+            return Err(format!("{ip} est réservée à un autre usage"));
+        }
+        if ip.is_unicast_link_local() {
+            return Err(format!(
+                "{ip} est une adresse de lien local : chaque carte en a déjà une"
+            ));
+        }
+        if len == 0 {
+            return Err("le préfixe doit aller de /1 à /128".into());
+        }
+        if len < 127 && Subnet6::new(ip, len).ip == ip {
+            return Err(format!("{ip} est l'adresse du réseau lui-même"));
+        }
+        Ok(Self { ip, len })
+    }
+}
+
 macro_rules! as_text {
     ($type:ty) => {
+        as_text!($type, str::parse);
+    };
+    ($type:ty, $parse:expr) => {
         impl TryFrom<String> for $type {
             type Error = String;
 
             fn try_from(text: String) -> Result<Self, String> {
-                text.parse()
+                $parse(&text)
             }
         }
 
@@ -186,8 +316,10 @@ macro_rules! as_text {
 }
 
 as_text!(Subnet);
-as_text!(Address);
+as_text!(Address, Address::loopback);
 as_text!(Mac);
+as_text!(Subnet6);
+as_text!(Address6);
 
 /// Déduite de l'appareil et de son port, sauf pour une VM, qui a la sienne.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -196,10 +328,25 @@ pub struct Mac(pub [u8; 6]);
 
 impl Mac {
     pub const BROADCAST: Self = Self([0xFF; 6]);
+    /// Groupe de tous les appareils qui parlent IPv6.
+    pub const GROUP6: Self = Self([0x33, 0x33, 0, 0, 0, 1]);
 
     pub fn of(device: u32, port: u8) -> Self {
         let [_, a, b, c] = device.to_be_bytes();
         Self([0x02, 0x4B, a, b, c, port])
+    }
+
+    /// Adresse IPv6 de lien local que se donne cette carte.
+    pub fn local_address(self) -> Ipv6Addr {
+        let [a, b, c, d, e, f] = self.0;
+        let pair = |high, low| u16::from_be_bytes([high, low]);
+        let parts = (pair(a ^ 2, b), pair(c, 0xFF), pair(0xFE, d), pair(e, f));
+        Ipv6Addr::new(0xFE80, 0, 0, 0, parts.0, parts.1, parts.2, parts.3)
+    }
+
+    /// Vrai pour un groupe IPv6.
+    pub fn is_group6(self) -> bool {
+        self.0[..2] == [0x33, 0x33]
     }
 
     /// Vrai pour une adresse de diffusion ou de groupe.

@@ -5,17 +5,22 @@
 //! attendre.
 
 mod hosts;
+mod nat;
+mod six;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::address::{Address, Mac, Subnet};
+use crate::routing::{self, Known, Neighbor, Tables};
 use crate::services::{DHCP_CLIENT, DHCP_SERVER, DhcpKind};
-use crate::topology::{Device, End, Kind, NATIVE_VLAN, Topology};
-use crate::wire::{Flow, Frame, Message, Packet, Payload, Refusal};
+use crate::topology::{Device, End, Kind, NATIVE_VLAN, NatSide, OWN_PORT, Switch, Topology};
+use crate::wire::{Flow, Frame, Message, Near, Packet, Packet6, Payload, Refusal};
 use hosts::{Hosts, ttl_of};
+pub use nat::{Translation, Translations};
+pub use six::{Card6, Known6};
 
 /// Garde-fou, bien au-delà de ce qu'un ping demande.
 const MAX_FRAMES: usize = 20_000;
@@ -53,14 +58,14 @@ pub struct Hop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Reply {
-        from: Ipv4Addr,
+        from: IpAddr,
         ttl: u8,
     },
     Unreachable {
-        from: Ipv4Addr,
+        from: IpAddr,
     },
     Expired {
-        from: Ipv4Addr,
+        from: IpAddr,
     },
     /// Rien n'est revenu.
     Lost,
@@ -81,10 +86,13 @@ pub struct Echo {
 #[derive(Default)]
 struct Learned {
     arp: HashMap<u32, BTreeMap<Ipv4Addr, Mac>>,
+    /// La même chose en IPv6, par interface.
+    neighbors6: HashMap<u32, BTreeMap<(usize, Ipv6Addr), Mac>>,
     /// Port de chaque adresse MAC vue, par VLAN.
     macs: HashMap<u32, BTreeMap<(u16, Mac), u8>>,
     /// Paquets concernés par chaque règle d'une liste de filtrage.
     hits: HashMap<(u32, String), BTreeMap<usize, u64>>,
+    nat: HashMap<u32, Translations>,
 }
 
 /// Remet une trame à une VM.
@@ -122,6 +130,8 @@ struct State {
     /// Labo tel qu'il était quand les tables ont été apprises.
     topology: Topology,
     blocked: HashSet<End>,
+    /// Routes en service sur chaque routeur.
+    routes: Tables,
     learned: Learned,
     hosts: Hosts,
     pending: Vec<Pending>,
@@ -139,6 +149,7 @@ impl State {
         let mut run = Run {
             topology: &self.topology,
             blocked: &self.blocked,
+            routes: &self.routes,
             learned: &mut self.learned,
             hosts: &mut self.hosts,
             pending: &mut self.pending,
@@ -173,6 +184,10 @@ impl State {
         let recorded = match &frame.payload {
             Payload::Arp { .. } => self.probe.is_some(),
             Payload::Ip(packet) => concerns(self.probe.as_ref(), packet),
+            Payload::Ip6(packet) => match packet.near() {
+                Some(_) => self.probe.is_some(),
+                None => six::concerns6(self.probe.as_ref(), packet),
+            },
             Payload::Other { .. } => false,
         };
         self.process(recorded, |run| run.emit(from, frame, run.step))
@@ -303,9 +318,12 @@ impl Lab {
         state.topology = self.topology.clone();
         if !same {
             state.blocked = self.topology.blocked_ports();
+            state.routes = routing::tables(&self.topology, &state.blocked);
             state.learned = Learned::default();
             state.pending.clear();
             state.hosts.forget(&self.topology);
+            state.hosts.offers = six::offers(&self.topology, &state.blocked);
+            state.hosts.announced_at = None;
             let outputs = state.ask_addresses();
             drop(state);
             deliver(outputs);
@@ -323,6 +341,9 @@ impl Lab {
         // Une VM qui sert le DHCP a pu démarrer entre-temps.
         if !state.vms.is_empty() && state.hosts.should_retry() {
             outputs.extend(state.ask_addresses());
+        }
+        if !state.vms.is_empty() {
+            outputs.extend(state.announce_routers());
         }
         drop(state);
         deliver(outputs);
@@ -352,6 +373,27 @@ impl Lab {
         state.learned.macs.get(&device).cloned().unwrap_or_default()
     }
 
+    /// Routes en service sur ce routeur.
+    pub fn routes(&mut self, device: u32) -> Vec<Known> {
+        self.refresh();
+        let state = self.shared.state();
+        state.routes.get(&device).cloned().unwrap_or_default()
+    }
+
+    /// Routeurs avec lesquels celui-ci échange par OSPF.
+    pub fn neighbors(&mut self, device: u32) -> Vec<Neighbor> {
+        self.refresh();
+        let state = self.shared.state();
+        routing::neighbors(&state.topology, &state.blocked, device)
+    }
+
+    /// Routeurs avec lesquels celui-ci échange par EIGRP.
+    pub fn eigrp_neighbors(&mut self, device: u32) -> Vec<Neighbor> {
+        self.refresh();
+        let state = self.shared.state();
+        routing::eigrp_neighbors(&state.topology, &state.blocked, device)
+    }
+
     /// Paquets concernés par chaque règle de cette liste de filtrage.
     pub fn hits(&mut self, device: u32, acl: &str) -> BTreeMap<usize, u64> {
         self.refresh();
@@ -361,13 +403,14 @@ impl Lab {
     }
 
     /// Envoie une demande d'écho et suit tout ce qu'elle provoque.
-    pub fn ping(&mut self, origin: u32, to: Ipv4Addr) -> Echo {
+    pub fn ping(&mut self, origin: u32, to: impl Into<IpAddr>) -> Echo {
         let ttl = self.topology.device(origin).map_or(PC_TTL, ttl_of);
-        self.echo(origin, to, ttl)
+        self.echo(origin, to.into(), ttl)
     }
 
     /// Routeurs traversés, un par ligne, jusqu'à la destination.
-    pub fn trace(&mut self, origin: u32, to: Ipv4Addr) -> Vec<Echo> {
+    pub fn trace(&mut self, origin: u32, to: impl Into<IpAddr>) -> Vec<Echo> {
+        let to = to.into();
         let mut echoes = Vec::new();
         for ttl in 1..=30 {
             let echo = self.echo(origin, to, ttl);
@@ -380,7 +423,11 @@ impl Lab {
         echoes
     }
 
-    fn echo(&mut self, origin: u32, to: Ipv4Addr, ttl: u8) -> Echo {
+    fn echo(&mut self, origin: u32, to: IpAddr, ttl: u8) -> Echo {
+        let to = match to {
+            IpAddr::V4(to) => to,
+            IpAddr::V6(to) => return self.echo6(origin, to, ttl),
+        };
         let flow = |port| Flow::Ping(port - FIRST_PORT);
         self.follow(origin, PING_PATIENCE, flow, |run, port| {
             run.launch(to, |_| Packet::request(to, ttl, port - FIRST_PORT));
@@ -465,7 +512,7 @@ fn is_router(device: &Device) -> bool {
     matches!(device.kind, Kind::Router(_))
 }
 
-/// Carte ou interface qui a une adresse et un câble en service.
+/// Carte ou interface qui a une adresse et peut servir.
 struct Interface {
     /// Rang dans les réglages du routeur.
     place: usize,
@@ -477,10 +524,16 @@ struct Interface {
 
 fn interfaces(topology: &Topology, hosts: &Hosts, device: &Device) -> Vec<Interface> {
     let mut found = Vec::new();
+    let id = device.id;
     match &device.kind {
-        Kind::Switch(_) | Kind::Vm(_) => {}
+        Kind::Vm(_) => {}
         Kind::Pc(_) | Kind::Server(_) => {
+            let is_linked = topology.peer(End {
+                device: id,
+                port: 0,
+            });
             let address = hosts.card(device).and_then(|card| card.address);
+            let address = address.filter(|_| is_linked.is_some());
             found.extend(address.map(|address| Interface {
                 place: 0,
                 port: 0,
@@ -489,11 +542,24 @@ fn interfaces(topology: &Topology, hosts: &Hosts, device: &Device) -> Vec<Interf
                 helper: None,
             }));
         }
+        Kind::Switch(switch) => {
+            for (place, svi) in switch.svis.iter().enumerate() {
+                let ready = || topology.is_svi_ready(id, switch, svi);
+                if let Some(address) = svi.address.filter(|_| ready()) {
+                    found.push(Interface {
+                        place,
+                        port: OWN_PORT,
+                        vlan: Some(svi.vlan),
+                        address,
+                        helper: None,
+                    });
+                }
+            }
+        }
         Kind::Router(router) => {
             for (place, interface) in router.interfaces.iter().enumerate() {
-                // Sans VLAN, une sous-interface ne reçoit rien.
-                let ready = interface.sub.is_none() || interface.vlan.is_some();
-                if let Some(address) = interface.address.filter(|_| ready && interface.enabled) {
+                let ready = || topology.is_ready(id, interface);
+                if let Some(address) = interface.address.filter(|_| ready()) {
                     found.push(Interface {
                         place,
                         port: interface.port,
@@ -505,31 +571,30 @@ fn interfaces(topology: &Topology, hosts: &Hosts, device: &Device) -> Vec<Interf
             }
         }
     }
-    let device = device.id;
-    found.retain(|i| {
-        topology
-            .peer(End {
-                device,
-                port: i.port,
-            })
-            .is_some()
-    });
     found
 }
 
 /// Paquet qui attend l'adresse MAC de son prochain saut.
 struct Pending {
     device: u32,
-    next: Ipv4Addr,
-    packet: Packet,
+    /// Interface de sortie.
+    place: usize,
+    next: IpAddr,
+    packet: Waiting,
     /// Fin de l'attente, si une VM a reçu la question ; sinon, la réponse est
     /// immédiate ou ne viendra pas.
     until: Option<Instant>,
 }
 
+enum Waiting {
+    V4(Packet),
+    V6(Packet6),
+}
+
 struct Run<'a> {
     topology: &'a Topology,
     blocked: &'a HashSet<End>,
+    routes: &'a Tables,
     learned: &'a mut Learned,
     hosts: &'a mut Hosts,
     pending: &'a mut Vec<Pending>,
@@ -542,7 +607,7 @@ struct Run<'a> {
     queue: VecDeque<(End, Frame, usize)>,
     sent: usize,
     /// Adresses demandées à des VM.
-    asked: HashSet<Ipv4Addr>,
+    asked: HashSet<IpAddr>,
     outputs: Outputs,
 }
 
@@ -609,9 +674,13 @@ impl Run<'_> {
 
     /// Personne n'a répondu à la question ARP.
     fn give_up(&mut self, pending: Pending, step: usize) {
-        let Pending { next, packet, .. } = pending;
         let Some(device) = self.topology.device(pending.device) else {
             return;
+        };
+        let (next, packet) = match (pending.next, pending.packet) {
+            (IpAddr::V4(next), Waiting::V4(packet)) => (next, packet),
+            (next, Waiting::V6(packet)) => return self.give_up6(device, next, &packet, step),
+            _ => return,
         };
         self.recorded |= concerns(self.probe.as_ref(), &packet);
         self.explain(device, &format!("personne ne répond à l'adresse {next}"));
@@ -620,7 +689,7 @@ impl Run<'_> {
             && !packet.is_answer()
             && concerns(self.probe.as_ref(), &packet)
         {
-            let from = self.own_address(device, next);
+            let from = self.own_address(device, next).into();
             self.finish(Outcome::Unreachable { from });
         } else {
             self.complain(device, &packet, Refusal::NoHost, step);
@@ -652,7 +721,18 @@ impl Run<'_> {
             own.filter(|i| i.address.subnet().contains(ip))
                 .max_by_key(|i| i.address.subnet().prefix_len())
         };
-        if let Some(interface) = find(to) {
+        let near = find(to);
+        // Une route plus précise l'emporte sur un réseau relié directement.
+        let routes = self.routes.get(&device.id).into_iter().flatten();
+        let mut routes = routes.filter(|known| known.to.contains(to));
+        if let Some(known) = routes.next()
+            && let Some(via) = known.via
+        {
+            return find(via)
+                .map(|interface| (interface, via))
+                .ok_or_else(|| format!("le routeur suivant {via} est injoignable"));
+        }
+        if let Some(interface) = near {
             return Ok((interface, to));
         }
         if self.hosts.addresses(device).is_empty() {
@@ -663,11 +743,19 @@ impl Run<'_> {
             });
         }
         if interfaces(self.topology, self.hosts, device).is_empty() {
-            return Err("aucun câble en service".into());
+            return Err(match &device.kind {
+                Kind::Switch(_) => {
+                    "son interface est éteinte, ou aucun port de son VLAN n'est en service".into()
+                }
+                _ => "aucun câble en service".into(),
+            });
         }
         match &device.kind {
-            Kind::Pc(_) | Kind::Server(_) => {
-                let gateway = self.hosts.card(device).and_then(|card| card.gateway);
+            Kind::Pc(_) | Kind::Server(_) | Kind::Switch(_) => {
+                let gateway = match &device.kind {
+                    Kind::Switch(switch) => switch.gateway,
+                    _ => self.hosts.card(device).and_then(|card| card.gateway),
+                };
                 let gateway = gateway.ok_or_else(|| {
                     format!("pas de passerelle pour joindre {to}, qui est sur un autre réseau")
                 })?;
@@ -675,16 +763,8 @@ impl Run<'_> {
                     .map(|interface| (interface, gateway))
                     .ok_or_else(|| format!("la passerelle {gateway} n'est pas sur son réseau"))
             }
-            Kind::Router(router) => {
-                let mut routes: Vec<_> = router.routes.iter().collect();
-                routes.retain(|route| route.to.contains(to));
-                routes.sort_by_key(|route| std::cmp::Reverse(route.to.prefix_len()));
-                routes
-                    .into_iter()
-                    .find_map(|route| Some((find(route.via)?, route.via)))
-                    .ok_or_else(|| format!("aucune route vers {to}"))
-            }
-            Kind::Switch(_) | Kind::Vm(_) => Err("pas d'adresse IP".into()),
+            Kind::Router(_) => Err(format!("aucune route vers {to}")),
+            Kind::Vm(_) => Err("pas d'adresse IP".into()),
         }
     }
 
@@ -710,8 +790,9 @@ impl Run<'_> {
         }
         self.pending.push(Pending {
             device: device.id,
-            next,
-            packet,
+            place: interface.place,
+            next: next.into(),
+            packet: Waiting::V4(packet),
             until,
         });
         if !asked {
@@ -743,6 +824,12 @@ impl Run<'_> {
             vlan: interface.vlan,
             payload,
         };
+        if interface.port == OWN_PORT
+            && let Some(Kind::Switch(switch)) = self.topology.device(device).map(|d| &d.kind)
+        {
+            let vlan = interface.vlan.unwrap_or(NATIVE_VLAN);
+            return self.forward(switch, end, vlan, frame, step);
+        }
         self.emit(end, frame, step);
     }
 
@@ -759,6 +846,11 @@ impl Run<'_> {
                 Payload::Ip(packet) => match packet.message() {
                     Message::Unreachable | Message::Expired => Cargo::Error,
                     _ if packet.is_answer() => Cargo::Reply,
+                    _ => Cargo::Request,
+                },
+                Payload::Ip6(packet) if packet.near().is_none() => match packet.message() {
+                    Message::Unreachable | Message::Expired => Cargo::Error,
+                    Message::Reply => Cargo::Reply,
                     _ => Cargo::Request,
                 },
                 _ => Cargo::Arp,
@@ -804,8 +896,14 @@ impl Run<'_> {
                 target,
                 ..
             } => {
-                self.asked.insert(*target);
+                self.asked.insert((*target).into());
                 false
+            }
+            Payload::Ip6(packet) => {
+                if let Some(Near::Question { target, .. }) = packet.near() {
+                    self.asked.insert(target.into());
+                }
+                packet.message() == Message::Request
             }
             Payload::Ip(packet) => !packet.is_answer() && !packet.to.is_broadcast(),
             _ => false,
@@ -828,7 +926,18 @@ impl Run<'_> {
         if matches!(device.kind, Kind::Switch(_)) {
             return self.switch(device, end, frame, step);
         }
+        self.take(device, end, frame, step);
+    }
+
+    /// Reçoit une trame adressée à cet appareil, ou à tous.
+    fn take(&mut self, device: &Device, end: End, frame: Frame, step: usize) {
         let mac = Mac::of(device.id, end.port);
+        if let Payload::Ip6(packet) = frame.payload {
+            if frame.to == mac || frame.to.is_group6() {
+                self.receive6(device, end.port, (frame.from, frame.vlan), packet, step);
+            }
+            return;
+        }
         if frame.to != mac && frame.to != Mac::BROADCAST {
             return;
         }
@@ -857,7 +966,15 @@ impl Run<'_> {
                 sender,
                 target,
             } => {
-                let ip = interface.address.ip();
+                // Les adresses du NAT sont à lui aussi, vu de l'extérieur.
+                let is_public = nat::side(device, interface.place) == Some(NatSide::Outside)
+                    && interface.address.subnet().contains(target)
+                    && self.is_nat_address(device, target);
+                let ip = if is_public {
+                    target
+                } else {
+                    interface.address.ip()
+                };
                 let table = self.learned.arp.entry(device.id).or_default();
                 // Une question posée à un autre peut corriger une adresse connue.
                 let is_known = table.contains_key(&sender.0);
@@ -882,12 +999,12 @@ impl Run<'_> {
                     return;
                 }
                 if frame.to == mac {
-                    self.receive_ip(device, packet, step);
+                    self.receive_ip(device, interface.place, packet, step);
                 } else if let Some(message) = packet.dhcp(DHCP_SERVER) {
                     self.serve_dhcp(device, Some(&interface), &packet, &message, step);
                 }
             }
-            Payload::Other { .. } => {}
+            Payload::Ip6(_) | Payload::Other { .. } => {}
         }
     }
 
@@ -936,16 +1053,31 @@ impl Run<'_> {
         let is_ready = |p: &mut Pending| p.device == device.id && p.next == next;
         let ready: Vec<_> = self.pending.extract_if(.., is_ready).collect();
         for pending in ready {
-            if let Err(reason) = self.send(device, pending.packet, step) {
+            if let Waiting::V4(packet) = pending.packet
+                && let Err(reason) = self.send(device, packet, step)
+            {
                 self.explain(device, &reason);
             }
         }
     }
 
-    fn receive_ip(&mut self, device: &Device, packet: Packet, step: usize) {
+    /// `place` est l'interface qui a reçu ce paquet.
+    fn receive_ip(&mut self, device: &Device, place: usize, mut packet: Packet, step: usize) {
+        let side = nat::side(device, place);
+        let translated = match side {
+            Some(NatSide::Outside) => self.translate_in(device, &packet),
+            _ => None,
+        };
+        let is_translated = translated.is_some();
+        packet = translated.unwrap_or(packet);
         let own = interfaces(self.topology, self.hosts, device);
         if own.iter().any(|i| i.address.ip() == packet.to) {
             return self.deliver(device, packet, step);
+        }
+        if !is_translated && side.is_some() && self.is_nat_address(device, packet.to) {
+            let reason = format!("aucune traduction NAT en cours vers {}", packet.to);
+            self.explain(device, &reason);
+            return self.complain(device, &packet, Refusal::NoHost, step);
         }
         let is_local = packet.from.is_unspecified()
             || packet.to.is_broadcast()
@@ -963,12 +1095,22 @@ impl Run<'_> {
             }
             return self.complain(device, &packet, Refusal::Expired, step);
         }
-        if let Ok((out, _)) = self.route(device, packet.to)
-            && !self.passes(device, out.place, false, &packet, step)
-        {
-            return;
-        }
         let mut forwarded = packet.clone();
+        if let Ok((out, _)) = self.route(device, packet.to) {
+            let to = nat::side(device, out.place);
+            if (side, to) == (Some(NatSide::Inside), Some(NatSide::Outside)) {
+                forwarded = match self.translate_out(device, &packet) {
+                    Ok(translated) => translated,
+                    Err(reason) => {
+                        self.explain(device, &reason);
+                        return self.complain(device, &packet, Refusal::NoHost, step);
+                    }
+                };
+            }
+            if !self.passes(device, out.place, false, &forwarded, step) {
+                return;
+            }
+        }
         forwarded.ttl -= 1;
         if let Err(reason) = self.send(device, forwarded, step) {
             self.explain(device, &reason);
@@ -977,7 +1119,7 @@ impl Run<'_> {
     }
 
     fn deliver(&mut self, device: &Device, packet: Packet, step: usize) {
-        let from = packet.from;
+        let from = packet.from.into();
         let outcome = match packet.message() {
             Message::Request => {
                 let reply = packet.reply(ttl_of(device));
@@ -1028,11 +1170,39 @@ impl Run<'_> {
         }
         let table = self.learned.macs.entry(device.id).or_default();
         table.insert((vlan, frame.from), end.port);
+        // Ce qui s'adresse au switch lui-même.
+        let own = End {
+            port: OWN_PORT,
+            ..end
+        };
+        let is_own = frame.to == Mac::of(own.device, own.port);
+        let has_svi = switch.svis.iter().any(|svi| svi.vlan == vlan);
+        if has_svi && (is_own || frame.to == Mac::BROADCAST) {
+            let tagged = Frame {
+                vlan: Some(vlan),
+                ..frame.clone()
+            };
+            self.take(device, own, tagged, step);
+            if is_own {
+                return;
+            }
+        }
+        self.forward(switch, end, vlan, frame, step);
+    }
+
+    /// Fait sortir une trame par les ports de ce VLAN, sauf celui d'où elle vient.
+    fn forward(&mut self, switch: &Switch, end: End, vlan: u16, frame: Frame, step: usize) {
+        let Some(device) = self.topology.device(end.device) else {
+            return;
+        };
+        let table = self.learned.macs.entry(device.id).or_default();
         let known = table.get(&(vlan, frame.to)).copied();
         if known == Some(end.port) {
             return;
         }
-        let mut sent = false;
+        // Une question au switch a trouvé son destinataire.
+        let mut sent = matches!(&frame.payload, Payload::Arp { target, .. }
+            if self.is_own(device, *target));
         for (index, port) in (0..).zip(&switch.ports) {
             let out = End {
                 device: device.id,

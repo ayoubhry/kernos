@@ -13,13 +13,18 @@ fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
     // Un dossier à part : celui du projet est verrouillé par la compilation en cours.
     let folder = Path::new(&out).join("agent");
+    // Sans dépendre de Visual C++, absent d'un Windows neuf.
+    let mut flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    if !flags.is_empty() {
+        flags.push('\u{1f}');
+    }
+    flags.push_str("-Ctarget-feature=+crt-static");
     let status = Command::new(std::env::var("CARGO").unwrap())
         .args(["build", "--release", "--offline", "--quiet"])
         .args(["--package", "vmm-clipboard", "--bin", "kernos-agent"])
         .arg("--target-dir")
         .arg(&folder)
-        // Sans dépendre de Visual C++, absent d'un Windows neuf.
-        .env("CARGO_ENCODED_RUSTFLAGS", "-Ctarget-feature=+crt-static")
+        .env("CARGO_ENCODED_RUSTFLAGS", flags)
         .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s")
         .env("CARGO_PROFILE_RELEASE_PANIC", "abort")
         .env("CARGO_PROFILE_RELEASE_LTO", "fat")

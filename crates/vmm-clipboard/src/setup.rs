@@ -9,6 +9,7 @@ use std::ptr::null_mut;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use vmm_clipboard::delete;
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
@@ -20,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::{PCWSTR, w};
 
 use crate::session::StopSignal;
-use crate::{SESSION, delete, driver, wide};
+use crate::{SESSION, driver, wide};
 
 /// Programmes lancés à l'ouverture de la session.
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");

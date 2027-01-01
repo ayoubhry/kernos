@@ -16,6 +16,7 @@ pub enum System {
     Ubuntu,
     Proxmox,
     MacOs,
+    Android,
     /// Une distribution dont Kernos n'a pas le logo.
     Linux,
     /// Écrit par une version plus récente de Kernos.
@@ -39,7 +40,7 @@ impl System {
     /// Cherche un nom de système, par exemple dans « debian-13.8.0-amd64 ».
     pub fn from_text(text: &str) -> Option<Self> {
         /// Noms assez longs pour être cherchés partout, comme dans « Kubuntu ».
-        const NAMES: [(&str, System); 21] = [
+        const NAMES: [(&str, System); 23] = [
             ("proxmox", System::Proxmox),
             ("ubuntu", System::Ubuntu),
             ("debian", System::Debian),
@@ -47,6 +48,8 @@ impl System {
             ("windows", System::Windows),
             ("macos", System::MacOs),
             ("mac os", System::MacOs),
+            ("android", System::Android),
+            ("lineage", System::Android),
             ("linux", System::Linux),
             ("fedora", System::Linux),
             ("centos", System::Linux),

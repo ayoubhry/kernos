@@ -39,12 +39,16 @@ use eframe::egui::ViewportBuilder;
 /// Dossiers des données et des scripts. L'installateur range les scripts à côté du
 /// programme ; sans eux, on travaille dans le dossier du projet.
 fn folders() -> anyhow::Result<(PathBuf, PathBuf)> {
-    let scripts = std::env::current_exe()?.with_file_name("scripts");
+    let program = std::env::current_exe()?;
+    let scripts = program.with_file_name("scripts");
     if scripts.is_dir() {
         let home = std::env::home_dir().context("dossier de l'utilisateur introuvable")?;
         return Ok((home.join("Kernos"), scripts));
     }
-    let project = std::path::absolute(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))?;
+    let project = program
+        .ancestors()
+        .find(|folder| folder.join("scripts").is_dir())
+        .context("dossier « scripts » introuvable : réinstallez Kernos")?;
     Ok((project.join("images"), project.join("scripts")))
 }
 

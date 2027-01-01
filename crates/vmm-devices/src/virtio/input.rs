@@ -9,8 +9,8 @@ use vm_memory::{Bytes, GuestMemoryMmap};
 use super::queue::Chain;
 use super::{ConfigSelector, Notifier, VirtioDevice};
 use crate::input::{
-    ABS_X, ABS_Y, EV_ABS, EV_KEY, EV_REL, EventQueue, Keyboard, Kind, Pointer, PointerButton,
-    REL_HWHEEL, REL_WHEEL,
+    ABS_X, ABS_Y, EV_ABS, EV_KEY, EV_REL, EventQueue, Keyboard, Pointer, PointerButton, REL_HWHEEL,
+    REL_WHEEL, REL_X, REL_Y,
 };
 
 use crate::state::{self, Archive};
@@ -19,12 +19,25 @@ const EVENT_QUEUE: usize = 0;
 const EV_REP: u16 = 0x14;
 /// `KEY_MICMUTE`, dernier code du clavier classique.
 const LAST_KEY: u16 = 248;
+const KEY_BACK: u16 = 158;
+const KEY_HOME: u16 = 172;
+const BTN_TOUCH: u16 = 0x14A;
+/// L'endroit touché est celui que l'écran montre.
+const PROP_DIRECT: u16 = 1;
 
 const CONFIG_NAME: u8 = 0x01;
+const CONFIG_PROPERTIES: u8 = 0x10;
 const CONFIG_EVENT_BITS: u8 = 0x11;
 const CONFIG_AXIS: u8 = 0x12;
 const CONFIG_HEADER_LEN: usize = 8;
 const CONFIG_LEN: usize = CONFIG_HEADER_LEN + 128;
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Keyboard,
+    Pointer,
+    Touch,
+}
 
 pub struct Input {
     kind: Kind,
@@ -42,9 +55,19 @@ impl Input {
     }
 
     pub fn pointer() -> (Self, Pointer) {
+        Self::pointing(Kind::Pointer)
+    }
+
+    /// Écran tactile, pour Android, qui ignore les tablettes. Le bouton gauche
+    /// touche l'écran ; le droit revient en arrière et celui du milieu à l'accueil.
+    pub fn touch() -> (Self, Pointer) {
+        Self::pointing(Kind::Touch)
+    }
+
+    fn pointing(kind: Kind) -> (Self, Pointer) {
         let shared = Arc::<EventQueue>::default();
         let device = Self {
-            kind: Kind::Pointer,
+            kind,
             shared: shared.clone(),
         };
         (device, Pointer(shared))
@@ -63,11 +86,30 @@ fn describe(kind: Kind, select: u8, detail: u8) -> Vec<u8> {
         (Kind::Pointer, CONFIG_EVENT_BITS, EV_KEY) => bitmap(buttons),
         (Kind::Pointer, CONFIG_EVENT_BITS, EV_REL) => bitmap([REL_HWHEEL, REL_WHEEL]),
         (Kind::Pointer, CONFIG_EVENT_BITS, EV_ABS) => bitmap([ABS_X, ABS_Y]),
-        (Kind::Pointer, CONFIG_AXIS, ABS_X | ABS_Y) => {
+        (Kind::Touch, CONFIG_NAME, _) => b"Kernos Touch".to_vec(),
+        (Kind::Touch, CONFIG_PROPERTIES, _) => bitmap([PROP_DIRECT]),
+        // Android n'écoute la molette que d'un appareil qui est aussi une souris.
+        (Kind::Touch, CONFIG_EVENT_BITS, EV_KEY) => {
+            bitmap(buttons.map(touch_code).chain([PointerButton::Left as u16]))
+        }
+        (Kind::Touch, CONFIG_EVENT_BITS, EV_REL) => bitmap([REL_X, REL_Y, REL_HWHEEL, REL_WHEEL]),
+        (Kind::Touch, CONFIG_EVENT_BITS, EV_ABS) => bitmap([ABS_X, ABS_Y]),
+        (Kind::Pointer | Kind::Touch, CONFIG_AXIS, ABS_X | ABS_Y) => {
             // Minimum, maximum, bruit, zone morte, résolution.
             [0, Pointer::MAX, 0, 0, 0].map(i32::to_le_bytes).concat()
         }
         _ => Vec::new(),
+    }
+}
+
+/// Ce que devient un bouton de la souris sur l'écran tactile.
+fn touch_code(button: u16) -> u16 {
+    const RIGHT: u16 = PointerButton::Right as u16;
+    const MIDDLE: u16 = PointerButton::Middle as u16;
+    match button {
+        RIGHT => KEY_BACK,
+        MIDDLE => KEY_HOME,
+        _ => BTN_TOUCH,
     }
 }
 
@@ -124,9 +166,12 @@ impl VirtioDevice for Input {
         if queue != EVENT_QUEUE {
             return 0;
         }
-        let Some(event) = self.shared.events.lock().unwrap().pop_front() else {
+        let Some(mut event) = self.shared.events.lock().unwrap().pop_front() else {
             return 0;
         };
+        if matches!(self.kind, Kind::Touch) && event.kind == EV_KEY {
+            event.code = touch_code(event.code);
+        }
         let mut bytes = [0; 8];
         bytes[..2].copy_from_slice(&event.kind.to_le_bytes());
         bytes[2..4].copy_from_slice(&event.code.to_le_bytes());
@@ -196,5 +241,18 @@ mod tests {
         assert_eq!((buttons.len(), buttons[34]), (35, 0b111));
         assert_eq!(ask(&pointer, CONFIG_AXIS, 1)[4..8], [0xFF, 0x7F, 0, 0]);
         assert!(ask(&pointer, 0xFF, 0xFF).is_empty());
+        assert!(ask(&pointer, CONFIG_PROPERTIES, 0).is_empty());
+
+        // Android n'écoute qu'un pointeur posé sur l'écran et qui le touche.
+        let (touch, _) = Input::touch();
+        assert_eq!(ask(&touch, CONFIG_PROPERTIES, 0), [0b10]);
+        let keys = ask(&touch, CONFIG_EVENT_BITS, EV_KEY as u8);
+        for button in [BTN_TOUCH, KEY_BACK, KEY_HOME] {
+            let byte = keys[usize::from(button / 8)];
+            assert_ne!(byte & 1 << (button % 8), 0, "{button:#x}");
+        }
+        assert_eq!(ask(&touch, CONFIG_AXIS, 1)[4..8], [0xFF, 0x7F, 0, 0]);
+        let pressed = [PointerButton::Left, PointerButton::Right].map(|b| touch_code(b as u16));
+        assert_eq!(pressed, [BTN_TOUCH, KEY_BACK]);
     }
 }

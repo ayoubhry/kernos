@@ -7,7 +7,8 @@ use eframe::egui::{
 use crate::addons::Package;
 use crate::app::Action;
 use crate::library::{
-    Config, Library, Machine, NetworkForm, Networks, NewMachine, RESOLUTIONS, Uefi, has_nvidia,
+    ANDROID_SYSTEM_MIB, Config, Library, Machine, NetworkForm, Networks, NewMachine, RESOLUTIONS,
+    Uefi, has_nvidia,
 };
 use crate::machine_view::resolution_text;
 use crate::network_view::{cards_dialog, cards_text, link_choice, network_dialog};
@@ -18,6 +19,8 @@ use crate::widgets::{field_label, host_cpus, iso_text, pick_row, resource_slider
 const WINDOWS_TOOLS: &str =
     "Une seule fois, dans la VM, ouvrez le CD « Kernos » et lancez « KERNOS ».";
 const DISK_RANGE: std::ops::RangeInclusive<u64> = 1024..=131_072;
+/// Le système d'Android, et au moins 3 Gio pour ses données.
+const ANDROID_DISK_RANGE: std::ops::RangeInclusive<u64> = ANDROID_SYSTEM_MIB + 3072..=131_072;
 
 /// Les nombres sont des indices de VM.
 pub enum Dialog {
@@ -56,12 +59,19 @@ pub enum Dialog {
     Pausing,
 }
 
+/// D'où vient le système d'une nouvelle VM.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Alpine,
+    Android,
+    Iso,
+}
+
 /// Formulaire de création.
 #[derive(Clone)]
 pub struct Creation {
     pub machine: NewMachine,
-    /// Une ISO à choisir, plutôt qu'Alpine.
-    pub from_iso: bool,
+    pub source: Source,
     /// Nom proposé, remplacé avec le système tant qu'il n'a pas été modifié.
     pub suggested_name: String,
 }
@@ -74,8 +84,8 @@ impl Creation {
         self.suggested_name = name;
     }
 
-    fn choose_system(&mut self, from_iso: bool) {
-        self.from_iso = from_iso;
+    fn choose_source(&mut self, source: Source) {
+        self.source = source;
         self.suggest_size();
     }
 
@@ -88,10 +98,11 @@ impl Creation {
 
     fn suggest_size(&mut self) {
         // Un bureau demande bien plus qu'Alpine en console, et Windows plus encore.
-        let (memory_mib, cpus, disk_mib) = match (self.from_iso, self.machine.windows) {
-            (false, _) => (512, 1, 4096),
-            (true, false) => (2048, 2, 20480),
-            (true, true) => (4096, 2, 65536),
+        let (memory_mib, cpus, disk_mib) = match (self.source, self.machine.windows) {
+            (Source::Alpine, _) => (512, 1, 4096),
+            (Source::Android, _) => (4096, 4, 32768),
+            (Source::Iso, false) => (2048, 2, 20480),
+            (Source::Iso, true) => (4096, 2, 65536),
         };
         self.machine.memory_mib = memory_mib;
         self.machine.cpus = host_cpus().min(cpus);
@@ -189,13 +200,21 @@ fn content(ui: &mut Ui, dialog: &mut Dialog, library: &mut Library) -> Option<Ac
         ),
         Dialog::RestoreSnapshot { index, snapshot } => {
             let (index, snapshot) = (*index, *snapshot);
-            let name = &library.machines[index].config.snapshots[snapshot].name;
+            let details = &library.machines[index].config.snapshots[snapshot];
+            let name = &details.name;
+            let mut text = String::from(
+                "Tout ce qui a changé dans la VM depuis cet instantané sera perdu, sauf ce que \
+                 garde un autre instantané. Pour conserver l'état actuel, prenez-en d'abord un \
+                 instantané.",
+            );
+            if details.is_live() {
+                text += "\n\nLa VM retrouvera ses réglages d'alors et sera en pause : « Reprendre » \
+                         la relancera, programmes ouverts.";
+            }
             confirmation(
                 ui,
                 &format!("Revenir à « {name} » ?"),
-                "Tout ce qui a changé sur le disque depuis cet instantané sera perdu, sauf ce que \
-                 garde un autre instantané. Pour conserver l'état actuel, prenez-en d'abord un \
-                 instantané.",
+                &text,
                 "Revenir à cet instantané",
                 Action::RestoreSnapshot { index, snapshot },
             )
@@ -297,11 +316,15 @@ fn settings(
         if pick_row(ui, &cards_text(&config.cards, networks), |_| {}) {
             action = Some(Action::Show(Dialog::Cards(index)));
         }
-        let (share_changed, pick) = shared_folder(ui, config);
-        changed |= share_changed;
-        if pick {
-            action = Some(Action::PickShare);
+        // Android n'a pas de quoi lire un dossier partagé.
+        if !config.is_android() {
+            let (share_changed, pick) = shared_folder(ui, config);
+            changed |= share_changed;
+            if pick {
+                action = Some(Action::PickShare);
+            }
         }
+        changed |= inbox(ui, config);
         let Some(uefi) = &mut config.uefi else { return };
         field_label(ui, "Résolution de l'écran");
         egui::ComboBox::from_id_salt("resolution")
@@ -314,8 +337,11 @@ fn settings(
                         .changed();
                 }
             });
-        let text = "Adapter ensuite le bureau à la taille de la fenêtre";
-        changed |= ui.checkbox(&mut uefi.resizable, text).changed();
+        let is_android = uefi.android.is_some();
+        if !is_android {
+            let text = "Adapter ensuite le bureau à la taille de la fenêtre";
+            changed |= ui.checkbox(&mut uefi.resizable, text).changed();
+        }
         if uefi.windows && uefi.resizable {
             ui.label(RichText::new(WINDOWS_TOOLS).small().color(colors.muted));
         }
@@ -326,8 +352,11 @@ fn settings(
         field_label(ui, "Son");
         let text = "Entendre la VM sur les haut-parleurs de cet ordinateur";
         changed |= ui.checkbox(&mut uefi.sound, text).changed();
+        if is_android {
+            return;
+        }
         field_label(ui, "Presse-papiers");
-        let text = "Copier et coller du texte entre cet ordinateur et la VM";
+        let text = "Copier et coller du texte et des images entre cet ordinateur et la VM";
         changed |= ui.checkbox(&mut uefi.clipboard, text).changed();
         if uefi.clipboard {
             let program = if uefi.windows {
@@ -335,8 +364,7 @@ fn settings(
             } else {
                 "Le paquet spice-vdagent doit y être installé."
             };
-            let text =
-                format!("La VM peut lire le texte que vous copiez sur cet ordinateur. {program}");
+            let text = format!("La VM peut lire ce que vous copiez sur cet ordinateur. {program}");
             ui.label(RichText::new(text).small().color(colors.muted));
         }
         field_label(ui, "Sécurité");
@@ -406,8 +434,10 @@ fn acceleration(ui: &mut Ui, uefi: &mut Uefi) -> bool {
                 }
             });
     }
+    let text = "Offrir aussi Vulkan aux programmes de la VM (à l'essai)";
+    changed |= ui.checkbox(&mut uefi.vulkan, text).changed();
     let help = "La VM ne pourra pas se mettre en pause. Ses programmes atteignent la carte \
-                graphique : laissez cette case vide pour une VM à laquelle vous ne faites pas \
+                graphique : n'activez pas la 3D pour une VM à laquelle vous ne faites pas \
                 confiance.";
     ui.label(RichText::new(help).small().color(muted));
     changed
@@ -448,6 +478,26 @@ fn shared_folder(ui: &mut Ui, config: &mut Config) -> (bool, bool) {
     (changed, pick)
 }
 
+/// Dit si le réglage a changé.
+fn inbox(ui: &mut Ui, config: &mut Config) -> bool {
+    field_label(ui, "Fichiers de la VM vers cet ordinateur");
+    let text = "Recevoir les fichiers que la VM envoie";
+    let changed = ui.checkbox(&mut config.inbox, text).changed();
+    if config.inbox {
+        let colors = palette(ui.ctx());
+        let (help, color) = if config.has_nat() {
+            let help = "Dans la VM, ouvrez http://10.0.2.2 avec un navigateur et déposez-y vos \
+                        fichiers. Ils arrivent ici dans Téléchargements, dossier Kernos.";
+            (help, colors.muted)
+        } else {
+            let help = "Inaccessible : il faut à la VM une carte réseau « Internet (NAT) ».";
+            (help, colors.danger)
+        };
+        ui.label(RichText::new(help).small().color(color));
+    }
+    changed
+}
+
 fn creation_form(
     ui: &mut Ui,
     form: &mut Creation,
@@ -461,16 +511,23 @@ fn creation_form(
     ui.add(TextEdit::singleline(&mut form.machine.name).desired_width(f32::INFINITY));
 
     field_label(ui, "Système");
-    for (from_iso, text) in [
-        (false, "Alpine Linux 3.25, installé automatiquement"),
-        (true, "Un autre système, depuis une image ISO"),
+    for (source, text) in [
+        (
+            Source::Alpine,
+            "Alpine Linux 3.25, installé automatiquement",
+        ),
+        (
+            Source::Android,
+            "Android 17 (LineageOS 24), prêt à l'emploi",
+        ),
+        (Source::Iso, "Un autre système, depuis une image ISO"),
     ] {
-        if ui.radio(form.from_iso == from_iso, text).clicked() && form.from_iso != from_iso {
-            form.choose_system(from_iso);
+        if ui.radio(form.source == source, text).clicked() && form.source != source {
+            form.choose_source(source);
             action = Some(Action::SuggestName);
         }
     }
-    if form.from_iso {
+    if form.source == Source::Iso {
         if pick_row(ui, &iso_text(form.machine.iso.as_deref()), |_| {}) {
             action = Some(Action::PickIso);
         }
@@ -483,17 +540,25 @@ fn creation_form(
             action = Some(Action::SuggestName);
         }
     }
-    let note = match (form.from_iso, download) {
-        (false, true) => "68 Mio seront téléchargés depuis le site officiel.",
-        (false, false) => "Sans bureau : il s'utilise en ligne de commande.",
-        (true, _) => "Linux récent ou Windows, en 64 bits.",
+    let note = match (form.source, download) {
+        (Source::Android, _) => {
+            "1,2 Go seront téléchargés depuis GitHub. C'est une version non officielle, sans les \
+             applications de Google."
+        }
+        (Source::Alpine, true) => "68 Mio seront téléchargés depuis le site officiel.",
+        (Source::Alpine, false) => "Sans bureau : il s'utilise en ligne de commande.",
+        (Source::Iso, _) => "Linux récent ou Windows, en 64 bits.",
     };
     ui.label(RichText::new(note).small().color(colors.muted));
     let new = &mut form.machine;
 
     resource_sliders(ui, &mut new.memory_mib, &mut new.cpus);
     field_label(ui, "Taille maximale du disque");
-    size_slider(ui, &mut new.disk_mib, DISK_RANGE, 1024.0);
+    let range = match form.source {
+        Source::Android => ANDROID_DISK_RANGE,
+        Source::Alpine | Source::Iso => DISK_RANGE,
+    };
+    size_slider(ui, &mut new.disk_mib, range, 1024.0);
     ui.label(
         RichText::new("Le fichier ne grossit qu'au fil des écritures.")
             .small()
@@ -503,10 +568,10 @@ fn creation_form(
     link_choice(ui, "reseau", &mut new.network, None, networks);
 
     ui.add_space(16.0);
-    let valid = !new.name.trim().is_empty() && (new.iso.is_some() || !form.from_iso);
-    let text = match form.from_iso {
-        true => "Créer et démarrer",
-        false => "Créer et installer",
+    let valid = !new.name.trim().is_empty() && (new.iso.is_some() || form.source != Source::Iso);
+    let text = match form.source {
+        Source::Android | Source::Iso => "Créer et démarrer",
+        Source::Alpine => "Créer et installer",
     };
     let answer = buttons(ui, |ui| {
         let create = primary_button(ui.ctx(), text);
@@ -515,8 +580,9 @@ fn creation_form(
     match answer {
         Some(true) => {
             let mut new = form.machine.clone();
-            new.iso = new.iso.filter(|_| form.from_iso);
-            new.windows &= form.from_iso;
+            new.iso = new.iso.filter(|_| form.source == Source::Iso);
+            new.windows &= form.source == Source::Iso;
+            new.android = form.source == Source::Android;
             Some(Action::Create(new))
         }
         Some(false) => Some(Action::Close),

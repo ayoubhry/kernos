@@ -157,7 +157,7 @@ mod tests {
                 window
             };
             assert!(!window.is_null());
-            let screen = Arc::new(Screen::new(Arc::default()));
+            let screen = Arc::new(Screen::new(Arc::default(), false));
             screen.set_ready(true);
             capture(Some(screen));
             let address = window as usize;

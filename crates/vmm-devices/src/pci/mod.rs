@@ -43,10 +43,14 @@ pub struct PciBus {
     address: u32,
     /// L'indice est le numéro d'emplacement ; tout est sur le bus 0.
     slots: Vec<Box<dyn PciDevice>>,
+    /// Périphérique vu à l'emplacement [Self::CARD_SLOT] plutôt qu'au sien.
+    card: Option<usize>,
 }
 
 impl PciBus {
-    const MAX_SLOTS: usize = 32;
+    /// Android n'autorise ses applications à utiliser la carte graphique qu'aux
+    /// emplacements 1, 2, 3 et 30. Ce dernier n'est jamais pris par un autre.
+    const CARD_SLOT: usize = 30;
 
     pub fn new() -> Self {
         // Linux ne fait confiance au bus que s'il y trouve un pont hôte ; le
@@ -55,18 +59,25 @@ impl PciBus {
         Self {
             address: 0,
             slots: vec![Box::new(bridge)],
+            card: None,
         }
     }
 
     /// Ajoute un périphérique, ou le refuse si le bus est plein. `bar` est
     /// l'adresse initiale de son BAR, que l'invité peut changer.
     pub fn add(&mut self, mut device: Box<dyn PciDevice>, bar: u32) -> bool {
-        if self.slots.len() == Self::MAX_SLOTS {
+        if self.slots.len() == Self::CARD_SLOT {
             return false;
         }
         device.config().set_bar_address(bar);
         self.slots.push(device);
         true
+    }
+
+    /// Met le dernier périphérique ajouté à l'emplacement des cartes graphiques ;
+    /// le sien reste vide.
+    pub fn move_last_to_card_slot(&mut self) {
+        self.card = Some(self.slots.len() - 1);
     }
 
     /// Nombre d'emplacements occupés.
@@ -81,7 +92,11 @@ impl PciBus {
         if self.address & ENABLE == 0 || bus_and_function != 0 {
             return None;
         }
-        let slot = (self.address >> 11 & 0x1F) as usize;
+        let slot = match (self.address >> 11 & 0x1F) as usize {
+            Self::CARD_SLOT => self.card?,
+            slot if self.card == Some(slot) => return None,
+            slot => slot,
+        };
         let register = (self.address & 0xFC) as usize + offset;
         Some((self.slots.get_mut(slot)?.as_mut(), register))
     }
@@ -252,6 +267,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn graphics_card_leaves_its_slot_empty() {
+        let (mut ports, _) = setup();
+        ports.0.lock().unwrap().move_last_to_card_slot();
+        for (slot, id) in [(1, 0xFFFF_FFFF), (30, 0x5678_1234), (31, 0xFFFF_FFFF)] {
+            select(&mut ports, slot, 0);
+            assert_eq!(read_u32(&mut ports, 4), id);
+        }
+    }
+
+    #[test]
     fn bar_is_sized_enabled_and_moved() {
         let (mut ports, mut window) = setup();
         assert_eq!(read_u32(&mut window, 0x42), 0xFFFF_FFFF, "BAR inactif");
@@ -290,6 +315,34 @@ pub(crate) mod tests {
         for outside in [0, WINDOW as u32 + (64 << 20)] {
             config.write(0x18, &outside.to_le_bytes());
             assert_eq!(place(), None);
+        }
+    }
+
+    #[test]
+    fn large_card_memory_goes_above_four_gigabytes() {
+        const HIGH: u64 = 8 << 32;
+        let ram = Arc::new(FakeRam::default());
+        let mut config = PciConfig::new(0x1234, 0x5678, 0x03_8000);
+        config.add_ram(4, ram.clone(), 512 << 20, HIGH..HIGH * 2);
+        config.write(0x04, &0b10u16.to_le_bytes());
+        let place = |config: &mut PciConfig, addr: u64| {
+            config.write(0x20, &(addr as u32).to_le_bytes());
+            config.write(0x24, &((addr >> 32) as u32).to_le_bytes());
+            *ram.0.lock().unwrap()
+        };
+        assert_eq!(place(&mut config, u64::MAX), None);
+        let mut mask = [0; 8];
+        config.read(0x20, &mut mask);
+        assert_eq!(u64::from_le_bytes(mask), !((512 << 20) - 1) | 0b1100);
+
+        for (addr, expected) in [
+            (HIGH, Some(HIGH)),
+            (HIGH * 2 - (512 << 20), Some(HIGH * 2 - (512 << 20))),
+            (HIGH * 2, None),
+            (HIGH - (512 << 20), None),
+            (0, None),
+        ] {
+            assert_eq!(place(&mut config, addr), expected);
         }
     }
 

@@ -18,7 +18,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::core::w;
 
-use crate::{DRIVER, delete, wide};
+use crate::{DRIVER, wide};
+use vmm_clipboard::delete;
 
 /// Windows 11 et Windows Server 2025 ont leur version du pilote.
 const WINDOWS_11: u32 = 22_000;

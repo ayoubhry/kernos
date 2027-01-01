@@ -1,6 +1,6 @@
 # Manuel d'utilisation de Kernos
 
-Ce manuel explique Kernos pas à pas, sans connaissances particulières. Il correspond à la version 0.6.0.
+Ce manuel explique Kernos pas à pas, sans connaissances particulières. Il correspond à la version 0.8.0.
 
 Pressé ? Lisez les parties 1 à 3 : vous aurez une machine qui tourne.
 
@@ -51,7 +51,7 @@ leurs licences.
 
 **Les étapes :**
 
-1. Téléchargez `Kernos-0.6.0.msi` depuis la
+1. Téléchargez `Kernos-0.8.0.msi` depuis la
    [dernière version](https://github.com/ayoubhry/kernos/releases/latest), puis ouvrez-le.
 2. Si Windows affiche « **Windows a protégé votre ordinateur** », cliquez sur *Informations
    complémentaires*, puis *Exécuter quand même*. C'est attendu : Kernos n'a pas encore de signature
@@ -76,6 +76,44 @@ Idéal pour un premier essai : Kernos s'occupe de tout.
 4. Quand la machine demande `login`, tapez `root`, puis Entrée. Il n'y a pas de mot de passe.
 
 Alpine s'utilise au clavier, sans bureau ni souris. Pour l'éteindre, tapez `poweroff`.
+
+### Android
+
+1. Cliquez sur **Nouvelle**, puis choisissez **Android 17 (LineageOS 24), prêt à l'emploi**.
+2. Cliquez sur **Créer et démarrer**. Kernos télécharge Android (1,2 Go) et prépare son disque. Il faut 8 Go
+   libres sur le PC. Si vous cliquez sur **Interrompre**, le téléchargement reprendra où il en était.
+3. Le premier démarrage dure une à deux minutes. Choisissez ensuite votre langue : Android est prêt.
+
+À la souris :
+
+| Geste | Effet |
+|---|---|
+| Clic gauche, et glisser | Toucher l'écran, et le balayer |
+| Clic droit | Retour |
+| Clic de la molette | Accueil |
+| Tourner la molette | Faire défiler ce qui est au centre de l'écran |
+
+**Pour l'éteindre**, faites glisser le haut de l'écran vers le bas, puis cliquez sur le bouton de
+marche, en bas du volet.
+
+> [!IMPORTANT]
+> C'est une version **non officielle** d'Android, faite par un développeur indépendant à partir de LineageOS. Elle
+> est signée avec des clés publiques, et Android le signale : n'y mettez ni mot de passe important ni donnée
+> personnelle. Le Play Store et les applications de Google n'y sont pas.
+
+L'écran garde la taille choisie dans les réglages. La mise en pause demande de décocher l'accélération 3D, et
+Android est alors plus lent.
+
+**Avec votre propre image ISO**, comme celles d'Android-x86 : choisissez **Un autre système, depuis une image ISO**. Il faut
+une image pour PC (x86_64) ; celles pour téléphones (ARM64) ne démarrent pas.
+
+- **Live** essaie Android sans rien installer : tout est perdu à l'arrêt.
+- **Installation** le garde sur le disque de la VM. Quand l'installateur demande le disque, prenez `vdb` : `vda` est
+  l'image ISO. Répondez oui à GPT, créez une partition de 300 Mo de type `ef00`, puis une autre avec le reste, et
+  installez Android sur la seconde, en `ext4`. À la fin, choisissez **Reboot**, puis cliquez sur **Éjecter l'ISO et redémarrer**.
+- Pour avoir Internet, allumez le Wi-Fi dans les réglages d'Android et choisissez **VirtWifi**.
+- Gardez l'accélération 3D, activée d'office : sans elle, l'écran reste noir, sauf avec l'option **No Hardware
+  Acceleration** du menu de démarrage.
 
 ### Un système avec un bureau
 
@@ -118,7 +156,7 @@ Alpine s'utilise au clavier, sans bureau ni souris. Pour l'éteindre, tapez `pow
 | **Utilisation du PC** | Processeur, mémoire et disque du PC |
 
 **Dans la liste**, chaque machine porte le logo de son système, reconnu d'après son image ISO : Windows, Debian,
-Ubuntu, Proxmox ou Alpine. Les autres Linux ont le manchot, et un système inconnu a un disque. Si le logo manque,
+Ubuntu, Proxmox, Alpine ou Android. Les autres Linux ont le manchot, et un système inconnu a un disque. Si le logo manque,
 mettez le nom du système dans celui de la machine.
 
 **Au centre**, les onglets d'une machine : *Détails*, *Instantanés*, *Ressources* et *Journal*.
@@ -169,6 +207,7 @@ libère la mémoire de votre PC. Cliquez sur **Reprendre** pour continuer.
 
 - Il faut sur le disque un peu plus de place libre que la mémoire de la machine.
 - Une machine avec l'accélération 3D ne se met pas en pause : le bouton est grisé.
+- Retirez d'abord la clé USB que vous y avez branchée.
 - Pendant la pause, les réglages et les instantanés sont bloqués.
 - Les téléchargements en cours dans la machine sont coupés.
 - **Reprenez puis éteignez vos machines avant de mettre Kernos à jour** : une pause ne se reprend
@@ -206,13 +245,14 @@ Testés : Windows 11 Pro et Windows Server 2016. Windows 10 devrait convenir, ma
 | **Processeurs** | 1 à 16. Deux suffisent souvent ; ne dépassez pas la moitié de ceux du PC |
 | **Résolution de l'écran** | 1280 × 720, 1600 × 900 ou 1920 × 1080 |
 | **Adapter ensuite le bureau à la taille de la fenêtre** | À laisser coché, sauf si l'écran reste noir |
-| **Accélération 3D** | Linux seulement : la carte graphique du PC dessine l'écran de la machine. Désactivée d'office |
+| **Accélération 3D** | Linux et Android : la carte graphique du PC dessine l'écran. Activée d'office pour Android seulement |
 | **Son** | Joue le son de la machine sur les haut-parleurs du PC |
-| **Presse-papiers** | Copier et coller du texte entre le PC et la machine. Désactivé d'office |
+| **Presse-papiers** | Copier et coller du texte et des images entre le PC et la machine. Désactivé d'office |
 | **Sécurité** | Puce TPM et démarrage sécurisé, exigés par Windows 11 |
 | **Cartes réseau** | Jusqu'à 4 par machine |
 | **ISO insérée** | Changer ou éjecter l'image d'installation |
 | **Dossier partagé avec la VM** | Un dossier de votre PC, visible dans la machine |
+| **Fichiers de la VM vers cet ordinateur** | Recevoir les fichiers que la machine envoie. Désactivé d'office |
 
 Les machines Alpine installées par Kernos n'ont ni écran graphique ni son : elles ont donc moins de
 réglages. Avec « Sécurité », seuls les systèmes signés démarrent : Debian convient, l'ISO d'Alpine non.
@@ -222,14 +262,16 @@ réglages. Avec « Sécurité », seuls les systèmes signés démarrent : Debia
 - Gardez d'abord **Carte choisie par Windows**. Si le PC a une carte NVIDIA, vous pouvez l'essayer à la
   place : l'une ou l'autre sera plus rapide selon le programme.
 - La machine ne pourra pas se mettre en pause : éteignez-la depuis son système.
-- Ses programmes atteignent la carte graphique du PC. Laissez la case vide pour une machine à laquelle
+- Ses programmes atteignent la carte graphique du PC. N'activez pas la 3D pour une machine à laquelle
   vous ne faites pas confiance.
+- **Offrir aussi Vulkan** est à l'essai : certains jeux et programmes 3D récents en ont besoin. Ne cochez
+  cette case que pour eux, et décochez-la si la machine s'arrête ou s'affiche mal.
 - La carte utilisée est écrite dans l'onglet **Journal**.
 
 ## 8. Écran et copier-coller
 
-Agrandir la fenêtre peut agrandir le bureau de la machine, et le texte copié d'un côté peut se coller de
-l'autre. Pour le copier-coller, activez d'abord **Presse-papiers** dans **Configuration**.
+Agrandir la fenêtre peut agrandir le bureau de la machine, et ce que vous copiez d'un côté peut se coller de
+l'autre : du texte ou une image. Pour le copier-coller, activez d'abord **Presse-papiers** dans **Configuration**.
 
 **Dans une machine Windows**, une seule fois :
 
@@ -251,10 +293,20 @@ Relancez le même programme pour le retirer.
   sudo dnf install spice-vdagent    # Fedora
   ```
 
-Seul le **texte** se copie. Pour des fichiers, utilisez un dossier partagé.
+**Envoyer un fichier dans la machine** : cliquez sur **Envoyer un fichier** dans sa fenêtre, ou déposez-le
+sur son écran. Avec Windows, 10 Mio au plus, et c'est lent. Pour un dossier ou un gros fichier, utilisez
+un dossier partagé.
+
+**Récupérer un fichier de la machine :**
+
+1. Machine éteinte, ouvrez **Configuration** et cochez **Recevoir les fichiers que la VM envoie**.
+2. Démarrez-la, puis ouvrez `http://10.0.2.2` dans son navigateur et déposez-y vos fichiers.
+3. Ils sont sur votre PC, dans **Téléchargements**, dossier **Kernos**.
+
+La machine doit avoir une carte réseau « Internet (NAT) », ce qui est le cas d'office.
 
 > [!WARNING]
-> Quand le presse-papiers est activé, la machine peut lire tout texte que vous copiez sur votre PC. Ne
+> Quand le presse-papiers est activé, la machine peut lire tout ce que vous copiez sur votre PC. Ne
 > l'activez que pour une machine de confiance.
 
 ## 9. Partager un dossier
@@ -273,16 +325,34 @@ Avec Windows, la machine doit avoir une carte réseau « Internet (NAT) », ce q
 
 Un fichier supprimé dans la machine **ne passe pas par la corbeille** du PC.
 
+### Utiliser une clé USB
+
+1. Branchez la clé au PC et fermez les fenêtres qui l'utilisent.
+2. Dans la fenêtre de la machine, cliquez sur **Clé USB**, puis sur **Brancher**.
+3. Windows demande votre accord : acceptez. La clé quitte votre PC et apparaît dans la machine.
+4. Pour finir, **éjectez-la dans la machine**, puis cliquez sur **Clé USB** et **Retirer**.
+
+> Ne débranchez pas une clé avant de l'avoir éjectée dans la machine : ce qui n'est pas encore écrit
+> serait perdu.
+
+Seuls les clés et les disques USB peuvent être prêtés, pas les imprimantes, webcams ou téléphones. Si la
+machine redémarre, rebranchez la clé de la même façon.
+
 ## 10. Revenir en arrière avec les instantanés
 
-Un **instantané** garde l'état du disque à un moment donné. Prenez-en un avant toute manipulation risquée.
+Un **instantané** garde l'état de la machine à un moment donné. Prenez-en un avant toute manipulation
+risquée.
 
-1. Éteignez la machine et ouvrez l'onglet **Instantanés**.
-2. Donnez-lui un nom, par exemple « Avant mise à jour », et créez-le.
+1. Ouvrez l'onglet **Instantanés**, machine éteinte ou en marche.
+2. Donnez-lui un nom, par exemple « Avant mise à jour », et créez-le. Une machine en marche se fige un
+   instant, puis continue. Ses programmes ouverts sont gardés aussi, ce qui prend plus de place.
 3. En cas de problème, éteignez la machine et cliquez sur **Y revenir…**.
 
 Revenir à un instantané efface ce qui a changé depuis. Pour garder l'état actuel, prenez-en d'abord un
-autre. Les réglages de la machine et le dossier partagé ne sont pas concernés.
+autre. Le dossier partagé n'est pas concerné.
+
+Un instantané pris en marche ne fonctionne qu'avec la même version de Kernos. Avant une mise à jour,
+prenez-en plutôt un machine éteinte.
 
 Un instantané n'est pas une sauvegarde : il disparaît avec la machine ou le PC.
 
@@ -322,11 +392,14 @@ l'adresse `192.168.1.1/24` au premier et `192.168.1.2/24` au second, puis lancez
 
 - la console des switchs et des routeurs reprend les commandes courantes de Cisco. Tapez `?` pour les
   voir ;
+- les routeurs s'échangent leurs routes avec RIP, OSPF ou EIGRP, et partagent une adresse avec le NAT, à régler
+  dans le volet ou par la console ;
+- les appareils acceptent aussi des adresses IPv6, et un switch peut avoir la sienne ;
 - un serveur peut donner une page web, des noms (DNS) et des adresses (DHCP) ;
 - avec **VM**, une vraie machine de Kernos rejoint le plan.
 
 Les labos s'enregistrent tout seuls. Le [guide détaillé](GUIDE.md#labo-réseau) décrit les VLAN, les
-routes et le filtrage.
+routes, le NAT et le filtrage.
 
 ## 13. Surveiller une machine
 
@@ -439,11 +512,9 @@ système installé dans la machine.
 
 ### Ce que Kernos ne fait pas encore
 
-- L'accélération 3D dans une machine Windows, et Vulkan dans une machine Linux.
-- Brancher une clé USB ou un autre appareil USB dans une machine.
-- Copier-coller des fichiers ou des images.
-- Prendre un instantané d'une machine en marche.
-- Faire tourner macOS ou Android.
+- L'accélération 3D dans une machine Windows. Dans une machine Linux, Vulkan est encore à l'essai.
+- Brancher dans une machine un appareil USB autre qu'une clé ou un disque.
+- Faire tourner macOS, ou un système pour processeur ARM.
 - S'installer sur un PC sous Linux ou sur un Mac.
 
 ## 17. Petit lexique
@@ -453,7 +524,7 @@ système installé dans la machine.
 | **Machine virtuelle (VM)** | Un ordinateur simulé, qui tourne dans une fenêtre |
 | **Hyperviseur** | La partie de Windows qui fait tourner les machines virtuelles |
 | **Image ISO** | Un fichier qui remplace un DVD d'installation |
-| **Instantané** | L'état du disque à un moment donné, où l'on peut revenir |
+| **Instantané** | L'état de la machine à un moment donné, où l'on peut revenir |
 | **NAT** | La machine va sur Internet à travers votre PC, sans être visible de l'extérieur |
 | **DHCP** | Le service qui donne une adresse aux machines d'un réseau |
 | **Port** | Un numéro qui distingue les services d'une machine : 80 pour un site web, par exemple |

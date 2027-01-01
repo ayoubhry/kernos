@@ -28,8 +28,8 @@ machine virtuelle (VM), et une **image ISO** est le fichier d'installation d'un 
 ## Ce que Kernos émule
 
 L'interface graphique crée, règle et lance des VM, plusieurs à la fois : Alpine Linux,
-installé automatiquement et utilisé dans une console, ou un autre système, Linux ou Windows,
-depuis une image ISO, avec son écran. La machine émulée a un bus PCI, des disques, des cartes
+installé automatiquement et utilisé dans une console, [Android](#android), téléchargé tout
+prêt, ou un autre système, Linux ou Windows, depuis une image ISO, avec son écran. La machine émulée a un bus PCI, des disques, des cartes
 réseau, un IOAPIC, une horloge CMOS et l'arrêt ACPI. En démarrage UEFI, elle peut aussi
 avoir un écran, avec ou sans [accélération 3D](#accélération-3d), un clavier, une souris et une
 [carte son](#son). Elle a de 1 à 16 processeurs.
@@ -138,8 +138,9 @@ Pour toutes les VM :
 - Chaque VM a son dossier dans `images\vms`, ou `Kernos\vms` dans le dossier personnel si
   Kernos a été installé, avec ses réglages (`vm.toml`) et son disque.
   La VM de `start-alpine.ps1` rejoint la bibliothèque sans que son disque soit déplacé.
-- « Instantanés » garde l'état du disque d'une VM éteinte, pour y revenir plus tard : voir
+- « Instantanés » garde l'état d'une VM, éteinte ou en marche, pour y revenir plus tard : voir
   [Instantanés](#instantanés).
+- « Clé USB » prête à une VM une clé branchée au PC : voir [Clés USB](#clés-usb).
 - Des VM peuvent être reliées entre elles : voir [Réseaux](#réseaux).
 - Un dossier du PC peut être partagé avec une VM, Linux ou Windows : voir
   [Dossier partagé](#dossier-partagé).
@@ -209,9 +210,10 @@ ou préparer un réseau. Ces appareils sont simulés, mais de vraies VM peuvent 
 - **Serveur** : une page web, des noms (DNS) et des plages d'adresses (DHCP), y compris pour les
   autres réseaux du plan.
 - **Switch** : 8 ports, VLAN, trunks et table des adresses MAC. Une boucle entre switchs est coupée,
-  comme avec STP.
-- **Routeur** : 4 interfaces, éteintes au départ, sous-interfaces pour plusieurs VLAN sur un câble et
-  routes statiques. Il donne aussi des adresses par DHCP, transmet les demandes à un autre serveur
+  comme avec STP. Il peut avoir une adresse par VLAN (`interface vlan 1`) et une passerelle
+  (`ip default-gateway`), pour répondre aux pings et en lancer.
+- **Routeur** : 4 interfaces, éteintes au départ, sous-interfaces pour plusieurs VLAN sur un câble,
+  interfaces loopback, routes statiques, routage dynamique (RIP, OSPF, EIGRP) et traduction d'adresses (NAT). Il donne aussi des adresses par DHCP, transmet les demandes à un autre serveur
   (`ip helper-address`, par la console) et filtre les paquets avec des listes (ACL).
 - **VM** : l'une des VM de Kernos, à choisir dans le volet. Éteinte, elle reçoit une carte réseau
   reliée au labo, en plus des siennes (quatre au maximum). En marche, elle échange avec les
@@ -234,6 +236,60 @@ ip access-group 100 in
 
 La première règle qui convient décide, et ce qu'aucune n'autorise est bloqué. `show access-lists`
 compte les paquets de chaque règle.
+
+**Routage dynamique.** Dans le volet, cocher « RIP version 2 », « OSPF, zone 0 » ou « EIGRP, système 1 »
+sur chaque routeur suffit. Par la console :
+
+```text
+router ospf 1
+network 10.0.0.0 0.0.0.255 area 0
+passive-interface g0/1
+default-information originate
+```
+
+- RIP : versions 1 et 2, `auto-summary`. OSPF : plusieurs zones, `router-id`, `ip ospf cost`.
+  EIGRP : `router eigrp 1`, numéro de système commun, `eigrp router-id`. Les trois :
+  `redistribute static` et `redistribute connected`.
+- `bandwidth` et `delay`, sur une interface, changent le coût d'OSPF et d'EIGRP.
+- `show ip route`, `show ip protocols`, `show ip ospf neighbor` et `show ip eigrp neighbors` montrent
+  le résultat. EIGRP n'utilise que la meilleure route, sans partage entre plusieurs.
+- Les routes se recalculent aussitôt après un changement : aucun message des protocoles ne circule
+  sur le plan, et il n'y a pas de délai de convergence à observer.
+
+**IPv6.** Dans le volet, ouvrir « IPv6 ». Par la console d'un routeur :
+
+```text
+ipv6 unicast-routing
+interface g0/0
+ipv6 address 2001:db8:1::1/64
+no shutdown
+exit
+ipv6 route 2001:db8:2::/64 2001:db8:12::2
+```
+
+- Un PC, un serveur ou une vraie VM sur ce câble reçoit alors son adresse tout seul, si le réseau
+  est en `/64`. À la main, sur un PC : `ipv6 2001:db8:1::10/64 2001:db8:1::1`.
+- `ping` et `tracert` acceptent ces adresses. `show ipv6 interface brief`, `show ipv6 route` et
+  `show ipv6 neighbors` montrent l'état d'un routeur.
+- Pas encore en IPv6 : le routage dynamique, DHCP, les noms, les pages web, le filtrage (ACL) et
+  l'adresse des switchs.
+
+**Traduction d'adresses (NAT).** Dans le volet, choisir le côté de chaque interface, puis « Partager
+l'adresse ». Par la console, avec une redirection de port vers un serveur :
+
+```text
+interface g0/0
+ip nat inside
+interface g0/1
+ip nat outside
+exit
+access-list 1 permit 192.168.1.0 0.0.0.255
+ip nat inside source list 1 interface g0/1 overload
+ip nat inside source static tcp 192.168.1.10 80 203.0.113.1 8080
+```
+
+Les adresses fixes (`ip nat inside source static`) et les plages (`ip nat pool`) existent aussi.
+`show ip nat translations` montre les traductions en cours.
 
 L'adresse d'une VM se règle dans son système : le plan l'affiche dès qu'elle communique. Sous Alpine,
 la carte 2 s'appelle `eth1`. Avec un serveur DHCP sur le plan :
@@ -262,9 +318,8 @@ netsh advfirewall firewall add rule name=ping dir=in action=allow protocol=icmpv
 Pour joindre un réseau derrière un routeur du plan, ajouter une route vers lui dans la VM. Un ping
 depuis une VM se lance dans sa fenêtre.
 
-Le temps n'est pas simulé : ni durée de trajet, ni perte due à la charge. Les switchs n'ont pas
-d'adresse IP, et il n'y a ni routage dynamique, ni traduction d'adresses, ni IPv6. Les adresses
-données par DHCP n'expirent pas. Ce n'est pas l'IOS de Cisco : une commande absente de l'aide
+Le temps n'est pas simulé : ni durée de trajet, ni perte due à la charge. Il n'y a pas de BGP. Les
+adresses données par DHCP n'expirent pas. Ce n'est pas l'IOS de Cisco : une commande absente de l'aide
 n'existe pas.
 
 ### Pause
@@ -287,24 +342,45 @@ la remet exactement où elle en était, programmes ouverts compris, même après
 - Les téléchargements et autres connexions ouvertes vers Internet sont coupés ; le réseau
   fonctionne ensuite normalement.
 - Une installation en cours d'Alpine par Kernos ne se met pas en pause, ni une VM avec
-  l'[accélération 3D](#accélération-3d).
+  l'[accélération 3D](#accélération-3d), ni tant qu'une [clé USB](#clés-usb) y est branchée.
 - Essayé avec Alpine Linux, et avec l'environnement d'installation de Windows Server 2016, pas
   avec un Windows installé.
 
 ### Instantanés
 
-Avant une manipulation risquée, éteindre la VM et créer un instantané. Y revenir remet le disque
-dans cet état ; ce qui a changé depuis est perdu, sauf ce que garde un autre instantané.
+Avant une manipulation risquée, créer un instantané. Y revenir remet la VM dans cet état ; ce qui a
+changé depuis est perdu, sauf ce que garde un autre instantané.
 
-- Un instantané ne copie rien : le disque est figé, et les changements vont dans un nouveau
-  fichier, qui grossit avec eux. Il n'y a rien à installer dans la VM.
-- Seul le disque est gardé : ni la mémoire d'une VM en marche, ni ses réglages, ni l'ISO insérée.
+- **VM éteinte** : le disque est figé sans être copié, et les changements vont dans un nouveau
+  fichier, qui grossit avec eux. C'est immédiat.
+- **VM en marche** : la mémoire est gardée aussi. La VM se fige le temps de l'écrire, puis continue
+  seule. Revenir à cet instantané la laisse en pause : « Reprendre » rouvre ses programmes. Il prend
+  plus de place, et suit les mêmes règles qu'une [pause](#pause) : même PC, même version de Kernos,
+  pas d'accélération 3D ni de clé USB branchée.
+- Il n'y a rien à installer dans la VM. Un dossier partagé n'est pas concerné.
 - Supprimer un instantané ne change ni l'état actuel, ni les autres instantanés. Sa place est
   libérée en arrière-plan, sauf si plusieurs états en dépendent encore. S'il y a beaucoup de
   changements à fusionner, il faut de la place libre pour en écrire une seconde copie.
 - Ne pas modifier, déplacer ni démarrer à part les fichiers `.instantane` : le disque en dépend.
 - Le dossier des VM doit être sur un volume NTFS.
 - Un instantané n'est pas une sauvegarde : il disparaît avec la VM ou le PC.
+
+### Fichiers de la VM vers le PC
+
+Dans « Configuration », VM éteinte, cocher « Recevoir les fichiers que la VM envoie ». Puis, dans la
+VM, ouvrir `http://10.0.2.2` avec un navigateur et y déposer les fichiers. Ils arrivent sur le PC dans
+`Téléchargements\Kernos`, et la fenêtre de la VM le dit.
+
+- Il n'y a rien à installer, sous Linux comme sous Windows, mais la VM doit avoir une carte réseau
+  « Internet (NAT) ».
+- Sans navigateur : `curl -T fichier http://10.0.2.2/`. Un dossier s'envoie compressé, en `.zip`.
+- La VM ne voit pas ce dossier du PC et n'y remplace rien : un nom déjà pris reçoit un numéro. Un
+  envoi interrompu ne laisse pas de fichier, sauf si la VM est arrêtée de force à ce moment : il reste
+  alors un fichier `.partiel`.
+- Windows considère ces fichiers comme téléchargés, et prévient avant de lancer un programme. N'ouvrir
+  que ceux d'une VM de confiance.
+- Un site web visité dans la VM ne peut pas s'en servir.
+- Vérifié avec Alpine : 40 Mio en moins d'une seconde. Pas encore essayé dans une VM Windows.
 
 ### Dossier partagé
 
@@ -374,7 +450,7 @@ args = []
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
-Compile Kernos et crée `dist\Kernos-0.6.0.msi` (8 Mo), avec les seuls outils de Windows. Sur le PC
+Compile Kernos et crée `dist\Kernos-0.8.0.msi` (9 Mo), avec les seuls outils de Windows. Sur le PC
 où on l'ouvre, ni Rust ni le code source ne sont nécessaires.
 
 - Il installe Kernos dans `Program Files`, avec un raccourci dans le menu Démarrer et, au choix,
@@ -389,8 +465,9 @@ où on l'ouvre, ni Rust ni le code source ne sont nécessaires.
   les raccourcis et la désinstallation : relancer plutôt l'installateur.
 - Les VM créées depuis le dossier du projet n'y apparaissent pas : les reprendre avec « Importer ».
 - L'installateur n'est pas signé : Windows affiche « Éditeur inconnu » et peut demander une
-  confirmation.
-- `msiexec /i Kernos-0.6.0.msi /qn`, dans un terminal administrateur, installe sans fenêtre ;
+  confirmation. Avec un certificat de signature de code installé sur le PC, ajouter
+  `-Certificate EMPREINTE` à la commande ci-dessus signe le programme et l'installateur.
+- `msiexec /i Kernos-0.8.0.msi /qn`, dans un terminal administrateur, installe sans fenêtre ;
   `ENABLEHYPERV=1` active aussi l'hyperviseur, et peut alors redémarrer le PC.
 
 ## Sans interface graphique
@@ -475,7 +552,7 @@ l'écran d'une VM reste noir, décocher « Adapter ensuite le bureau à la taill
 
 ### Accélération 3D
 
-La carte graphique du PC peut dessiner l'écran d'une VM Linux, par OpenGL. Désactivée d'office, elle s'active
+La carte graphique du PC peut dessiner l'écran d'une VM Linux, par OpenGL. Désactivée d'office, sauf pour Android, elle s'active
 dans « Configuration », VM éteinte. En ligne de commande : `--acceleration .\3d`, où `3d` est le
 dossier des bibliothèques, et `--nvidia` en plus pour choisir cette carte.
 
@@ -486,12 +563,36 @@ dossier des bibliothèques, et `--nvidia` en plus pour choisir cette carte.
 - La pause est refusée : ce que contient la carte graphique ne peut pas être enregistré.
 - La VM utilise le pilote `virtio_gpu` de Linux et Mesa (virgl), déjà présents dans les distributions
   courantes. L'écran s'adapte aussi à la fenêtre.
-- Pas de Vulkan, et rien pour Windows, qui n'a pas de pilote pour cette carte.
+- Rien pour Windows, qui n'a pas de pilote pour cette carte.
+- **Vulkan**, à l'essai : case « Offrir aussi Vulkan », ou `--vulkan` en plus. La VM doit avoir le pilote Venus
+  de Mesa (`mesa-vulkan-virtio` sous Alpine) et voit alors toutes les cartes du PC, quelle que soit celle
+  choisie pour OpenGL. Vérifié sous Alpine avec vkcube et vkmark, sur Intel et NVIDIA : plus de 1000
+  images par seconde, sans affichage. Pas encore essayé avec un jeu, un autre Linux ni une carte AMD.
 - **Sécurité** : les commandes 3D de la VM sont exécutées par [virglrenderer](3d/LISEZMOI.md) et le pilote du
   PC, dans le programme de la VM. Kernos vérifie leurs tailles et leurs adresses, mais une faille de ces deux
   logiciels donnerait accès au PC. À réserver aux VM de confiance.
 - Vérifié sous Alpine avec Weston, GNOME, KDE Plasma et Firefox, sur Intel et NVIDIA. Pas encore essayé avec
   Ubuntu, Fedora, une carte AMD, ni pendant des heures.
+
+### Android
+
+« Nouvelle » télécharge une image de LineageOS 24 (Android 17) faite pour les machines virtuelles, publiée par
+[jqssun/android-lineage-qemu](https://github.com/jqssun/android-lineage-qemu) (GPL-3.0, non officielle).
+`scripts\fetch-android.ps1` en vérifie la somme SHA-256, et reprend un téléchargement interrompu. Kernos ne
+redistribue pas cette image.
+
+- **Disque** : Android veut le sien et un second, vierge, pour ses données. La VM n'a pourtant qu'un fichier,
+  que `--split-disk 5120` présente comme deux disques ; instantanés, pause et importation n'y voient pas de
+  différence. `convert-disk` transforme un disque qcow2 en image brute.
+- **Souris** : Android ignore une souris à position absolue. `--touch` en fait un écran tactile, avec le bouton
+  droit pour Retour et celui du milieu pour Accueil.
+- **3D** : les règles de sécurité d'Android ne lui laissent voir la carte graphique qu'à certains emplacements
+  PCI ; avec `--acceleration`, elle est donc à l'emplacement 30. Sans 3D, Android dessine avec le processeur.
+- L'écran garde sa taille de départ. Ni dossier partagé, ni presse-papiers.
+- Vérifié : toucher, clavier, son, Internet, 3D sur Intel et NVIDIA, pause sans 3D, instantané, extinction.
+- **ISO Android-x86** : essayée en direct et installée, avec la tablette ordinaire, sans `--touch`. La 3D est activée
+  d'office pour une ISO reconnue comme Android ; sans elle, il faut démarrer avec `nomodeset HWACCEL=0`. Une image
+  GSI ou ARM64 ne peut pas démarrer.
 
 ### Sécurité
 
@@ -532,9 +633,9 @@ mélangeur de volume de Windows.
 
 ### Presse-papiers
 
-Avec un bureau Linux ou Windows dans la VM, le texte copié d'un côté se colle de l'autre. C'est désactivé
-d'office : dans « Configuration », VM éteinte, cocher « Copier et coller du texte entre cet
-ordinateur et la VM ».
+Avec un bureau Linux ou Windows dans la VM, le texte et les images copiés d'un côté se collent de l'autre. C'est désactivé
+d'office : dans « Configuration », VM éteinte, cocher « Copier et coller du texte
+et des images entre cet ordinateur et la VM ».
 
 - **Windows** : une seule fois, dans la VM, ouvrir le CD « Kernos » et lancer « KERNOS ». Il se
   copie dans le dossier personnel, sans droits administrateur (sauf pour le pilote de
@@ -551,7 +652,15 @@ ordinateur et la VM ».
 - Tant que l'option est active, la VM peut lire le texte copié sur le PC, même sans collage, et
   ce qui est copié dans la VM remplace aussitôt le presse-papiers du PC. À réserver aux VM de
   confiance. Les mots de passe que leur gestionnaire marque comme privés ne sont pas proposés.
-- Du texte seulement, pour les fichiers voir le dossier partagé. Avec Windows, jusqu'à 1 Mio : une
+- **Images** : celles qu'on copie dans un logiciel, et les captures d'écran. Jusqu'à 24 Mio avec Linux
+  et 4 Mio avec Windows.
+- **Fichiers**, du PC vers la VM seulement : bouton « Envoyer un fichier » dans la fenêtre de la VM,
+  ou les déposer sur son écran. Pas de dossiers, et 10 Mio au plus avec Windows, à environ 55 Ko par
+  seconde. Pour de gros fichiers, utiliser le [dossier partagé](#dossier-partagé). Dans l'autre sens,
+  voir [Fichiers de la VM vers le PC](#fichiers-de-la-vm-vers-le-pc).
+- Une VM Windows où les outils ont été installés avant cette fonction doit relancer « KERNOS » depuis
+  le CD. Images et fichiers sont vérifiés avec Alpine, pas encore dans une VM Windows.
+- Texte : avec Windows, jusqu'à 1 Mio. Une
   page arrive tout de suite, mais 700 Ko prennent environ 15 secondes. Un texte plus long est ignoré.
 - Avec Linux, jusqu'à 8 Mio. Certaines versions de `spice-vdagent` refusent de leur côté les copies de plus de 1 Mio faites dans la VM.
 - Vérifié avec Alpine et un bureau X11 réduit, dans les deux sens. Pas encore essayé avec un bureau
@@ -559,6 +668,25 @@ ordinateur et la VM ».
 - Vérifié avec Windows Server 2016 et un compte sans droits administrateur, dans les deux sens, accents
   et emojis compris, après un redémarrage aussi. Pas encore essayé avec Windows 10.
 - En ligne de commande : `--clipboard`.
+
+### Clés USB
+
+Le bouton « Clé USB », dans la fenêtre d'une VM en marche, liste les clés et disques USB du PC.
+« Brancher » en prête un à la VM, Linux ou Windows ; « Retirer » le rend au PC. Deux au maximum.
+
+- Windows réserve l'accès direct aux disques aux administrateurs : il demande un accord à chaque
+  branchement. Seule l'ouverture de la clé se fait avec ces droits, pas la VM.
+- La clé quitte le PC tant que la VM l'utilise. Fermer d'abord les fichiers et fenêtres qui s'en
+  servent, sinon Kernos refuse plutôt que de risquer de l'abîmer.
+- Avant « Retirer », l'éjecter dans la VM (`umount` sous Linux) : sinon, ce qui n'est pas encore écrit
+  est perdu, comme sur un vrai PC.
+- Si la VM redémarre ou s'éteint, la clé revient au PC ; il faut alors la rebrancher.
+- Kernos ne propose jamais un disque interne, ni celui d'où Windows a démarré.
+- Les autres appareils (imprimante, webcam, téléphone, manette…) ne peuvent pas être prêtés : il
+  faudrait un pilote Windows signé. Pour eux, passer par le réseau ou un dossier partagé.
+- On ne démarre pas une VM depuis une clé.
+- Vérifié avec Alpine et un fichier à la place de la clé : branchement, copie de 300 Mo, retrait,
+  même sans prévenir. Pas encore essayé avec une vraie clé, ni avec une VM Windows.
 
 ## Windows
 

@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.6.0-2868df?style=flat-square" alt="Version 0.6.0" />
+  <img src="https://img.shields.io/badge/Version-0.8.0-2868df?style=flat-square" alt="Version 0.8.0" />
   <img src="https://img.shields.io/badge/Windows-10%20et%2011-blue?style=flat-square" alt="Windows 10 et 11" />
   <img src="https://img.shields.io/badge/Licence-GPLv3-green?style=flat-square" alt="Licence GPLv3" />
   <img src="https://img.shields.io/badge/Statut-En%20d%C3%A9veloppement-yellow?style=flat-square" alt="En développement" />
@@ -41,14 +41,16 @@ Cela sert par exemple à :
 | | |
 |---|---|
 | **Installer Linux ou Windows** | Windows 11 compris. Depuis une image ISO, le fichier d'installation d'un système. Alpine Linux, lui, s'installe tout seul. |
+| **Essayer Android** | Kernos télécharge et prépare Android 17 (LineageOS) ; la souris remplace le doigt. |
 | **Lancer plusieurs machines** | Chacune dans sa fenêtre, avec de 1 à 16 processeurs. |
-| **Revenir en arrière** | Un *instantané* garde l'état du disque ; vous pouvez y revenir si quelque chose tourne mal. |
+| **Revenir en arrière** | Un *instantané* garde l'état d'une machine, même en marche ; vous pouvez y revenir si quelque chose tourne mal. |
 | **Mettre en pause** | Figez une machine et reprenez-la plus tard au même endroit, même après avoir éteint le PC. |
-| **Travailler confortablement** | Le bureau suit la taille de la fenêtre, le son passe par vos haut-parleurs, et le texte se copie entre le PC et la machine. |
-| **Accélérer la 3D** | La carte graphique de votre PC peut dessiner l'écran d'une machine Linux. |
+| **Travailler confortablement** | Le bureau suit la taille de la fenêtre, le son passe par vos haut-parleurs, et le texte et les images se copient entre le PC et la machine. |
+| **Accélérer la 3D** | La carte graphique de votre PC peut dessiner l'écran d'une machine Linux ou Android. |
 | **Partager un dossier** | Un dossier de votre PC devient accessible dans la machine, sous Linux comme sous Windows. |
+| **Brancher une clé USB** | Prêtez à une machine une clé ou un disque USB de votre PC. |
 | **Relier les machines** | Créez vos propres réseaux, avec ou sans accès à Internet. |
-| **Vous entraîner aux réseaux** | Le *labo réseau* : un plan où poser et relier PC, serveurs, switchs et routeurs, avec de vraies machines virtuelles si vous voulez. |
+| **Vous entraîner aux réseaux** | Le *labo réseau* : un plan où poser et relier PC, serveurs, switchs et routeurs (VLAN, OSPF, IPv6, NAT…), avec de vraies machines virtuelles si vous voulez. |
 | **Surveiller** | Processeur, mémoire, disque et réseau de chaque machine, en direct, et son journal. |
 | **Ajouter des extensions** | Importez des programmes à lancer depuis Kernos, comme *Stagiaire SIO*, un jeu sur les systèmes et les réseaux. |
 
@@ -61,7 +63,7 @@ Cela sert par exemple à :
 **Il vous faut** un PC sous Windows 10 ou 11 (64 bits), de préférence sous Windows 11 avec un
 processeur Intel : c'est la seule configuration testée pour l'instant.
 
-1. Téléchargez `Kernos-0.6.0.msi` depuis la
+1. Téléchargez `Kernos-0.8.0.msi` depuis la
    [dernière version](https://github.com/ayoubhry/kernos/releases/latest), puis ouvrez-le.
 2. Windows peut afficher « **Windows a protégé votre ordinateur** » ou « Éditeur inconnu ». C'est
    normal : Kernos n'a pas encore de signature numérique, qui est payante. Cliquez sur
@@ -82,6 +84,12 @@ conservées.
 2. Kernos le télécharge (environ 70 Mo) et l'installe tout seul.
 3. Connectez-vous avec l'identifiant `root`, sans mot de passe. C'est un Linux léger, qui s'utilise
    au clavier, sans bureau graphique.
+
+**Android**
+
+Cliquez sur **Nouvelle**, puis **Android 17 (LineageOS 24), prêt à l'emploi**. Kernos le télécharge
+(1,2 Go) et le démarre. C'est une version non officielle, sans les applications de Google : n'y mettez
+pas de données personnelles.
 
 **Un autre système, avec son écran**
 
@@ -155,8 +163,8 @@ Dans le dossier `Kernos` de votre dossier personnel. Désinstaller Kernos ne les
 <details>
 <summary><strong>Qu'est-ce qui manque encore ?</strong></summary>
 
-L'accélération 3D sous Windows, les appareils USB, la copie de fichiers et d'images par le presse-papiers, et les
-machines macOS ou Android. Kernos ne fonctionne pour l'instant que sur Windows ; Linux et macOS sont prévus.
+L'accélération 3D sous Windows, les appareils USB autres que les clés et les disques, et les
+machines macOS. Kernos ne fonctionne pour l'instant que sur Windows ; Linux et macOS sont prévus.
 </details>
 
 ## Et ensuite ?
@@ -168,11 +176,14 @@ machines macOS ou Android. Kernos ne fonctionne pour l'instant que sur Windows ;
 - [x] Son, copier-coller de texte, écran adapté à la fenêtre
 - [x] Pause et reprise
 - [x] TPM et Secure Boot, pour Windows 11
-- [x] Accélération 3D, pour Linux
+- [x] Accélération 3D, pour Linux (Vulkan à l'essai)
 - [x] Extensions
+- [x] Instantanés en marche, copie d'images et de fichiers, clés USB
+- [x] Labo réseau : IPv6, EIGRP, adresses des switchs
+- [x] Android, prêt à l'emploi
 - [ ] Signature de l'installateur
-- [ ] Accélération 3D pour Windows, appareils USB
-- [ ] Machines Android et macOS
+- [ ] Accélération 3D pour Windows
+- [ ] Machines macOS, sur un Mac
 - [ ] Kernos sur Linux et macOS
 
 ## Pour les développeurs

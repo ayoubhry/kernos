@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::input::{
-    ABS_X, ABS_Y, EV_ABS, EV_KEY, EV_REL, EV_SYN, Event, EventQueue, Kind, PointerButton,
-    REL_HWHEEL, REL_WHEEL,
+    ABS_X, ABS_Y, EV_ABS, EV_KEY, EV_REL, EV_SYN, Event, EventQueue, PointerButton, REL_HWHEEL,
+    REL_WHEEL,
 };
 use crate::state::{self, Archive, Stored};
 
@@ -43,6 +43,12 @@ const DESCRIPTOR_HID: u8 = 0x21;
 const DESCRIPTOR_REPORT: u8 = 0x22;
 
 const FIRST_MODIFIER: u8 = 0xE0;
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Keyboard,
+    Pointer,
+}
 
 pub struct Hid {
     kind: Kind,

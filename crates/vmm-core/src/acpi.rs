@@ -23,6 +23,8 @@ pub struct Hardware {
     pub cpus: u32,
     pub has_com2: bool,
     pub has_tpm: bool,
+    /// Début et fin d'une deuxième fenêtre pour les BAR PCI.
+    pub high_window: Option<(u64, u64)>,
 }
 
 /// Construit les tables à charger d'un bloc à [`RSDP_ADDR`].
@@ -158,6 +160,7 @@ fn tpm2_body() -> Vec<u8> {
 ///         WordBusNumber (..., 0, 0, ...)
 ///         IO (Decode16, 0xCF8, 0xCF8, 1, 8)
 ///         DWordMemory (..., 0xC0000000, 0xF7FFFFFF, ...)
+///         QWordMemory (..., Prefetchable, ...)            // facultatif
 ///     })
 ///     Name (_PRT, Package () { Package () { 0x0001FFFF, 0, 0, 16 }, ... })
 /// }
@@ -198,6 +201,13 @@ fn dsdt_body(hardware: Hardware) -> Vec<u8> {
     let mut memory = vec![0x87, 23, 0, 0, 0x0C, 1];
     for value in [0, start, end - 1, 0, end - start] {
         memory.extend(value.to_le_bytes());
+    }
+    if let Some((start, end)) = hardware.high_window {
+        // Comme la première, mais en 64 bits et « prefetchable ».
+        memory.extend([0x8A, 43, 0, 0, 0x0C, 0b111]);
+        for value in [0, start, end - 1, 0, end - start] {
+            memory.extend(value.to_le_bytes());
+        }
     }
     // INTA de chaque emplacement ; le premier est celui du pont.
     let mut routes = vec![31];
@@ -349,6 +359,7 @@ mod tests {
             cpus: 3,
             has_com2: true,
             has_tpm: true,
+            high_window: Some((8 << 32, 16 << 32)),
         });
         assert_eq!(sum(&blob[..20]), 0);
         assert_eq!(sum(&blob[..36]), 0);

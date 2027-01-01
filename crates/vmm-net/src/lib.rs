@@ -13,7 +13,7 @@
 //!
 //! Rien ne peut entrer depuis l'extérieur, sauf par les ports redirigés, et
 //! l'invité n'atteint pas les services que l'hôte réserve à 127.0.0.1. La passerelle
-//! peut rendre un service à l'invité, voir [`UserNetwork::serve`].
+//! peut rendre des services à l'invité, voir [`UserNetwork::serve`].
 
 mod cable;
 mod dhcp;
@@ -138,7 +138,7 @@ impl UserNetwork {
     /// Sans effet une fois le réseau démarré.
     pub fn serve(&mut self, port: u16, service: Service) {
         if let Some(parts) = self.idle.get_mut().unwrap() {
-            parts.host.service = Some((port, service));
+            parts.host.services.push((port, service));
         }
     }
 

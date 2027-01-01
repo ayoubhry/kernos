@@ -14,6 +14,8 @@ pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;
 pub const EV_ABS: u16 = 3;
+pub const REL_X: u16 = 0;
+pub const REL_Y: u16 = 1;
 pub const REL_HWHEEL: u16 = 6;
 pub const REL_WHEEL: u16 = 8;
 pub const ABS_X: u16 = 0;
@@ -33,12 +35,6 @@ pub struct Event {
     pub value: i32,
 }
 stored!(Event { kind, code, value });
-
-#[derive(Clone, Copy)]
-pub enum Kind {
-    Keyboard,
-    Pointer,
-}
 
 #[derive(Default)]
 pub struct EventQueue {

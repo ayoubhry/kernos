@@ -52,6 +52,10 @@ impl Vm for SoftwareVm {
         unimplemented!("aucun écran ici")
     }
 
+    fn card_window(&self) -> Arc<dyn CardWindow> {
+        unimplemented!("aucun écran ici")
+    }
+
     fn create_vcpu(&self, index: u32) -> Result<Box<dyn Vcpu>> {
         Ok(Box::new(SoftwareCpu {
             sleep: (index > 0).then(Arc::default),

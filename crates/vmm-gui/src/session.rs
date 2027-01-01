@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{Context, ViewportId};
-use vmm_cli::remote::{Event, Input};
+use vmm_cli::remote::{self, Event, Input, Transfer};
+use vmm_cli::usb::{self, HostDisk};
 use vmm_core::screen::{self, Area, Image, Revision};
 
 use crate::journal::Journal;
@@ -84,6 +86,136 @@ impl Keys {
     }
 }
 
+/// Ce qu'il y a à dire d'une opération : le texte, et jusqu'à quand si elle est finie.
+#[derive(Clone, Default)]
+struct News(Arc<Mutex<Option<Message>>>);
+
+type Message = (String, Option<Instant>);
+
+impl News {
+    /// Temps laissé pour lire le résultat.
+    const SHOWN: Duration = Duration::from_secs(12);
+
+    fn set(&self, text: impl Into<String>, is_over: bool) {
+        let end = is_over.then(|| Instant::now() + Self::SHOWN);
+        *self.0.lock().unwrap() = Some((text.into(), end));
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    /// Le texte, et pour combien de temps si l'opération est finie.
+    fn get(&self) -> Option<(String, Option<Duration>)> {
+        let mut news = self.0.lock().unwrap();
+        let (text, end) = news.clone()?;
+        let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+        if left == Some(Duration::ZERO) {
+            *news = None;
+        }
+        Some((text, left))
+    }
+}
+
+/// Clés USB du PC prêtées à une VM.
+#[derive(Clone)]
+pub struct Usb {
+    input: SharedInput,
+    /// Processus de la VM, à qui Windows donne accès à la clé.
+    process: u32,
+    plugged: Arc<Mutex<Vec<u32>>>,
+    news: News,
+    repaint: Repaint,
+}
+
+impl Usb {
+    /// Demande l'accord de Windows, puis branche la clé. Un thread attend la réponse.
+    pub fn plug(&self, disk: &HostDisk) {
+        let (this, number) = (self.clone(), disk.number);
+        self.news
+            .set("Clé USB : Windows demande votre accord…", false);
+        thread::spawn(move || {
+            match usb::lend(number, this.process) {
+                Ok(Some(text)) => write(&this.input, remote::plug_usb(&text)),
+                Ok(None) => this.news.clear(),
+                Err(reason) => this.news.set(format!("Clé USB : {reason}."), true),
+            }
+            this.repaint.request();
+        });
+    }
+
+    pub fn unplug(&self, disk: &HostDisk) {
+        write(&self.input, [Input::UnplugUsb(disk.number)]);
+    }
+
+    pub fn has(&self, disk: &HostDisk) -> bool {
+        self.plugged.lock().unwrap().contains(&disk.number)
+    }
+
+    pub fn is_used(&self) -> bool {
+        !self.plugged.lock().unwrap().is_empty()
+    }
+
+    pub fn news(&self) -> Option<(String, Option<Duration>)> {
+        self.news.get()
+    }
+
+    /// `last_message` explique un échec.
+    fn update(&self, event: Event, last_message: &str) {
+        let mut plugged = self.plugged.lock().unwrap();
+        match event {
+            Event::UsbPlugged(number) => {
+                plugged.push(number);
+                self.news.set("La clé USB est branchée à la VM.", true);
+            }
+            Event::UsbReleased(number) => {
+                plugged.retain(|known| *known != number);
+                self.news.set("La clé USB est rendue à ce PC.", true);
+            }
+            _ => self.news.set(format!("Clé USB : {last_message}."), true),
+        }
+    }
+}
+
+/// Envoi de fichiers de cet ordinateur dans une VM.
+#[derive(Clone)]
+pub struct Uploads {
+    input: SharedInput,
+    news: News,
+}
+
+impl Uploads {
+    pub fn send(&self, files: &[PathBuf]) {
+        let inputs = files.iter().flat_map(|file| remote::send_file(file));
+        write(&self.input, inputs);
+    }
+
+    pub fn news(&self) -> Option<(String, Option<Duration>)> {
+        self.news.get()
+    }
+
+    /// `last_message` explique un échec.
+    fn update(&self, transfer: Transfer, last_message: &str) {
+        let text = match transfer {
+            Transfer::Sending(percent) => format!("Envoi dans la VM : {percent} %"),
+            Transfer::Received => "Envoi terminé : voyez les téléchargements de la VM.".into(),
+            Transfer::Failed => last_message.into(),
+        };
+        let is_over = !matches!(transfer, Transfer::Sending(_));
+        self.news.set(text, is_over);
+    }
+}
+
+/// Fichiers que la VM dépose sur cet ordinateur.
+#[derive(Clone, Default)]
+pub struct Arrivals(News);
+
+impl Arrivals {
+    pub fn news(&self) -> Option<(String, Option<Duration>)> {
+        self.0.get()
+    }
+}
+
 pub enum Exit {
     PoweredOff,
     Reboot,
@@ -95,6 +227,9 @@ pub enum Exit {
 pub struct Session {
     process: Child,
     input: SharedInput,
+    pub uploads: Uploads,
+    pub arrivals: Arrivals,
+    pub usb: Usb,
     pub terminal: SharedTerminal,
     /// Écran de la VM, si elle en a un.
     pub screen: Option<Arc<Screen>>,
@@ -117,6 +252,7 @@ impl Session {
         journal: Journal,
         repaint: Repaint,
     ) -> io::Result<Self> {
+        let touch = options.iter().any(|option| option == "--touch");
         let mut command = Command::new(std::env::current_exe()?);
         command
             .args(["boot", "--supervised"])
@@ -130,7 +266,19 @@ impl Session {
         let mut stdout = process.stdout.take().expect("sortie redirigée");
         let stderr = process.stderr.take().expect("sortie redirigée");
         let input = Arc::new(Mutex::new(process.stdin.take()));
-        let screen = has_screen.then(|| Arc::new(Screen::new(input.clone())));
+        let uploads = Uploads {
+            input: input.clone(),
+            news: News::default(),
+        };
+        let arrivals = Arrivals::default();
+        let usb = Usb {
+            input: input.clone(),
+            process: process.id(),
+            plugged: Arc::default(),
+            news: News::default(),
+            repaint: repaint.clone(),
+        };
+        let screen = has_screen.then(|| Arc::new(Screen::new(input.clone(), touch)));
         let memory = ProcessMemory::of(&process)?;
         let terminal = SharedTerminal::default();
         let output = {
@@ -151,6 +299,8 @@ impl Session {
         let history = recorder.history.clone();
         let errors = {
             let (screen, refused) = (screen.clone(), refused.clone());
+            let (uploads, usb) = (uploads.clone(), usb.clone());
+            let arrivals = arrivals.clone();
             thread::spawn(move || {
                 let mut memory = Some(memory);
                 let mut text = String::new();
@@ -162,6 +312,27 @@ impl Session {
                         }
                         (Some(Event::PauseRefused), _) => {
                             refused.store(true, Ordering::Release);
+                            repaint.request();
+                        }
+                        (Some(Event::Transfer(transfer)), _) => {
+                            uploads.update(transfer, text.lines().last().unwrap_or_default());
+                            repaint.request();
+                        }
+                        (Some(Event::FileReceived), _) => {
+                            arrivals
+                                .0
+                                .set(text.lines().last().unwrap_or_default(), true);
+                            repaint.request();
+                        }
+                        (
+                            Some(
+                                event @ (Event::UsbPlugged(_)
+                                | Event::UsbReleased(_)
+                                | Event::UsbFailed),
+                            ),
+                            _,
+                        ) => {
+                            usb.update(event, text.lines().last().unwrap_or_default());
                             repaint.request();
                         }
                         (Some(event), Some(screen)) => {
@@ -182,6 +353,9 @@ impl Session {
         Ok(Self {
             process,
             input,
+            uploads,
+            arrivals,
+            usb,
             terminal,
             screen,
             output: Some(output),
@@ -297,7 +471,8 @@ fn follow(
             screen.set_ready(ready);
             repaint.request();
         }
-        Event::Usage { .. } | Event::PauseRefused => {}
+        // Traités avant, même sans écran.
+        _ => {}
     }
 }
 

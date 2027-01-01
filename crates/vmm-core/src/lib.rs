@@ -32,5 +32,5 @@ pub use vmm_tpm::Tpm;
 pub use vmm_devices::screen;
 pub use vmm_devices::{
     Acceleration, AudioFormat, AudioOutput, BusDevice, DiskImage, Keyboard, LinkWriter, Pointer,
-    PointerButton, PortEvent, PortWriter, SataDrive, ScreenSize, SharedFolder,
+    PointerButton, PortEvent, PortWriter, SataDrive, ScreenSize, SharedFolder, UsbDisk, UsbPorts,
 };

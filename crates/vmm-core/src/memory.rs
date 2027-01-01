@@ -1,5 +1,7 @@
 //! Disposition de la RAM invité.
 
+use std::ops::Range;
+
 use vm_memory::{
     Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
 };
@@ -33,6 +35,15 @@ fn ram_layout(memory_mib: u64) -> Option<Vec<(GuestAddress, usize)>> {
 pub fn allocate(memory_mib: u64) -> Result<GuestMemoryMmap, Error> {
     let layout = ram_layout(memory_mib).ok_or(Error::InvalidMemorySize(memory_mib))?;
     GuestMemoryMmap::from_ranges(&layout).map_err(|e| Error::Allocation(e.to_string()))
+}
+
+const HIGH_WINDOW_LEN: u64 = 32 << 30;
+
+/// Deuxième fenêtre pour les BAR PCI, après toute la RAM. C'est celle que choisit le
+/// firmware UEFI, qui laisse son contenu aller dans le cache des processeurs.
+pub fn high_window(memory: &GuestMemoryMmap) -> Range<u64> {
+    let start = (memory.last_addr().raw_value() + 1).max(MMIO_HOLE_END);
+    start..start + HIGH_WINDOW_LEN
 }
 
 /// Fin de la RAM située sous le trou MMIO.

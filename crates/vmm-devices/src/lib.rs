@@ -44,7 +44,7 @@ pub use sound::{AudioFormat, AudioOutput, Sound};
 use state::Archive;
 pub use tpm::TpmChip;
 pub use traffic::{Metered, Traffic};
-pub use usb::Usb;
+pub use usb::{Usb, UsbDisk, UsbPorts};
 #[cfg(windows)]
 pub use virtio::Gpu3d;
 pub use virtio::{

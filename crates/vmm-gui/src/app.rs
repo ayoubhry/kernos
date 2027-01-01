@@ -11,7 +11,7 @@ use eframe::egui::{
 use vmm_hypervisor::platform_hypervisor;
 
 use crate::addons::{Addons, Package};
-use crate::dialogs::{self, Creation, Dialog};
+use crate::dialogs::{self, Creation, Dialog, Source};
 use crate::icons::{self, Icon};
 use crate::lab::LabPage;
 use crate::library::{
@@ -391,11 +391,12 @@ impl App {
     /// Adapte le nom proposé au système choisi.
     fn suggest_name(&mut self) {
         if let Some(Dialog::New(form)) = &mut self.dialog {
-            let base = match &form.machine.iso {
-                Some(_) if form.from_iso && form.machine.windows => "Windows".into(),
-                Some(iso) if form.from_iso => name_from_iso(iso),
-                None if form.from_iso => "Nouvelle VM".into(),
-                _ => "Alpine".into(),
+            let base = match (form.source, &form.machine.iso) {
+                (Source::Alpine, _) => "Alpine".into(),
+                (Source::Android, _) => "Android".into(),
+                (Source::Iso, Some(_)) if form.machine.windows => "Windows".into(),
+                (Source::Iso, Some(iso)) => name_from_iso(iso),
+                (Source::Iso, None) => "Nouvelle VM".into(),
             };
             form.suggest_name(self.library.free_name(&base));
         }
@@ -545,6 +546,12 @@ impl App {
         let right = &mut ui.new_child(half(split + 12.0..=bar.right()));
         let status = machine.map(Machine::status);
         match status {
+            Some(Status::Downloading) => {
+                let cancel = "Interrompre";
+                if tool_button(right, Icon::Stop, colors.danger, cancel, true).clicked() {
+                    action = Some(Action::Stop(index));
+                }
+            }
             Some(Status::Running | Status::Installing(_)) => {
                 let stop = "Forcer l'arrêt…";
                 if tool_button(right, Icon::Stop, colors.danger, stop, true).clicked() {
@@ -578,7 +585,9 @@ impl App {
                 }
             }
             _ => {
+                let is_android = machine.is_some_and(|machine| machine.config.is_android());
                 let text = match status {
+                    Some(Status::Incomplete) if is_android => "Reprendre le téléchargement",
                     Some(Status::Incomplete) => "Relancer l'installation",
                     Some(Status::Paused) => "Reprendre",
                     Some(Status::Pausing) => "Mise en pause…",
@@ -607,7 +616,7 @@ impl App {
         let name = self.library.free_name("Alpine");
         Creation {
             suggested_name: name.clone(),
-            from_iso: false,
+            source: Source::Alpine,
             machine: NewMachine {
                 name,
                 memory_mib: 512,
@@ -616,6 +625,7 @@ impl App {
                 network: Some(Link::Nat),
                 iso: None,
                 windows: false,
+                android: false,
             },
         }
     }
@@ -892,8 +902,10 @@ fn welcome(ui: &mut Ui) {
     ui.vertical_centered(|ui| {
         ui.heading("Aucune VM pour l'instant");
         ui.label(
-            RichText::new("Créez-en une avec « Nouvelle » : Alpine Linux, ou une image ISO.")
-                .color(palette(ui.ctx()).muted),
+            RichText::new(
+                "Créez-en une avec « Nouvelle » : Alpine Linux, Android ou une image ISO.",
+            )
+            .color(palette(ui.ctx()).muted),
         );
     });
 }

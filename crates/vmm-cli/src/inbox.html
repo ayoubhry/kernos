@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Kernos : envoyer vers le PC</title>
+<style>
+  :root { color-scheme: light dark; --line: #b9c6dd; --blue: #0b63f6; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 20px; }
+  h1 { font-size: 24px; margin: 0 0 20px; }
+  label { display: block; border: 2px dashed var(--line); border-radius: 12px; padding: 56px 20px; text-align: center; cursor: pointer; }
+  label.over, label:focus-within { border-color: var(--blue); }
+  input { position: absolute; opacity: 0; }
+  ul { list-style: none; padding: 0; }
+  li { display: flex; gap: 16px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  li span:first-child { flex: 1; overflow-wrap: anywhere; }
+  p { opacity: .7; font-size: 14px; }
+</style>
+<h1>Envoyer des fichiers vers le PC</h1>
+<label>Déposez vos fichiers ici, ou cliquez pour les choisir<input type="file" multiple></label>
+<ul></ul>
+<p>Ils arrivent sur le PC, dans Téléchargements, dossier Kernos. Un dossier s'envoie
+une fois compressé, en .zip par exemple.<br>
+Sans navigateur : <code>curl -T fichier http://10.0.2.2/</code></p>
+<script>
+  const zone = document.querySelector('label'), input = document.querySelector('input');
+  const list = document.querySelector('ul');
+  let last = Promise.resolve();
+
+  function send(file, state) {
+    return new Promise(done => {
+      const request = new XMLHttpRequest();
+      request.open('PUT', '/' + encodeURIComponent(file.name));
+      request.upload.onprogress = e => {
+        if (e.total) state.textContent = Math.floor(e.loaded * 100 / e.total) + ' %';
+      };
+      request.onload = () => { state.textContent = request.responseText.trim(); done(); };
+      // Un dossier ne se lit pas comme un fichier.
+      request.onerror = () => { state.textContent = "Envoi impossible"; done(); };
+      request.send(file);
+    });
+  }
+
+  function add(files) {
+    for (const file of files) {
+      const line = document.createElement('li');
+      const name = document.createElement('span'), state = document.createElement('span');
+      name.textContent = file.name;
+      state.textContent = 'En attente';
+      line.append(name, state);
+      list.append(line);
+      // L'un après l'autre.
+      last = last.then(() => send(file, state));
+    }
+  }
+
+  input.onchange = () => { add(input.files); input.value = ''; };
+  window.ondragover = e => { e.preventDefault(); zone.classList.add('over'); };
+  window.ondragleave = () => zone.classList.remove('over');
+  window.ondrop = e => { e.preventDefault(); zone.classList.remove('over'); add(e.dataTransfer.files); };
+</script>
+</html>

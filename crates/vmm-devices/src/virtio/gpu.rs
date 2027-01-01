@@ -187,6 +187,8 @@ pub struct Acceleration {
     /// Sur un PC à deux cartes, prend celle de NVIDIA plutôt que celle du
     /// processeur.
     pub nvidia: bool,
+    /// Offre aussi Vulkan à l'invité.
+    pub vulkan: bool,
 }
 
 /// Permet à l'hôte de changer la taille de l'écran.

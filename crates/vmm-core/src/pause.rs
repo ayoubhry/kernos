@@ -16,7 +16,7 @@ use crate::machine::Error;
 
 const MAGIC: [u8; 8] = *b"KERNOS\x1AP";
 /// À augmenter dès que l'état d'un appareil change de forme.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 
 const PAGE: usize = 4096;
 const CHUNK: usize = 1 << 20;

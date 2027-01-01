@@ -17,7 +17,7 @@ use self::api::{Api, check};
 use self::emulator::Emulator;
 use self::state::{freeze_time, restore, save};
 use crate::{
-    ClockFrequencies, CpuidResult, Error, ExitHandler, GuestRam, Hypervisor, Interrupt,
+    CardWindow, ClockFrequencies, CpuidResult, Error, ExitHandler, GuestRam, Hypervisor, Interrupt,
     InterruptController, MovableRam, Regs, Result, Segment, SpecialRegs, Table, Vcpu, VcpuExit,
     VcpuHandle, Vm, VmConfig,
 };
@@ -189,6 +189,96 @@ impl MovableRam for WhpMovableRam {
     }
 }
 
+/// Voir [`Vm::card_window`].
+struct WhpCardWindow {
+    partition: Arc<Partition>,
+    state: Mutex<WindowState>,
+}
+
+#[derive(Default)]
+struct WindowState {
+    base: Option<u64>,
+    parts: Vec<Part>,
+}
+
+struct Part {
+    offset: u64,
+    host_addr: *mut u8,
+    len: u64,
+    /// Adresse chez l'invité, si elle y est associée.
+    placed: Option<u64>,
+}
+
+// SAFETY: `host_addr` n'est jamais lu ici, seulement transmis à l'hyperviseur.
+unsafe impl Send for Part {}
+
+impl Part {
+    fn place(&mut self, partition: &Partition, guest_addr: Option<u64>) -> Result<()> {
+        if self.placed == guest_addr {
+            return Ok(());
+        }
+        let Partition { api, handle, .. } = partition;
+        if let Some(old) = self.placed {
+            // SAFETY: cette plage a été associée par un appel précédent.
+            check("WHvUnmapGpaRange", unsafe {
+                (api.unmap_gpa_range)(*handle, old, self.len)
+            })?;
+            self.placed = None;
+        }
+        if let Some(new) = guest_addr {
+            let flags = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite;
+            // SAFETY: validité garantie par l'appelant de `show`.
+            check("WHvMapGpaRange", unsafe {
+                (api.map_gpa_range)(*handle, self.host_addr.cast(), new, self.len, flags)
+            })?;
+            self.placed = guest_addr;
+        }
+        Ok(())
+    }
+}
+
+impl MovableRam for WhpCardWindow {
+    fn place(&self, guest_addr: Option<u64>) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let WindowState { base, parts } = &mut *state;
+        if *base == guest_addr {
+            return Ok(());
+        }
+        *base = guest_addr;
+        let mut result = Ok(());
+        for part in parts {
+            let addr = guest_addr.map(|base| base + part.offset);
+            result = result.and(part.place(&self.partition, addr));
+        }
+        result
+    }
+}
+
+impl CardWindow for WhpCardWindow {
+    unsafe fn show(&self, offset: u64, host_addr: *mut u8, len: u64) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let mut part = Part {
+            offset,
+            host_addr,
+            len,
+            placed: None,
+        };
+        part.place(&self.partition, state.base.map(|base| base + offset))?;
+        state.parts.push(part);
+        Ok(())
+    }
+
+    fn hide(&self, offset: u64) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let found = state.parts.iter().position(|part| part.offset == offset);
+        if let Some(index) = found {
+            state.parts[index].place(&self.partition, None)?;
+            state.parts.swap_remove(index);
+        }
+        Ok(())
+    }
+}
+
 struct WhpVm(Arc<Partition>);
 
 impl Vm for WhpVm {
@@ -222,6 +312,13 @@ impl Vm for WhpVm {
             partition: self.0.clone(),
             ram,
             placed: Mutex::new(None),
+        })
+    }
+
+    fn card_window(&self) -> Arc<dyn CardWindow> {
+        Arc::new(WhpCardWindow {
+            partition: self.0.clone(),
+            state: Mutex::default(),
         })
     }
 

@@ -4,9 +4,9 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use windows_sys::Win32::Foundation::HMODULE;
@@ -22,7 +22,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
 
 use super::super::Shared;
-use super::{Acceleration, CreateArgs, FLAG_TOP_FIRST, IoVec, PIXEL, Rect, VirglBox};
+use super::{Acceleration, Blob, CreateArgs, FLAG_TOP_FIRST, IoVec, PIXEL, Rect, VirglBox};
 
 /// Messages de la bibliothèque recopiés dans le journal ; l'invité peut en
 /// provoquer autant qu'il veut.
@@ -49,8 +49,31 @@ struct Callbacks {
     destroy_context: extern "C" fn(*mut c_void, *mut c_void),
     make_current: extern "C" fn(*mut c_void, c_int, *mut c_void) -> c_int,
     /// Fonctions facultatives des versions suivantes.
-    unused: [*const c_void; 4],
+    get_drm_fd: *const c_void,
+    write_context_fence: extern "C" fn(*mut c_void, u32, u32, u64),
+    get_server_fd: *const c_void,
+    get_egl_display: *const c_void,
 }
+
+/// `struct virgl_renderer_resource_create_blob_args`.
+#[repr(C)]
+struct BlobArgs {
+    id: u32,
+    context: u32,
+    memory: u32,
+    flags: u32,
+    blob: u64,
+    size: u64,
+    parts: *const IoVec,
+    count: u32,
+}
+
+// Options de `virgl_renderer_init` : Vulkan, dont les barrières sont annoncées par
+// un autre thread. La bibliothèque appelle « serveur » les threads qu'il lui faut.
+const THREAD_SYNC: c_int = 1 << 1;
+const USE_VENUS: c_int = 1 << 6;
+const ASYNC_FENCES: c_int = 1 << 8;
+const USE_SERVER: c_int = 1 << 9;
 
 type CreateContext = unsafe extern "system" fn(HDC, HGLRC, *const i32) -> HGLRC;
 
@@ -58,10 +81,14 @@ type CreateContext = unsafe extern "system" fn(HDC, HGLRC, *const i32) -> HGLRC;
 struct Winsys {
     device: HDC,
     create: CreateContext,
+    /// Barrières de Vulkan franchies, pas encore relevées.
+    finished: Mutex<Vec<u64>>,
+    /// Retiré à l'arrêt : il mène à la VM, que cet état jamais libéré garderait en vie.
+    progress: Mutex<Option<Arc<Shared>>>,
 }
 
 impl Winsys {
-    fn open(nvidia: bool) -> io::Result<Self> {
+    fn open(nvidia: bool, progress: Arc<Shared>) -> io::Result<Self> {
         // SAFETY: fenêtre d'une classe du système, propre à ce thread ; le format
         // décrit est complet et le contexte provisoire est détruit.
         unsafe {
@@ -108,6 +135,8 @@ impl Winsys {
             Ok(Self {
                 device,
                 create: create.ok_or_else(missing)?,
+                finished: Mutex::default(),
+                progress: Mutex::new(Some(progress)),
             })
         }
     }
@@ -155,6 +184,19 @@ unsafe fn winsys<'a>(cookie: *mut c_void) -> &'a Winsys {
 /// Les barrières de l'invité passent par [`Fences`] : celles de la bibliothèque
 /// demandent, sous Windows, de l'interroger sans arrêt.
 extern "C" fn write_fence(_: *mut c_void, _: u32) {}
+
+/// Une barrière de Vulkan est franchie ; appelé par un thread de la bibliothèque.
+extern "C" fn write_context_fence(cookie: *mut c_void, _: u32, _: u32, id: u64) {
+    // SAFETY: la bibliothèque rend l'état qui lui a été donné, jamais libéré.
+    let winsys = unsafe { winsys(cookie) };
+    if let Ok(mut finished) = winsys.finished.lock() {
+        finished.push(id);
+    }
+    let progress = winsys.progress.lock().ok().and_then(|p| p.clone());
+    if let Some(notifier) = progress.as_ref().and_then(|p| p.notifier.get()) {
+        notifier.progress();
+    }
+}
 
 extern "C" fn create_context(
     cookie: *mut c_void,
@@ -250,7 +292,7 @@ pub struct Virgl {
     resource_create: unsafe extern "C" fn(*const CreateArgs, *mut IoVec, u32) -> c_int,
     resource_unref: unsafe extern "C" fn(u32),
     resource_info: unsafe extern "C" fn(c_int, *mut ResourceInfo) -> c_int,
-    context_create: unsafe extern "C" fn(u32, u32, *const c_char) -> c_int,
+    context_create: unsafe extern "C" fn(u32, u32, u32, *const c_char) -> c_int,
     context_destroy: unsafe extern "C" fn(u32),
     submit: unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int,
     read: ReadIov,
@@ -259,7 +301,14 @@ pub struct Virgl {
     detach: unsafe extern "C" fn(c_int, *mut *mut IoVec, *mut c_int),
     link: unsafe extern "C" fn(c_int, c_int),
     unlink: unsafe extern "C" fn(c_int, c_int),
-    create_fence: unsafe extern "C" fn(c_int, u32) -> c_int,
+    /// Absente avec Vulkan : un thread de la bibliothèque attendrait ces barrières en
+    /// même temps que [`Fences`], ce que le pilote d'Intel ne supporte pas.
+    create_fence: Option<unsafe extern "C" fn(c_int, u32) -> c_int>,
+    context_fence: unsafe extern "C" fn(u32, u32, u32, u64) -> c_int,
+    create_blob: unsafe extern "C" fn(*const BlobArgs) -> c_int,
+    map: unsafe extern "C" fn(u32, *mut *mut c_void, *mut u64) -> c_int,
+    unmap: unsafe extern "C" fn(u32) -> c_int,
+    map_info: unsafe extern "C" fn(u32, *mut u32) -> c_int,
     poll: unsafe extern "C" fn(),
     reset: unsafe extern "C" fn(),
     use_main_context: unsafe extern "C" fn(),
@@ -269,16 +318,24 @@ pub struct Virgl {
 impl Virgl {
     pub fn load(options: &Acceleration, progress: Arc<Shared>) -> io::Result<Self> {
         let folder = std::path::absolute(&options.libraries)?;
-        let library = Library::open(&folder.join("libvirglrenderer-1.dll"))?;
-        // La bibliothèque garde ces deux adresses jusqu'à la fin du programme.
-        let winsys: &Winsys = Box::leak(Box::new(Winsys::open(options.nvidia)?));
+        // Vulkan demande une version modifiée de la bibliothèque.
+        let name = if options.vulkan {
+            "libvirglrenderer-vulkan.dll"
+        } else {
+            "libvirglrenderer-1.dll"
+        };
+        let library = Library::open(&folder.join(name))?;
+        let winsys: &Winsys = Box::leak(Box::new(Winsys::open(options.nvidia, progress.clone())?));
         let callbacks = Box::leak(Box::new(Callbacks {
-            version: 1,
+            version: 3,
             write_fence,
             create_context,
             destroy_context,
             make_current,
-            unused: [null(); 4],
+            get_drm_fd: null(),
+            write_context_fence,
+            get_server_fd: null(),
+            get_egl_display: null(),
         }));
         // SAFETY: signatures de `virglrenderer.h` 1.3 ; l'état et les fonctions de
         // rappel ne sont jamais libérés.
@@ -299,7 +356,7 @@ impl Virgl {
                 resource_create: library.get(c"virgl_renderer_resource_create")?,
                 resource_unref: library.get(c"virgl_renderer_resource_unref")?,
                 resource_info: library.get(c"virgl_renderer_resource_get_info")?,
-                context_create: library.get(c"virgl_renderer_context_create")?,
+                context_create: library.get(c"virgl_renderer_context_create_with_flags")?,
                 context_destroy: library.get(c"virgl_renderer_context_destroy")?,
                 submit: library.get(c"virgl_renderer_submit_cmd")?,
                 read: library.get(c"virgl_renderer_transfer_read_iov")?,
@@ -308,13 +365,27 @@ impl Virgl {
                 detach: library.get(c"virgl_renderer_resource_detach_iov")?,
                 link: library.get(c"virgl_renderer_ctx_attach_resource")?,
                 unlink: library.get(c"virgl_renderer_ctx_detach_resource")?,
-                create_fence: library.get(c"virgl_renderer_create_fence")?,
+                create_fence: if options.vulkan {
+                    None
+                } else {
+                    Some(library.get(c"virgl_renderer_create_fence")?)
+                },
+                context_fence: library.get(c"virgl_renderer_context_create_fence")?,
+                create_blob: library.get(c"virgl_renderer_resource_create_blob")?,
+                map: library.get(c"virgl_renderer_resource_map")?,
+                unmap: library.get(c"virgl_renderer_resource_unmap")?,
+                map_info: library.get(c"virgl_renderer_resource_get_map_info")?,
                 poll: library.get(c"virgl_renderer_poll")?,
                 reset: library.get(c"virgl_renderer_reset")?,
                 use_main_context: library.get(c"virgl_renderer_force_ctx_0")?,
                 fences: None,
             };
-            let result = init(this.cookie(), 0, callbacks);
+            let flags = if options.vulkan {
+                THREAD_SYNC | USE_VENUS | ASYNC_FENCES | USE_SERVER
+            } else {
+                0
+            };
+            let result = init(this.cookie(), flags, callbacks);
             if result != 0 {
                 let text = format!("virglrenderer refuse la carte graphique ({result})");
                 return Err(io::Error::other(text));
@@ -330,14 +401,10 @@ impl Virgl {
                 text(0x1F01),
                 text(0x1F02)
             );
-            this.fences = Some(Fences::new(winsys, progress)?);
+            this.fences = Some(Fences::new(winsys, progress, 0)?);
             (this.use_main_context)();
             Ok(this)
         }
-    }
-
-    fn fences(&self) -> &Fences {
-        self.fences.as_ref().expect("créées par `load`")
     }
 
     fn cookie(&self) -> *mut c_void {
@@ -348,17 +415,75 @@ impl Virgl {
     pub fn last_fence(&self) -> u64 {
         // SAFETY: aucun pointeur. Donne à l'invité les mesures que la carte a finies.
         unsafe { (self.poll)() };
-        self.fences().reached.load(Ordering::Acquire)
+        // Sans elles, la carte est réputée avoir toujours fini.
+        let fences = self.fences.as_ref();
+        fences.map_or(u64::MAX, |fences| fences.reached.load(Ordering::Acquire))
     }
 
     /// Demande à la carte de signaler qu'elle a tout exécuté jusqu'ici, par
     /// [`super::super::Notifier::progress`]. Renvoie faux si elle refuse.
     pub fn fence(&self, id: u64) -> bool {
         // La bibliothèque ne rend les mesures finies (durées, pixels dessinés) que si
-        // une de ses propres barrières vient d'être franchie.
-        // SAFETY: aucun pointeur ; son numéro ne sert pas.
-        unsafe { (self.create_fence)(0, 0) };
-        self.fences().issue(id)
+        // une de ses propres barrières vient d'être franchie. Avec Vulkan, elle les rend
+        // toujours.
+        if let Some(create_fence) = self.create_fence {
+            // SAFETY: aucun pointeur ; son numéro ne sert pas.
+            unsafe { create_fence(0, 0) };
+        }
+        self.fences.as_ref().is_some_and(|fences| fences.issue(id))
+    }
+
+    /// Comme [`Self::fence`], pour une file d'un contexte Vulkan. Le numéro finit
+    /// dans [`Self::take_finished`], sauf si le contexte est détruit avant.
+    pub fn context_fence(&self, context: u32, ring: u32, id: u64) -> bool {
+        // SAFETY: aucun pointeur ; un numéro inconnu est refusé.
+        unsafe { (self.context_fence)(context, 0, ring, id) == 0 }
+    }
+
+    /// Barrières de Vulkan franchies depuis le dernier appel.
+    pub fn take_finished(&self) -> Vec<u64> {
+        std::mem::take(&mut self.winsys.finished.lock().unwrap())
+    }
+
+    /// Crée une ressource qui est un simple morceau de mémoire, dans la carte ou chez
+    /// l'invité. `backing` doit rester en place jusqu'à [`Self::detach`].
+    pub fn create_blob(&self, context: u32, blob: &Blob, backing: &[IoVec]) -> c_int {
+        let args = BlobArgs {
+            id: blob.id,
+            context,
+            memory: blob.memory,
+            flags: blob.flags,
+            blob: blob.blob,
+            size: blob.size,
+            parts: if backing.is_empty() {
+                null()
+            } else {
+                backing.as_ptr()
+            },
+            count: backing.len() as u32,
+        };
+        // SAFETY: structure complète ; les morceaux sont dans la mémoire de l'invité.
+        unsafe { (self.create_blob)(&args) }
+    }
+
+    /// Adresse et taille de cette ressource dans ce programme, puis façon de la lire
+    /// à annoncer à l'invité. Valable jusqu'à [`Self::unmap`].
+    pub fn map(&self, id: u32) -> Option<(*mut u8, u64, u32)> {
+        let (mut address, mut size, mut info) = (null_mut(), 0, 0);
+        // SAFETY: adresses de trois valeurs à remplir ; un numéro inconnu est refusé.
+        unsafe {
+            if (self.map)(id, &mut address, &mut size) != 0 {
+                return None;
+            }
+            (self.map_info)(id, &mut info);
+        }
+        Some((address.cast(), size, info))
+    }
+
+    /// L'adresse donnée par [`Self::map`] ne doit plus servir.
+    pub fn unmap(&self, id: u32) {
+        // SAFETY: garanti par l'appelant ; un numéro inconnu est refusé.
+        unsafe { (self.unmap)(id) };
     }
 
     pub fn capset(&self, id: u32) -> (u32, u32) {
@@ -391,10 +516,11 @@ impl Virgl {
         unsafe { (self.resource_unref)(id) }
     }
 
-    pub fn create_context(&self, id: u32, name: &[u8]) -> c_int {
+    pub fn create_context(&self, id: u32, capset: u32, name: &[u8]) -> c_int {
         // SAFETY: `name` a la longueur annoncée.
         unsafe {
-            let result = (self.context_create)(id, name.len() as u32, name.as_ptr().cast());
+            let (len, name) = (name.len() as u32, name.as_ptr().cast());
+            let result = (self.context_create)(id, capset, len, name);
             // La bibliothèque laisse actif le nouveau contexte sans le retenir : le
             // programme suivant dessinerait dedans.
             (self.use_main_context)();
@@ -481,9 +607,28 @@ impl Virgl {
         unsafe { (self.detach)(id as c_int, &mut parts, &mut count) }
     }
 
-    pub fn reset(&self) {
-        // SAFETY: aucun pointeur.
-        unsafe { (self.reset)() }
+    /// Oublie tout. Les contextes de la bibliothèque changent : ceux qui partageaient les
+    /// anciens, comme celui d'un [`Reader`], sont à détruire avant et à recréer après.
+    pub fn reset(&mut self) {
+        // Attend les barrières déjà demandées.
+        let reached = self.fences.take().map_or(0, |fences| {
+            let reached = fences.reached.clone();
+            drop(fences);
+            reached.load(Ordering::Acquire)
+        });
+        let progress = self.winsys.progress.lock().unwrap().clone();
+        // SAFETY: aucun pointeur ; le contexte principal est actif quand il le faut.
+        unsafe {
+            (self.reset)();
+            (self.use_main_context)();
+            let fences = progress.map(|shared| Fences::new(self.winsys, shared, reached));
+            (self.use_main_context)();
+            match fences {
+                Some(Ok(fences)) => self.fences = Some(fences),
+                Some(Err(e)) => eprintln!("Accélération 3D sans barrières : {e}"),
+                None => {}
+            }
+        }
     }
 }
 
@@ -492,6 +637,9 @@ impl Drop for Virgl {
         self.fences = None;
         // SAFETY: même thread que `load`.
         unsafe { (self.cleanup)(self.cookie()) };
+        if let Ok(mut progress) = self.winsys.progress.lock() {
+            *progress = None;
+        }
     }
 }
 
@@ -572,7 +720,7 @@ impl Fences {
     /// # Safety
     ///
     /// Le contexte principal de la bibliothèque doit être actif.
-    unsafe fn new(winsys: &Winsys, progress: Arc<Shared>) -> io::Result<Self> {
+    unsafe fn new(winsys: &Winsys, progress: Arc<Shared>, reached: u64) -> io::Result<Self> {
         let old = || io::Error::other("la carte graphique n'a pas OpenGL 3.2");
         let gl = SyncFunctions::load().ok_or_else(old)?;
         let context = winsys.create_context((3, 2), false, true);
@@ -580,7 +728,7 @@ impl Fences {
             return Err(old());
         }
         let (device, context) = (Portable(winsys.device), Portable(context));
-        let reached = Arc::new(AtomicU64::new(0));
+        let reached = Arc::new(AtomicU64::new(reached));
         let last = reached.clone();
         let (issued, fences) = channel::<(u64, Portable)>();
         let (done, used) = channel();

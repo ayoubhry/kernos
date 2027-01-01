@@ -4,14 +4,18 @@
 //! ses demandes sur l'entrée standard ([`Input`]). Avec `--display`, il lit
 //! l'image directement dans la mémoire du processus de la VM.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::Resizer;
-use vmm_core::{Display, Keyboard, MachineControl, Pointer, PointerButton, Usage};
+use crate::clipboard::Desktop;
+use crate::{Resizer, usb};
+pub use vmm_clipboard::Transfer;
+use vmm_core::{Display, Keyboard, MachineControl, Pointer, PointerButton, Usage, UsbPorts};
 
 /// Distingue un événement d'un message destiné à l'utilisateur.
 const EVENT_MARK: char = '\u{2}';
@@ -35,6 +39,14 @@ pub enum Input {
     Resize(u32, u32),
     /// Met la VM en pause dans le fichier donné par `--state`.
     Pause,
+    /// Octet suivant du texte dont a besoin la demande qui vient.
+    Text(u8),
+    /// Copie dans la VM le fichier dont le chemin précède.
+    SendFile,
+    /// Branche la clé USB dont la description précède.
+    PlugUsb,
+    /// Débranche celle qui a ce numéro.
+    UnplugUsb(u32),
 }
 
 impl Input {
@@ -49,6 +61,10 @@ impl Input {
             Self::Scroll(x, y) => (4, x, y),
             Self::Resize(width, height) => (5, width.cast_signed(), height.cast_signed()),
             Self::Pause => (6, 0, 0),
+            Self::Text(byte) => (7, byte.into(), 0),
+            Self::SendFile => (8, 0, 0),
+            Self::PlugUsb => (9, 0, 0),
+            Self::UnplugUsb(number) => (10, number.cast_signed(), 0),
         };
         let mut bytes = [kind; Self::LEN];
         bytes[1..5].copy_from_slice(&a.to_le_bytes());
@@ -76,9 +92,29 @@ impl Input {
             4 => Self::Scroll(a, b),
             5 => Self::Resize(a.cast_unsigned(), b.cast_unsigned()),
             6 => Self::Pause,
+            7 => Self::Text(a.try_into().ok()?),
+            8 => Self::SendFile,
+            9 => Self::PlugUsb,
+            10 => Self::UnplugUsb(a.cast_unsigned()),
             _ => return None,
         })
     }
+}
+
+/// Demandes qui envoient ce fichier dans la VM.
+pub fn send_file(path: &Path) -> impl Iterator<Item = Input> + use<> {
+    with_text(&path.to_string_lossy(), Input::SendFile)
+}
+
+/// Demandes qui branchent la clé que décrit `text`, venu de [`usb::lend`] ou de
+/// [`usb::image`].
+pub fn plug_usb(text: &str) -> impl Iterator<Item = Input> + use<> {
+    with_text(text, Input::PlugUsb)
+}
+
+fn with_text(text: &str, input: Input) -> impl Iterator<Item = Input> + use<> {
+    let text = text.to_owned().into_bytes();
+    text.into_iter().map(Input::Text).chain([input])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +136,16 @@ pub enum Event {
     InputReady(bool),
     /// La place manque sur le disque pour une pause : la VM continue.
     PauseRefused,
+    /// Où en est l'envoi de fichiers ; la raison d'un échec précède.
+    Transfer(Transfer),
+    /// Un fichier déposé par la VM est arrivé, ou non ; le message précède.
+    FileReceived,
+    /// La clé USB de ce numéro est branchée.
+    UsbPlugged(u32),
+    /// La VM l'a rendue au PC.
+    UsbReleased(u32),
+    /// Une clé n'a pas pu être branchée ; la raison précède.
+    UsbFailed,
     /// Ce que la VM a consommé depuis son démarrage.
     Usage {
         /// Instant de la mesure, depuis le démarrage.
@@ -125,6 +171,15 @@ impl fmt::Display for Event {
             ),
             Self::InputReady(ready) => write!(f, "{EVENT_MARK}input {ready}"),
             Self::PauseRefused => write!(f, "{EVENT_MARK}refused"),
+            Self::Transfer(Transfer::Sending(percent)) => {
+                write!(f, "{EVENT_MARK}sending {percent}")
+            }
+            Self::Transfer(Transfer::Received) => write!(f, "{EVENT_MARK}sent"),
+            Self::Transfer(Transfer::Failed) => write!(f, "{EVENT_MARK}unsent"),
+            Self::FileReceived => write!(f, "{EVENT_MARK}file"),
+            Self::UsbPlugged(number) => write!(f, "{EVENT_MARK}usb-in {number}"),
+            Self::UsbReleased(number) => write!(f, "{EVENT_MARK}usb-out {number}"),
+            Self::UsbFailed => write!(f, "{EVENT_MARK}usb-failed"),
             Self::Usage { at, total, memory } => write!(
                 f,
                 "{EVENT_MARK}usage {} {} {memory} {} {} {} {}",
@@ -153,6 +208,16 @@ impl Event {
             }),
             "input" => Some(Self::InputReady(words.next()?.parse().ok()?)),
             "refused" => Some(Self::PauseRefused),
+            "sending" => {
+                let percent = words.next()?.parse().ok()?;
+                Some(Self::Transfer(Transfer::Sending(percent)))
+            }
+            "sent" => Some(Self::Transfer(Transfer::Received)),
+            "unsent" => Some(Self::Transfer(Transfer::Failed)),
+            "file" => Some(Self::FileReceived),
+            "usb-in" => Some(Self::UsbPlugged(words.next()?.parse().ok()?)),
+            "usb-out" => Some(Self::UsbReleased(words.next()?.parse().ok()?)),
+            "usb-failed" => Some(Self::UsbFailed),
             "usage" => {
                 let mut number = || words.next()?.parse().ok();
                 let at = Duration::from_micros(number()?);
@@ -213,20 +278,51 @@ fn resident_memory() -> u64 {
     0
 }
 
+/// Ce qui relie l'utilisateur à sa VM.
+pub(crate) struct Links {
+    pub display: Option<Display>,
+    pub resizer: Option<Resizer>,
+    pub desktop: Option<Desktop>,
+    pub usb: UsbPorts,
+}
+
+/// Prise de chaque clé branchée, par numéro de clé.
+type Plugged = Arc<Mutex<HashMap<u32, usize>>>;
+
+fn plug(ports: &UsbPorts, plugged: &Plugged, text: &str) -> anyhow::Result<()> {
+    let known = plugged.clone();
+    let (number, disk) = usb::take(text, move |number| {
+        known.lock().unwrap().remove(&number);
+        eprintln!("{}", Event::UsbReleased(number));
+    })?;
+    // Tenu jusqu'au bout : la clé pourrait être rendue aussitôt.
+    let mut plugged = plugged.lock().unwrap();
+    plugged.insert(number, ports.plug(disk)?);
+    eprintln!("{}", Event::UsbPlugged(number));
+    Ok(())
+}
+
 /// Annonce l'écran et applique les demandes reçues, depuis des threads qui
 /// durent jusqu'à la fin du programme. La fin de l'entrée arrête la VM.
 pub(crate) fn serve(
     control: MachineControl,
-    display: Option<Display>,
-    resizer: Option<Resizer>,
+    links: Links,
     state: Option<PathBuf>,
 ) -> io::Result<()> {
+    let Links {
+        display,
+        resizer,
+        desktop,
+        usb,
+    } = links;
     let devices = match display {
         Some(display) => Some(announce(display, resizer.is_some())?),
         None => None,
     };
     let commands = control.clone();
-    let apply = move |input| match (input, &devices) {
+    let mut text = Vec::new();
+    let plugged = Plugged::default();
+    let mut apply = move |input| match (input, &devices) {
         (Input::Serial(byte), _) => commands.send_serial(&[byte]),
         (Input::Pause, _) => {
             let paused = state
@@ -242,6 +338,30 @@ pub(crate) fn serve(
                 resizer.resize(width, height);
             }
         }
+        (Input::Text(byte), _) => text.push(byte),
+        (Input::PlugUsb, _) => {
+            let text = String::from_utf8_lossy(&std::mem::take(&mut text)).into_owned();
+            if let Err(e) = plug(&usb, &plugged, &text) {
+                eprintln!("{e}");
+                eprintln!("{}", Event::UsbFailed);
+            }
+        }
+        (Input::UnplugUsb(number), _) => {
+            let port = plugged.lock().unwrap().get(&number).copied();
+            if let Some(port) = port {
+                usb.unplug(port);
+            }
+        }
+        (Input::SendFile, _) => {
+            let path = String::from_utf8_lossy(&std::mem::take(&mut text)).into_owned();
+            match &desktop {
+                Some(desktop) => desktop.send_file(path.into()),
+                None => {
+                    eprintln!("Envoi de {path} impossible : la VM n'a pas de lien avec son bureau");
+                    eprintln!("{}", Event::Transfer(Transfer::Failed));
+                }
+            }
+        }
         (Input::Key(code, pressed), Some((keyboard, _))) => keyboard.send(code, pressed),
         (Input::Move(x, y), Some((_, pointer))) => pointer.move_to(x, y),
         (Input::Button(button, pressed), Some((_, pointer))) => pointer.button(button, pressed),
@@ -254,7 +374,7 @@ pub(crate) fn serve(
             let mut stdin = io::stdin().lock();
             let mut message = [0; Input::LEN];
             while stdin.read_exact(&mut message).is_ok() {
-                Input::decode(&message).into_iter().for_each(&apply);
+                Input::decode(&message).into_iter().for_each(&mut apply);
             }
             if let Err(e) = control.stop() {
                 eprintln!("arrêt impossible : {e}");
@@ -269,7 +389,7 @@ fn announce(display: Display, resizable: bool) -> io::Result<(Keyboard, Pointer)
         framebuffer,
         keyboard,
         pointer,
-        size: _,
+        ..
     } = display;
     eprintln!(
         "{}",
@@ -314,10 +434,14 @@ mod tests {
             Input::Scroll(-1, 3),
             Input::Resize(1920, u32::MAX),
             Input::Pause,
+            Input::Text(0xE9),
+            Input::SendFile,
+            Input::PlugUsb,
+            Input::UnplugUsb(u32::MAX),
         ] {
             assert_eq!(Input::decode(&input.encode()), Some(input));
         }
-        assert_eq!(Input::decode(&[9; Input::LEN]), None);
+        assert_eq!(Input::decode(&[99; Input::LEN]), None);
         assert_eq!(Input::decode(&[3; Input::LEN]), None);
     }
 
@@ -333,6 +457,13 @@ mod tests {
             },
             Event::InputReady(true),
             Event::PauseRefused,
+            Event::Transfer(Transfer::Sending(42)),
+            Event::Transfer(Transfer::Received),
+            Event::Transfer(Transfer::Failed),
+            Event::FileReceived,
+            Event::UsbPlugged(2),
+            Event::UsbReleased(u32::MAX),
+            Event::UsbFailed,
             Event::Usage {
                 at: Duration::from_millis(2500),
                 total: Usage {

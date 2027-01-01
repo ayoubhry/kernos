@@ -48,14 +48,14 @@ impl Nic {
 }
 
 impl Link {
-    /// `files` est le serveur de fichiers de la VM, s'il y en a un.
-    pub fn connect(&self, files: Option<&Service>) -> anyhow::Result<Box<dyn NetBackend>> {
+    /// `services` sont rendus à la VM par sa passerelle, chacun sur un port.
+    pub fn connect(&self, services: &[(u16, Service)]) -> anyhow::Result<Box<dyn NetBackend>> {
         Ok(match self {
             Self::Nat(forwards) => {
                 let settings = NetworkSettings::private(forwards.clone());
                 let mut network = UserNetwork::new(&settings)?;
-                if let Some(files) = files {
-                    network.serve(vmm_smb::PORT, files.clone());
+                for (port, service) in services {
+                    network.serve(*port, service.clone());
                 }
                 Box::new(network)
             }

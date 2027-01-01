@@ -1,9 +1,13 @@
 //! Protocole de `spice-vdagent`, le programme que les bureaux Linux utilisent
-//! déjà pour partager leur presse-papiers et suivre la taille de la fenêtre. Seul
-//! le texte est traité.
+//! déjà pour partager leur presse-papiers, suivre la taille de la fenêtre et
+//! recevoir des fichiers.
+
+use crate::{Content, Format};
 
 /// Un texte plus long n'est pas échangé.
 pub const MAX_TEXT: usize = 8 << 20;
+/// Une image plus lourde non plus.
+pub const MAX_IMAGE: usize = 24 << 20;
 
 /// Les messages voyagent en morceaux : destinataire et longueur, puis contenu.
 const CHUNK_HEADER: usize = 8;
@@ -20,6 +24,9 @@ const CAPABILITIES: u32 = 6;
 const GRAB: u32 = 7;
 const REQUEST: u32 = 8;
 const RELEASE: u32 = 9;
+const FILE_START: u32 = 10;
+const FILE_STATUS: u32 = 11;
+const FILE_DATA: u32 = 12;
 
 /// Taille de l'écran.
 const CAN_MONITORS: u32 = 1 << 1;
@@ -28,19 +35,81 @@ const CAN_CLIPBOARD_BY_DEMAND: u32 = 1 << 5;
 
 const NO_DATA: u32 = 0;
 const UTF8_TEXT: u32 = 1;
+const PNG: u32 = 2;
+
+/// Titre de la description d'un fichier, au format des fichiers `.ini`.
+const FILE_SECTION: &str = "[vdagent-file-xfer]";
+
+impl Format {
+    fn code(self) -> u32 {
+        match self {
+            Self::Text => UTF8_TEXT,
+            Self::Image => PNG,
+        }
+    }
+
+    fn from_code(code: u32) -> Option<Self> {
+        let mut formats = [Self::Text, Self::Image].into_iter();
+        formats.find(|format| format.code() == code)
+    }
+}
+
+/// Réponse de qui reçoit un fichier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStatus {
+    /// Le contenu peut suivre.
+    Ready,
+    Cancelled,
+    Failed,
+    /// Le fichier est arrivé entier.
+    Received,
+    NoSpace,
+    Locked,
+    /// Le programme du bureau ne tourne pas.
+    NoDesktop,
+    Disabled,
+}
+
+impl FileStatus {
+    /// Dans l'ordre de leurs numéros.
+    const ALL: [Self; 8] = [
+        Self::Ready,
+        Self::Cancelled,
+        Self::Failed,
+        Self::Received,
+        Self::NoSpace,
+        Self::Locked,
+        Self::NoDesktop,
+        Self::Disabled,
+    ];
+}
 
 /// Ce que dit l'autre côté.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Message {
     /// Il est prêt ; vrai s'il attend la même annonce de notre part.
     Ready(bool),
-    /// Du texte y a été copié.
-    HasText,
-    /// Quelqu'un y colle le texte de l'hôte.
-    WantsText,
-    Text(String),
+    /// On y a copié quelque chose, disponible sous ces formes.
+    Offers(Vec<Format>),
+    /// Quelqu'un y colle ce que nous avons proposé.
+    Wants(Format),
+    Gives(Content),
     /// Taille que l'hôte voudrait pour l'écran.
     Screen((u32, u32)),
+    /// Un fichier arrive, si nous l'acceptons.
+    FileStart {
+        id: u32,
+        name: String,
+        size: u64,
+    },
+    FileData {
+        id: u32,
+        data: Vec<u8>,
+    },
+    FileStatus {
+        id: u32,
+        status: FileStatus,
+    },
 }
 
 /// Reconstitue les messages à partir du flux d'octets.
@@ -72,7 +141,7 @@ impl Decoder {
             rest = &rest[CHUNK_HEADER + chunk.len()..];
         }
         self.chunks = rest.to_vec();
-        if self.chunks.len() > MAX_TEXT {
+        if self.chunks.len() > MAX_IMAGE {
             // Aucun morceau n'est si long : le flux n'a plus de sens.
             *self = Self::default();
         }
@@ -82,7 +151,7 @@ impl Decoder {
 
 fn next_message(pending: &mut Vec<u8>, skipped: &mut usize) -> Option<Vec<u8>> {
     let len = MESSAGE_HEADER.saturating_add(word(pending, 4)? as usize);
-    if len > MAX_TEXT + MESSAGE_HEADER + 4 {
+    if len > MAX_IMAGE + MESSAGE_HEADER + 4 {
         *skipped = len - pending.len().min(len);
         pending.drain(..pending.len().min(len));
         return None;
@@ -96,20 +165,63 @@ fn parse(message: &[u8]) -> Option<Message> {
     match word(message, 1)? {
         CAPABILITIES => Some(Message::Ready(kind == Some(1))),
         GRAB => {
-            let mut kinds = body.as_chunks().0.iter();
-            kinds
-                .any(|&kind| u32::from_le_bytes(kind) == UTF8_TEXT)
-                .then_some(Message::HasText)
+            let codes = body.as_chunks().0.iter().copied().map(u32::from_le_bytes);
+            let formats: Vec<_> = codes.filter_map(Format::from_code).collect();
+            (!formats.is_empty()).then_some(Message::Offers(formats))
         }
         MONITORS => Some(Message::Screen((word(body, 3)?, word(body, 2)?))),
-        REQUEST => (kind == Some(UTF8_TEXT)).then_some(Message::WantsText),
-        CLIPBOARD if kind == Some(UTF8_TEXT) => {
-            let text = String::from_utf8_lossy(&body[4..]);
-            // Certains programmes terminent leur texte par un octet nul.
-            Some(Message::Text(text.trim_end_matches('\0').to_owned()))
+        REQUEST => Format::from_code(kind?).map(Message::Wants),
+        CLIPBOARD => {
+            let format = Format::from_code(kind?)?;
+            let data = &body[4..];
+            Some(Message::Gives(match format {
+                Format::Text if data.len() > MAX_TEXT => return None,
+                Format::Text => {
+                    let text = String::from_utf8_lossy(data);
+                    // Certains programmes terminent leur texte par un octet nul.
+                    Content::Text(text.trim_end_matches('\0').to_owned())
+                }
+                Format::Image => Content::Image(data.to_owned()),
+            }))
+        }
+        FILE_START => {
+            let id = kind?;
+            let (name, size) = read_description(&String::from_utf8_lossy(&body[4..]))?;
+            Some(Message::FileStart { id, name, size })
+        }
+        FILE_DATA => {
+            // Numéro, longueur sur 8 octets, puis contenu.
+            let data = body.get(12..)?.to_owned();
+            Some(Message::FileData { id: kind?, data })
+        }
+        FILE_STATUS => {
+            let status = *FileStatus::ALL.get(word(body, 1)? as usize)?;
+            Some(Message::FileStatus { id: kind?, status })
         }
         _ => None,
     }
+}
+
+fn read_description(text: &str) -> Option<(String, u64)> {
+    let value = |key: &str| {
+        let mut lines = text.trim_end_matches('\0').lines();
+        lines.find_map(|line| line.strip_prefix(key))
+    };
+    let mut name = String::new();
+    let mut letters = value("name=")?.chars();
+    while let Some(letter) = letters.next() {
+        name.push(match letter {
+            '\\' => match letters.next()? {
+                's' => ' ',
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                other => other,
+            },
+            letter => letter,
+        });
+    }
+    Some((name, value("size=")?.parse().ok()?))
 }
 
 fn word(bytes: &[u8], index: usize) -> Option<u32> {
@@ -136,25 +248,49 @@ pub fn set_screen((width, height): (u32, u32)) -> Vec<u8> {
     encode(MONITORS, &words.map(u32::to_le_bytes).concat())
 }
 
-/// Annonce que du texte a été copié sur l'hôte.
-pub fn offer_text() -> Vec<u8> {
-    encode(GRAB, &UTF8_TEXT.to_le_bytes())
+/// Annonce ce qui a été copié de notre côté.
+pub fn offer(formats: &[Format]) -> Vec<u8> {
+    let codes: Vec<_> = formats.iter().map(|f| f.code().to_le_bytes()).collect();
+    encode(GRAB, &codes.concat())
 }
 
-/// Le texte de l'hôte n'est plus disponible.
-pub fn withdraw_text() -> Vec<u8> {
+/// Ce que nous proposions n'est plus disponible.
+pub fn withdraw() -> Vec<u8> {
     encode(RELEASE, &[])
 }
 
-pub fn ask_text() -> Vec<u8> {
-    encode(REQUEST, &UTF8_TEXT.to_le_bytes())
+pub fn ask(format: Format) -> Vec<u8> {
+    encode(REQUEST, &format.code().to_le_bytes())
 }
 
-/// Répond à [`Message::WantsText`].
-pub fn give_text(text: Option<&str>) -> Vec<u8> {
-    let kind = if text.is_some() { UTF8_TEXT } else { NO_DATA };
-    let text = text.unwrap_or_default().as_bytes();
-    encode(CLIPBOARD, &[&kind.to_le_bytes(), text].concat())
+/// Répond à [`Message::Wants`].
+pub fn give(content: Option<&Content>) -> Vec<u8> {
+    let (kind, data) = match content {
+        Some(content) => (content.format().code(), content.bytes()),
+        None => (NO_DATA, &[][..]),
+    };
+    encode(CLIPBOARD, &[&kind.to_le_bytes(), data].concat())
+}
+
+pub fn start_file(id: u32, name: &str, size: u64) -> Vec<u8> {
+    let name = name
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r")
+        .replace(' ', "\\s");
+    let text = format!("{FILE_SECTION}\nname={name}\nsize={size}\n\0");
+    encode(FILE_START, &[&id.to_le_bytes(), text.as_bytes()].concat())
+}
+
+pub fn file_data(id: u32, data: &[u8]) -> Vec<u8> {
+    let len = (data.len() as u64).to_le_bytes();
+    encode(FILE_DATA, &[&id.to_le_bytes()[..], &len, data].concat())
+}
+
+pub fn file_status(id: u32, status: FileStatus) -> Vec<u8> {
+    let words = [id, status as u32];
+    encode(FILE_STATUS, &words.map(u32::to_le_bytes).concat())
 }
 
 fn encode(kind: u32, body: &[u8]) -> Vec<u8> {
@@ -179,24 +315,43 @@ mod tests {
     #[test]
     fn messages_survive_any_split() {
         let long = "é\n".repeat(5000);
+        let image = Content::Image(vec![0; 5000]);
         let stream = [
             announce(true, true),
             set_screen((800, 600)),
-            offer_text(),
-            ask_text(),
-            give_text(Some(&long)),
-            withdraw_text(),
-            give_text(None),
-            give_text(Some("fin\0")),
+            offer(&[Format::Text, Format::Image]),
+            ask(Format::Image),
+            give(Some(&Content::Text(long.clone()))),
+            withdraw(),
+            give(None),
+            give(Some(&Content::Text("fin\0".into()))),
+            give(Some(&image)),
+            start_file(7, "été \\ 1.txt", 5),
+            file_data(7, b"a\0b"),
+            file_status(7, FileStatus::NoSpace),
         ]
         .concat();
         let expected = [
             Message::Ready(true),
             Message::Screen((800, 600)),
-            Message::HasText,
-            Message::WantsText,
-            Message::Text(long),
-            Message::Text("fin".into()),
+            Message::Offers(vec![Format::Text, Format::Image]),
+            Message::Wants(Format::Image),
+            Message::Gives(Content::Text(long)),
+            Message::Gives(Content::Text("fin".into())),
+            Message::Gives(image),
+            Message::FileStart {
+                id: 7,
+                name: "été \\ 1.txt".into(),
+                size: 5,
+            },
+            Message::FileData {
+                id: 7,
+                data: b"a\0b".into(),
+            },
+            Message::FileStatus {
+                id: 7,
+                status: FileStatus::NoSpace,
+            },
         ];
         for size in [1, 7, 2048, stream.len()] {
             let mut decoder = Decoder::default();
@@ -222,22 +377,26 @@ mod tests {
     #[test]
     fn hostile_messages_are_ignored() {
         let mut decoder = Decoder::default();
-        // Un texte trop long est sauté, sans perdre ce qui suit.
-        let long = "a".repeat(MAX_TEXT + 1);
-        assert_eq!(decoder.decode(&give_text(Some(&long))), []);
+        let text = || offer(&[Format::Text]);
+        let has_text = [Message::Offers(vec![Format::Text])];
+        // Un contenu trop long est sauté, sans perdre ce qui suit.
+        let long = Content::Image(vec![0; MAX_IMAGE + 1]);
+        assert_eq!(decoder.decode(&give(Some(&long))), []);
         assert!(decoder.message.capacity() < 2 * MAX_CHUNK);
-        assert_eq!(decoder.decode(&offer_text()), [Message::HasText]);
+        let long = Content::Text("a".repeat(MAX_TEXT + 1));
+        assert_eq!(decoder.decode(&give(Some(&long))), []);
+        assert_eq!(decoder.decode(&text()), has_text);
         // Messages sans contenu, puis destiné à un autre port.
         for kind in 0..20 {
             decoder.decode(&encode(kind, &[]));
         }
-        let mut other = offer_text();
+        let mut other = text();
         other[0] = 2;
         assert_eq!(decoder.decode(&other), []);
         // Un morceau sans fin ne remplit pas la mémoire.
         let mut endless = [1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF].to_vec();
-        endless.resize(MAX_TEXT + 100, 0);
+        endless.resize(MAX_IMAGE + 100, 0);
         assert_eq!(decoder.decode(&endless), []);
-        assert_eq!(decoder.decode(&offer_text()), [Message::HasText]);
+        assert_eq!(decoder.decode(&text()), has_text);
     }
 }

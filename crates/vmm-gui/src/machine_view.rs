@@ -1,5 +1,7 @@
 //! Volet de la VM choisie : aperçu et fiche.
 
+use std::time::Duration;
+
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Frame, Layout, Margin, ProgressBar, Rect,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, vec2,
@@ -152,7 +154,10 @@ fn preview(ui: &mut Ui, machine: &Machine) -> bool {
                 StrokeKind::Inside,
             );
             paint_screen(ui, machine, screen);
-            install_progress(ui, status);
+            match machine.download_progress() {
+                Some(progress) if status == Status::Downloading => android_progress(ui, progress),
+                _ => install_progress(ui, status),
+            }
             machine.has_display()
                 && ui
                     .interact(screen, ui.scope_id().with("ecran"), Sense::click())
@@ -206,6 +211,23 @@ fn install_progress(ui: &mut Ui, status: Status) {
     );
 }
 
+fn android_progress(ui: &mut Ui, (done, total): (u64, u64)) {
+    let fraction = done as f32 / total as f32;
+    ui.label(if done < total {
+        let (done, total) = (size_text(done), size_text(total));
+        format!("Téléchargement d'Android : {done} sur {total}")
+    } else {
+        "Vérification et préparation d'Android".into()
+    });
+    ui.add(
+        ProgressBar::new(fraction)
+            .desired_height(6.0)
+            .fill(palette(ui.ctx()).accent),
+    );
+    // Rien d'autre ne prévient que le fichier a grossi.
+    ui.ctx().request_repaint_after(Duration::from_millis(500));
+}
+
 fn share_text(share: Option<&Share>) -> String {
     match share {
         Some(share) if share.read_only => format!("Lecture seule, {}", share.folder.display()),
@@ -222,6 +244,8 @@ fn details(ui: &mut Ui, machine: &mut Machine, networks: &Networks) {
         if let Some(uefi) = &machine.config.uefi {
             let system = if uefi.windows {
                 "Windows, démarrage UEFI"
+            } else if uefi.android.is_some() {
+                "Android (LineageOS), démarrage UEFI"
             } else {
                 "Depuis une image ISO, démarrage UEFI"
             };
@@ -247,10 +271,23 @@ fn details(ui: &mut Ui, machine: &mut Machine, networks: &Networks) {
                     (true, false) => "Activée",
                     (true, true) => "Activée, carte NVIDIA",
                 };
-                property(ui, "Accélération 3D", acceleration);
+                let vulkan = if uefi.accelerated && uefi.vulkan {
+                    ", avec Vulkan"
+                } else {
+                    ""
+                };
+                property(ui, "Accélération 3D", &format!("{acceleration}{vulkan}"));
             }
             let sound = if uefi.sound { "Activé" } else { "Désactivé" };
             property(ui, "Son", sound);
+        }
+        if machine.config.is_android() {
+            let mouse = "Clic droit : Retour. Clic de la molette : Accueil";
+            property(ui, "Souris", mouse);
+        }
+        // Le reste n'existe pas pour Android.
+        let uefi = machine.config.uefi.as_ref();
+        if let Some(uefi) = uefi.filter(|uefi| uefi.android.is_none()) {
             let clipboard = if uefi.clipboard {
                 "Partagé"
             } else {
@@ -276,11 +313,13 @@ fn details(ui: &mut Ui, machine: &mut Machine, networks: &Networks) {
         if let Some(size) = machine.paused_size() {
             property(ui, "Mémoire en pause", &size_text(size));
         }
-        if machine.config.uefi.is_some() {
-            property(ui, "ISO insérée", &iso_text(machine.iso()));
+        if !machine.config.is_android() {
+            if machine.config.uefi.is_some() {
+                property(ui, "ISO insérée", &iso_text(machine.iso()));
+            }
+            let share = share_text(machine.config.share.as_ref());
+            property(ui, "Dossier partagé", &share);
         }
-        let share = share_text(machine.config.share.as_ref());
-        property(ui, "Dossier partagé", &share);
 
         strip(ui, Icon::Network, "Réseau");
         let cards = &machine.config.cards;

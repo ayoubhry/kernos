@@ -1,10 +1,13 @@
 //! Trames du labo, et leur forme sur un vrai câble pour les échanger avec les VM.
 
+mod six;
+
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use crate::address::Mac;
 use crate::services::{DHCP_CLIENT, DHCP_SERVER, Dhcp};
+pub use six::{EVERYONE, Near, Packet6, ROUTERS, group_mac};
 
 const ETHERNET_HEADER: usize = 14;
 const IPV4_HEADER: usize = 20;
@@ -14,6 +17,7 @@ const TCP_HEADER: usize = 20;
 const ARP_LEN: usize = 28;
 
 const TYPE_IPV4: u16 = 0x0800;
+const TYPE_IPV6: u16 = 0x86DD;
 const TYPE_ARP: u16 = 0x0806;
 const TYPE_VLAN: u16 = 0x8100;
 
@@ -45,7 +49,8 @@ pub enum Payload {
         target: Ipv4Addr,
     },
     Ip(Packet),
-    /// Ce que seuls les switchs transportent, comme l'IPv6 des VM.
+    Ip6(Packet6),
+    /// Ce que seuls les switchs transportent.
     Other {
         kind: u16,
         data: Arc<[u8]>,
@@ -98,6 +103,17 @@ impl Tcp {
     pub fn has(self, flag: u8) -> bool {
         self.flags & flag != 0
     }
+}
+
+/// Adresse et port ; pour un ping, son numéro tient lieu de port.
+pub type Speaker = (Ipv4Addr, u16);
+
+/// Les deux bouts d'un échange. Un message d'erreur compte dans celui dont il parle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Talk {
+    pub protocol: &'static str,
+    pub from: Speaker,
+    pub to: Speaker,
 }
 
 /// Raison d'un refus, comme l'écrit ICMP.
@@ -153,12 +169,83 @@ fn flow(bytes: &[u8]) -> Option<Flow> {
             _ => None,
         };
     }
+    flow_by_ports(protocol, content)
+}
+
+/// Échange reconnu à ses ports.
+fn flow_by_ports(protocol: u8, content: &[u8]) -> Option<Flow> {
     let (from, to) = (word(content, 0)?, word(content, 2)?);
     match protocol {
         TCP => Some(Flow::Tcp(from.max(to))),
         UDP if from.min(to) == DHCP_SERVER => long(content, UDP_HEADER + 4).map(Flow::Dhcp),
         UDP => Some(Flow::Udp(from.max(to))),
         _ => None,
+    }
+}
+
+/// Protocole et ports d'un paquet, même coupé comme dans un message d'erreur.
+fn ports(bytes: &[u8]) -> Option<(&'static str, u16, u16)> {
+    let content = bytes.get(usize::from(bytes.first()? & 15) * 4..)?;
+    if word(bytes, 6)? & 0x1FFF != 0 {
+        return None;
+    }
+    match (*bytes.get(9)?, *content.first()?) {
+        (TCP, _) => Some(("tcp", word(content, 0)?, word(content, 2)?)),
+        (UDP, _) => Some(("udp", word(content, 0)?, word(content, 2)?)),
+        (ICMP, ECHO_REQUEST | ECHO_REPLY) => {
+            let ident = word(content, 4)?;
+            Some(("icmp", ident, ident))
+        }
+        _ => None,
+    }
+}
+
+/// Met à jour une somme de contrôle après un changement, sans tout relire.
+fn adjust(bytes: &mut [u8], at: usize, old: &[u8], new: &[u8]) {
+    let Some(known) = word(bytes, at) else {
+        return;
+    };
+    let mut sum = u32::from(!known);
+    for (old, new) in old.as_chunks().0.iter().zip(new.as_chunks().0) {
+        sum += u32::from(!u16::from_be_bytes(*old)) + u32::from(u16::from_be_bytes(*new));
+    }
+    while sum > 0xFFFF {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    bytes[at..at + 2].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+}
+
+/// Change l'expéditeur ou le destinataire d'un paquet, et les sommes de contrôle
+/// qui en dépendent, sauf celle de l'en-tête IPv4.
+fn rewrite(bytes: &mut [u8], source: bool, ip: Ipv4Addr, port: Option<u16>) {
+    let (address_at, port_at) = if source { (12, 0) } else { (16, 2) };
+    let has_ports = ports(bytes).is_some();
+    let header = usize::from(bytes[0] & 15) * 4;
+    let protocol = bytes[9];
+    let Some(place) = bytes.get_mut(address_at..address_at + 4) else {
+        return;
+    };
+    let old_ip: [u8; 4] = [place[0], place[1], place[2], place[3]];
+    place.copy_from_slice(&ip.octets());
+    if !has_ports {
+        return;
+    }
+    let content = &mut bytes[header..];
+    let (port_at, sum_at) = match protocol {
+        TCP => (port_at, 16),
+        UDP => (port_at, 6),
+        _ => (4, 2),
+    };
+    // En UDP, zéro veut dire « sans somme de contrôle ».
+    let has_sum = protocol != UDP || word(content, sum_at) != Some(0);
+    if has_sum && protocol != ICMP {
+        adjust(content, sum_at, &old_ip, &ip.octets());
+    }
+    if let (Some(new), Some(old)) = (port, word(content, port_at)) {
+        content[port_at..port_at + 2].copy_from_slice(&new.to_be_bytes());
+        if has_sum {
+            adjust(content, sum_at, &old.to_be_bytes(), &new.to_be_bytes());
+        }
     }
 }
 
@@ -318,6 +405,70 @@ impl Packet {
         flow(&self.bytes)
     }
 
+    /// Paquet dont parle ce message d'erreur, et sa place.
+    fn quoted(&self) -> Option<(usize, &[u8])> {
+        let is_error = matches!(self.message(), Message::Unreachable | Message::Expired);
+        let at = self.header_len() + ICMP_HEADER;
+        let quoted = self.bytes.get(at..).filter(|_| is_error)?;
+        (quoted.len() >= IPV4_HEADER).then_some((at, quoted))
+    }
+
+    pub fn talk(&self) -> Option<Talk> {
+        if let Some((_, quoted)) = self.quoted() {
+            let (protocol, from, to) = ports(quoted)?;
+            // Vu de l'autre côté : l'erreur revient vers l'expéditeur.
+            return Some(Talk {
+                protocol,
+                from: (ip(quoted, 16)?, to),
+                to: (ip(quoted, 12)?, from),
+            });
+        }
+        let (protocol, from, to) = ports(&self.bytes)?;
+        Some(Talk {
+            protocol,
+            from: (self.from, from),
+            to: (self.to, to),
+        })
+    }
+
+    /// Même paquet, présenté comme venant d'ailleurs.
+    pub fn with_source(&self, ip: Ipv4Addr, port: Option<u16>) -> Self {
+        self.translated(true, ip, port)
+    }
+
+    /// Même paquet, pour un autre destinataire.
+    pub fn with_target(&self, ip: Ipv4Addr, port: Option<u16>) -> Self {
+        self.translated(false, ip, port)
+    }
+
+    fn translated(&self, source: bool, ip: Ipv4Addr, port: Option<u16>) -> Self {
+        let mut bytes = self.to_bytes();
+        match self.quoted() {
+            Some((at, _)) => {
+                let header = self.header_len();
+                let place = if source { 12 } else { 16 };
+                bytes[place..place + 4].copy_from_slice(&ip.octets());
+                let quoted = &mut bytes[at..];
+                rewrite(quoted, !source, ip, port);
+                let len = (usize::from(quoted[0] & 15) * 4).min(quoted.len());
+                quoted[10..12].fill(0);
+                let sum = checksum(&quoted[..len]);
+                quoted[10..12].copy_from_slice(&sum.to_be_bytes());
+                let content = &mut bytes[header..];
+                content[2..4].fill(0);
+                let sum = checksum(content);
+                content[2..4].copy_from_slice(&sum.to_be_bytes());
+            }
+            None => rewrite(&mut bytes, source, ip, port),
+        }
+        Self {
+            from: if source { ip } else { self.from },
+            to: if source { self.to } else { ip },
+            ttl: self.ttl,
+            bytes: bytes.into(),
+        }
+    }
+
     /// Ce qui s'adresse à un programme ; `None` pour un morceau de paquet.
     pub fn segment(&self) -> Option<Segment<'_>> {
         let content = self.content();
@@ -420,6 +571,7 @@ impl Frame {
         let known = match kind {
             TYPE_ARP => read_arp(content),
             TYPE_IPV4 => Packet::read(content).map(Payload::Ip),
+            TYPE_IPV6 => Packet6::read(content).map(Payload::Ip6),
             _ => None,
         };
         let payload = known.unwrap_or_else(|| Payload::Other {
@@ -457,6 +609,10 @@ impl Frame {
             }
             Payload::Ip(packet) => {
                 bytes.extend(TYPE_IPV4.to_be_bytes());
+                bytes.extend(packet.to_bytes());
+            }
+            Payload::Ip6(packet) => {
+                bytes.extend(TYPE_IPV6.to_be_bytes());
                 bytes.extend(packet.to_bytes());
             }
             Payload::Other { kind, data } => {

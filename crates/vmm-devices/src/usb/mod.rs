@@ -1,19 +1,23 @@
-//! Contrôleur USB (xHCI 1.0) avec un clavier et une tablette branchés dessus :
-//! Windows n'a pas de pilote pour les entrées VirtIO.
+//! Contrôleur USB (xHCI 1.0). Une VM Windows y trouve un clavier et une tablette,
+//! faute de pilote pour les entrées VirtIO ; toutes peuvent y recevoir des clés.
 //!
 //! Tout se passe dans le thread qui sonne : celui du vCPU pour les commandes,
 //! celui de l'hôte pour une touche. Rien n'y est long.
 
 mod hid;
+mod storage;
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::io;
+use std::sync::{Arc, Mutex, Weak};
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_hypervisor::InterruptController;
 
-use self::hid::Hid;
-use crate::input::{EventQueue, Keyboard, Kind, Pointer};
+use self::hid::{Hid, Kind};
+pub use self::storage::UsbDisk;
+use self::storage::{Outcome, Storage};
+use crate::input::{EventQueue, Keyboard, Pointer};
 use crate::pci::{Msi, PciConfig, PciDevice};
 use crate::state::{self, Archive, Stored, stored};
 
@@ -29,7 +33,9 @@ const RUNTIME: u32 = 0x1000;
 const INTERRUPTER: u32 = RUNTIME + 0x20;
 const DOORBELLS: u32 = 0x2000;
 
-const PORT_COUNT: usize = 2;
+/// Les deux premiers sont au clavier et à la tablette.
+const PORT_COUNT: usize = 4;
+const FIRST_FREE_PORT: usize = 2;
 const SLOT_COUNT: usize = 8;
 
 const COMMAND_RUN: u32 = 1;
@@ -50,8 +56,11 @@ const PORT_ENABLED: u32 = 1 << 1;
 const PORT_RESET: u32 = 1 << 4;
 const PORT_LINK: u32 = 0xF << 5;
 const PORT_POLLING: u32 = 7 << 5;
+/// Attend qu'un périphérique soit branché.
+const PORT_WAITING: u32 = 5 << 5;
 const PORT_POWER: u32 = 1 << 9;
 const PORT_FULL_SPEED: u32 = 1 << 10;
+const PORT_HIGH_SPEED: u32 = 3 << 10;
 const PORT_LINK_WRITE: u32 = 1 << 16;
 const PORT_CONNECT_CHANGE: u32 = 1 << 17;
 const PORT_RESET_CHANGE: u32 = 1 << 21;
@@ -66,6 +75,8 @@ const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
 const TRB_LINK: u32 = 6;
 const TRB_EVENT_DATA: u32 = 7;
+/// Le bloc contient les données elles-mêmes, 8 octets au plus.
+const TRB_IMMEDIATE: u32 = 1 << 6;
 const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEVICE: u32 = 11;
@@ -108,6 +119,9 @@ const ENDPOINT_STOPPED: u32 = 3;
 /// Numéros de contexte des deux canaux de nos périphériques.
 const CONTROL_ENDPOINT: usize = 1;
 const INTERRUPT_ENDPOINT: usize = 3;
+/// Canaux d'une clé, de la clé vers la VM puis dans l'autre sens.
+const BULK_IN: usize = 3;
+const BULK_OUT: usize = 4;
 
 const CONTEXT_LEN: u64 = 32;
 /// Adresses de contextes : limitées à 52 bits, comme sur un vrai processeur,
@@ -218,9 +232,54 @@ stored!(Slot {
     endpoints
 });
 
+/// Ce qui est branché sur un port.
+enum Device {
+    Nothing,
+    Hid(Hid),
+    Storage(Storage),
+}
+
+impl Device {
+    fn reset(&mut self) {
+        match self {
+            Self::Nothing => {}
+            Self::Hid(hid) => hid.reset(),
+            Self::Storage(storage) => storage.reset(),
+        }
+    }
+
+    fn control(&mut self, setup: [u8; 8]) -> Option<Vec<u8>> {
+        match self {
+            Self::Nothing => None,
+            Self::Hid(hid) => hid.control(setup),
+            Self::Storage(storage) => storage.control(setup),
+        }
+    }
+
+    /// État d'un port où ce périphérique vient d'arriver.
+    fn port_status(&self) -> u32 {
+        let speed = match self {
+            Self::Nothing => return PORT_POWER | PORT_WAITING,
+            Self::Hid(_) => PORT_FULL_SPEED,
+            Self::Storage(_) => PORT_HIGH_SPEED,
+        };
+        PORT_CONNECTED | PORT_POLLING | PORT_POWER | speed | PORT_CONNECT_CHANGE
+    }
+}
+
+impl Stored for Device {
+    fn store(&mut self, state: &mut Archive) -> state::Result {
+        match self {
+            Self::Hid(hid) => hid.store(state),
+            // Une clé ne traverse pas une pause : elle est débranchée avant.
+            Self::Nothing | Self::Storage(_) => Ok(()),
+        }
+    }
+}
+
 struct Port {
     status: u32,
-    device: Hid,
+    device: Device,
 }
 stored!(Port { status, device });
 
@@ -286,8 +345,7 @@ impl Controller {
         self.pending = false;
         for port in &mut self.ports {
             port.device.reset();
-            port.status =
-                PORT_CONNECTED | PORT_POLLING | PORT_POWER | PORT_FULL_SPEED | PORT_CONNECT_CHANGE;
+            port.status = port.device.port_status();
         }
     }
 
@@ -407,7 +465,9 @@ impl Controller {
         port.status &= !(value & PORT_CHANGES);
         port.status = port.status & !PORT_WAKE | value & PORT_WAKE;
         let mut changed = false;
-        if value & PORT_RESET != 0 {
+        if matches!(port.device, Device::Nothing) {
+            // Rien à remettre en route.
+        } else if value & PORT_RESET != 0 {
             port.device.reset();
             port.status = port.status & !PORT_LINK | PORT_ENABLED | PORT_RESET_CHANGE;
             changed = true;
@@ -509,8 +569,151 @@ impl Controller {
             if slot.enabled && slot.endpoints[endpoint].state == ENDPOINT_STOPPED {
                 self.set_state(index, endpoint, ENDPOINT_RUNNING);
             }
-            self.transfer(index, endpoint);
+            let port = self.slots[index - 1].port;
+            match port.filter(|&port| self.holds_storage(port)) {
+                Some(_) if endpoint != CONTROL_ENDPOINT => self.exchange(index),
+                _ => self.transfer(index, endpoint),
+            }
         }
+    }
+
+    fn holds_storage(&self, port: usize) -> bool {
+        matches!(self.ports[port].device, Device::Storage(_))
+    }
+
+    /// Fait avancer les deux canaux d'une clé, tant que l'un débloque l'autre.
+    fn exchange(&mut self, id: usize) {
+        for _ in 0..MAX_BLOCKS {
+            let sent = self.bulk(id, BULK_OUT);
+            if !self.bulk(id, BULK_IN) && !sent {
+                return;
+            }
+        }
+    }
+
+    /// Traite les blocs confiés à un canal d'une clé. Vrai si l'un est terminé.
+    fn bulk(&mut self, id: usize, endpoint: usize) -> bool {
+        let mut progress = false;
+        for _ in 0..MAX_BLOCKS {
+            let slot = &mut self.slots[id - 1];
+            let Some(Device::Storage(storage)) = slot.port.map(|port| &mut self.ports[port].device)
+            else {
+                break;
+            };
+            let target = &mut slot.endpoints[endpoint];
+            if target.state != ENDPOINT_RUNNING {
+                break;
+            }
+            let Some(trb) = target.ring.peek(&self.memory) else {
+                break;
+            };
+            let kind = trb.kind();
+            let len = match kind {
+                TRB_NORMAL => trb.status & 0x1_FFFF,
+                _ => 0,
+            };
+            let mut moved = Ok(0);
+            if kind == TRB_NORMAL && endpoint == BULK_IN {
+                // Après la fin d'un envoi, le reste de la suite de blocs est vide.
+                if target.answer.is_none() {
+                    let Some(part) = storage.pull(len as usize) else {
+                        break;
+                    };
+                    moved = part.map(|(bytes, is_over)| {
+                        let place = GuestAddress(trb.parameter);
+                        let _ = self.memory.write_slice(&bytes, place);
+                        target.answer = is_over.then(Vec::new);
+                        bytes.len() as u32
+                    });
+                }
+            } else if kind == TRB_NORMAL {
+                if !storage.is_listening() {
+                    break;
+                }
+                let mut bytes = vec![0; len as usize];
+                if trb.control & TRB_IMMEDIATE != 0 {
+                    let direct = trb.parameter.to_le_bytes();
+                    bytes = direct[..direct.len().min(bytes.len())].to_vec();
+                } else {
+                    let place = GuestAddress(trb.parameter);
+                    let _ = self.memory.read_slice(&mut bytes, place);
+                }
+                moved = storage.push(&bytes).map(|()| len);
+            }
+            let left = len - moved.as_ref().copied().unwrap_or(0);
+            target.done += len - left;
+            let is_first_short = left > 0 && !target.short;
+            target.short |= left > 0;
+            let code = match (&moved, target.short) {
+                (Err(_), _) => STALLED,
+                (_, true) => SHORT_PACKET,
+                _ => SUCCESS,
+            };
+            let wanted = trb.control & TRB_ON_COMPLETION != 0
+                || code == STALLED
+                || is_first_short && trb.control & TRB_ON_SHORT != 0;
+            let (parameter, amount, flag) = match kind {
+                TRB_EVENT_DATA => (trb.parameter, target.done, TRB_IS_EVENT_DATA),
+                _ => (target.ring.address, left, 0),
+            };
+            if code != STALLED {
+                target.ring.advance();
+                progress = true;
+            }
+            if code == STALLED || trb.control & TRB_CHAIN == 0 {
+                (target.done, target.short, target.answer) = (0, false, None);
+            }
+            if code == STALLED {
+                self.set_state(id, endpoint, ENDPOINT_HALTED);
+            }
+            if wanted {
+                let origin = (endpoint as u32) << 16 | (id as u32) << 24;
+                self.post(
+                    parameter,
+                    code << 24 | amount & 0xFF_FFFF,
+                    TRB_TRANSFER_EVENT << 10 | origin | flag,
+                );
+            }
+        }
+        progress
+    }
+
+    /// Port libre pour une clé.
+    fn free_port(&self) -> Option<usize> {
+        let is_free = |&port: &usize| matches!(self.ports[port].device, Device::Nothing);
+        (FIRST_FREE_PORT..PORT_COUNT).find(is_free)
+    }
+
+    /// Branche ou débranche, et prévient l'invité.
+    fn set_device(&mut self, port: usize, device: Device) {
+        let place = &mut self.ports[port];
+        place.device = device;
+        let wake = place.status & PORT_WAKE;
+        place.status = place.device.port_status() | PORT_CONNECT_CHANGE | wake;
+        self.port_changed(port);
+        self.interrupt();
+    }
+
+    /// Un travail du disque branché sur ce port est terminé. Faux s'il n'y est plus.
+    fn job_done(&mut self, port: usize, ticket: u64, outcome: Outcome) -> bool {
+        let Device::Storage(storage) = &mut self.ports[port].device else {
+            return false;
+        };
+        if outcome.as_ref().is_err_and(storage::is_gone) {
+            self.set_device(port, Device::Nothing);
+            return false;
+        }
+        storage.finish(ticket, outcome);
+        if self.command & COMMAND_RUN != 0 {
+            for id in 1..=SLOT_COUNT {
+                let slot = &self.slots[id - 1];
+                if slot.enabled && slot.port == Some(port) {
+                    self.exchange(id);
+                }
+            }
+        }
+        self.interrupt();
+        true
     }
 
     fn read_u32(&self, addr: u64) -> Option<u32> {
@@ -695,8 +898,8 @@ impl Controller {
                 return;
             }
             let device = &mut self.ports[port].device;
-            if endpoint == INTERRUPT_ENDPOINT {
-                device.activate();
+            if let (Device::Hid(hid), INTERRUPT_ENDPOINT) = (&mut *device, endpoint) {
+                hid.activate();
             }
             let Some(trb) = target.ring.peek(&self.memory) else {
                 return;
@@ -712,7 +915,10 @@ impl Controller {
                 }
                 TRB_NORMAL if endpoint == INTERRUPT_ENDPOINT && target.answer.is_none() => {
                     // Un seul état par suite de blocs ; sinon, on attend.
-                    target.answer = device.next_report();
+                    target.answer = match device {
+                        Device::Hid(hid) => hid.next_report(),
+                        _ => None,
+                    };
                     if target.answer.is_none() {
                         return;
                     }
@@ -804,22 +1010,70 @@ pub struct Usb {
     controller: Arc<Mutex<Controller>>,
 }
 
+/// Prises USB d'une VM, où brancher des clés pendant qu'elle tourne.
+#[derive(Clone)]
+pub struct UsbPorts(Weak<Mutex<Controller>>);
+
+impl UsbPorts {
+    /// Branche un disque et renvoie le numéro de sa prise.
+    pub fn plug(&self, disk: UsbDisk) -> io::Result<usize> {
+        if disk.sector == 0 || disk.size < u64::from(disk.sector) {
+            return Err(io::Error::other("cette clé USB est vide ou illisible"));
+        }
+        let controller = self
+            .0
+            .upgrade()
+            .ok_or_else(|| io::Error::other("la VM est arrêtée"))?;
+        let mut controller = controller.lock().unwrap();
+        let port = controller
+            .free_port()
+            .ok_or_else(|| io::Error::other("les deux prises USB de la VM sont déjà occupées"))?;
+        let (storage, worker) = Storage::new(disk, port);
+        let owner = self.0.clone();
+        std::thread::Builder::new()
+            .name("cle usb".into())
+            .spawn(move || {
+                worker.run(|ticket, outcome| {
+                    owner.upgrade().is_some_and(|controller| {
+                        controller.lock().unwrap().job_done(port, ticket, outcome)
+                    })
+                });
+            })?;
+        controller.set_device(port, Device::Storage(storage));
+        Ok(port)
+    }
+
+    /// Débranche un disque. Ses dernières écritures se terminent ensuite.
+    pub fn unplug(&self, port: usize) {
+        if let Some(controller) = self.0.upgrade() {
+            let mut controller = controller.lock().unwrap();
+            if port < PORT_COUNT && controller.holds_storage(port) {
+                controller.set_device(port, Device::Nothing);
+            }
+        }
+    }
+
+    pub fn is_used(&self) -> bool {
+        self.0.upgrade().is_some_and(|controller| {
+            let controller = controller.lock().unwrap();
+            (0..PORT_COUNT).any(|port| controller.holds_storage(port))
+        })
+    }
+}
+
 impl Usb {
     pub const BAR_SIZE: u32 = 0x4000;
 
-    pub fn new(
-        memory: &GuestMemoryMmap,
-        interrupts: Arc<dyn InterruptController>,
-    ) -> (Self, Keyboard, Pointer) {
+    /// Contrôleur sans rien de branché.
+    pub fn new(memory: &GuestMemoryMmap, interrupts: Arc<dyn InterruptController>) -> Self {
         const RELEASE: usize = 0x60;
         let mut pci = PciConfig::new(VENDOR, DEVICE, CLASS);
         pci.set_bar_size(Self::BAR_SIZE);
         pci.set_byte(RELEASE, 0x30); // USB 3.0
         let msi = Msi::new(&mut pci, interrupts);
-        let queues = [Kind::Keyboard, Kind::Pointer].map(|kind| (kind, Arc::default()));
-        let ports = queues.clone().map(|(kind, queue)| Port {
+        let ports = [(); PORT_COUNT].map(|()| Port {
             status: 0,
-            device: Hid::new(kind, queue),
+            device: Device::Nothing,
         });
         let mut controller = Controller {
             memory: memory.clone(),
@@ -845,10 +1099,22 @@ impl Usb {
         };
         controller.reset();
         let controller = Arc::new(Mutex::new(controller));
-        for (port, (_, queue)) in queues.iter().enumerate() {
+        Self { pci, controller }
+    }
+
+    pub fn ports(&self) -> UsbPorts {
+        UsbPorts(Arc::downgrade(&self.controller))
+    }
+
+    /// Branche un clavier et une tablette, avant le démarrage.
+    pub fn attach_input(&mut self) -> (Keyboard, Pointer) {
+        let queues = [Kind::Keyboard, Kind::Pointer].map(|kind| (kind, Arc::default()));
+        for (port, (kind, queue)) in queues.iter().enumerate() {
             let queue: &Arc<EventQueue> = queue;
+            let device = Device::Hid(Hid::new(*kind, queue.clone()));
+            self.controller.lock().unwrap().set_device(port, device);
             // Référence faible : le contrôleur possède déjà la file.
-            let controller = Arc::downgrade(&controller);
+            let controller = Arc::downgrade(&self.controller);
             queue.on_event(move || {
                 if let Some(controller) = controller.upgrade() {
                     controller.lock().unwrap().input_ready(port);
@@ -856,8 +1122,7 @@ impl Usb {
             });
         }
         let [(_, keyboard), (_, pointer)] = queues;
-        let this = Self { pci, controller };
-        (this, Keyboard(keyboard), Pointer(pointer))
+        (Keyboard(keyboard), Pointer(pointer))
     }
 }
 
@@ -888,6 +1153,11 @@ impl PciDevice for Usb {
 
     fn store(&mut self, state: &mut Archive) -> state::Result {
         let mut controller = self.controller.lock().unwrap();
+        for port in FIRST_FREE_PORT..PORT_COUNT {
+            if controller.holds_storage(port) {
+                controller.set_device(port, Device::Nothing);
+            }
+        }
         controller.store(state)?;
         if !state.is_loading() {
             // Une touche ne doit plus rien écrire dans la mémoire de l'invité.
@@ -926,7 +1196,8 @@ mod tests {
         fn new() -> Self {
             let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
             let recorder = Arc::new(Recorder::default());
-            let (usb, keyboard, _) = Usb::new(&memory, recorder);
+            let mut usb = Usb::new(&memory, recorder);
+            let (keyboard, _) = usb.attach_input();
             let mut this = Self {
                 usb,
                 keyboard,
@@ -1050,6 +1321,193 @@ mod tests {
         assert_eq!(driver.event(), Some((REPORTS, SUCCESS, 0, kind)));
         let report: [u8; 8] = driver.memory.read_obj(GuestAddress(DATA)).unwrap();
         assert_eq!(report, [0, 0, 4, 0, 0, 0, 0, 0]);
+    }
+
+    /// Parle à une clé comme un pilote : canaux 4 (vers elle) et 3 (retour).
+    struct Stick {
+        driver: Driver,
+        out: u64,
+        back: u64,
+        tag: u32,
+    }
+
+    impl Stick {
+        const COMMAND: u64 = 0xA000;
+        const OUT: u64 = 0xB000;
+        const BACK: u64 = 0xC000;
+
+        fn new(disk: UsbDisk) -> (Self, UsbPorts) {
+            let mut driver = Driver::new();
+            while driver.event().is_some() {}
+            let ports = driver.usb.ports();
+            assert!(!ports.is_used());
+            assert_eq!(ports.plug(disk).unwrap(), 2);
+            assert!(ports.is_used());
+            assert_eq!(driver.event().unwrap().0, 3 << 24);
+            let status = driver.usb.controller.lock().unwrap().read(PORTS + 32);
+            assert_eq!(status & (0xF << 10 | 1), PORT_HIGH_SPEED | PORT_CONNECTED);
+            driver.write(PORTS + 32, PORT_RESET.into());
+            driver.event().unwrap();
+            assert_eq!(driver.command(0, TRB_ENABLE_SLOT << 10), SUCCESS);
+            driver.poke(INPUT, 0b11 << 32);
+            driver.poke(INPUT + 0x20, 3 << 16 << 32 | 1 << 27);
+            driver.poke(INPUT + 0x48, CONTROL | 1);
+            let address = TRB_ADDRESS_DEVICE << 10 | 1 << 24;
+            assert_eq!(driver.command(INPUT, address), SUCCESS);
+            driver.poke(INPUT, 0b11 << BULK_IN << 32);
+            driver.poke(INPUT + 0x20 * 4 + 8, Self::BACK | 1);
+            driver.poke(INPUT + 0x20 * 5 + 8, Self::OUT | 1);
+            let configure = TRB_CONFIGURE_ENDPOINT << 10 | 1 << 24;
+            assert_eq!(driver.command(INPUT, configure), SUCCESS);
+            let this = Self {
+                driver,
+                out: Self::OUT,
+                back: Self::BACK,
+                tag: 0,
+            };
+            (this, ports)
+        }
+
+        /// Le travail du disque se fait dans un autre thread.
+        fn event(&mut self) -> (u64, u32, u32, u32) {
+            let started = std::time::Instant::now();
+            loop {
+                let controller = self.driver.usb.controller.clone();
+                let _still = controller.lock().unwrap();
+                if let Some(event) = self.driver.event() {
+                    return event;
+                }
+                assert!(started.elapsed().as_secs() < 10, "aucune réponse");
+                drop(_still);
+                std::thread::yield_now();
+            }
+        }
+
+        fn give(&mut self, len: u32, at: u64) {
+            let normal = TRB_NORMAL << 10 | TRB_ON_COMPLETION;
+            let mut out = self.out;
+            self.driver.put(&mut out, at, len, normal);
+            self.out = out;
+            self.driver.doorbell(1, BULK_OUT as u32);
+        }
+
+        fn take(&mut self, len: u32, at: u64) -> (u32, u32) {
+            let normal = TRB_NORMAL << 10 | TRB_ON_COMPLETION | TRB_ON_SHORT;
+            let mut back = self.back;
+            self.driver.put(&mut back, at, len, normal);
+            self.back = back;
+            self.driver.doorbell(1, BULK_IN as u32);
+            let (_, code, left, _) = self.event();
+            (code, len - left)
+        }
+
+        /// Envoie une commande SCSI, ses données, puis rend son état et son reste.
+        fn run(&mut self, block: &[u8], len: u32, write: bool) -> (u8, u32) {
+            self.tag += 1;
+            let mut command = [0; 31];
+            command[..4].copy_from_slice(b"USBC");
+            command[4..8].copy_from_slice(&self.tag.to_le_bytes());
+            command[8..12].copy_from_slice(&len.to_le_bytes());
+            command[12] = u8::from(!write) << 7;
+            command[14] = block.len() as u8;
+            command[15..15 + block.len()].copy_from_slice(block);
+            let place = GuestAddress(Self::COMMAND);
+            self.driver.memory.write_slice(&command, place).unwrap();
+            self.give(31, Self::COMMAND);
+            assert_eq!(self.event().1, SUCCESS);
+            if len > 0 && write {
+                self.give(len, DATA);
+                assert_eq!(self.event().1, SUCCESS);
+            } else if len > 0 {
+                assert_eq!(self.take(len, DATA), (SUCCESS, len));
+            }
+            assert_eq!(self.take(64, Self::COMMAND), (SHORT_PACKET, 13));
+            let mut status = [0; 13];
+            self.driver.memory.read_slice(&mut status, place).unwrap();
+            assert_eq!(status[..4], *b"USBS");
+            assert_eq!(status[4..8], self.tag.to_le_bytes());
+            let residue = [status[8], status[9], status[10], status[11]];
+            (status[12], u32::from_le_bytes(residue))
+        }
+
+        fn data<const N: usize>(&self) -> [u8; N] {
+            let mut data = [0; N];
+            let place = GuestAddress(DATA);
+            self.driver.memory.read_slice(&mut data, place).unwrap();
+            data
+        }
+    }
+
+    #[test]
+    fn a_stick_is_read_written_and_given_back() {
+        let path = std::env::temp_dir().join(format!("kernos-cle-{}", std::process::id()));
+        let mut content = vec![0; 64 * 512];
+        content[512..516].copy_from_slice(b"un  ");
+        std::fs::write(&path, &content).unwrap();
+        let (tx, released) = std::sync::mpsc::channel();
+        let disk = |read_only| {
+            let tx = tx.clone();
+            UsbDisk {
+                file: std::fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .unwrap(),
+                size: content.len() as u64,
+                sector: 512,
+                read_only,
+                name: "Clé d'essai".into(),
+                on_release: Box::new(move |_| tx.send(()).unwrap()),
+            }
+        };
+        let (mut stick, ports) = Stick::new(disk(false));
+        // Une réponse plus courte que demandée est complétée.
+        assert_eq!(stick.run(&[0x12, 0, 0, 0, 64, 0], 64, false), (0, 28));
+        assert_eq!(stick.data::<16>()[8..14], *b"Kernos");
+        assert_eq!(
+            stick.run(&[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, false),
+            (0, 0)
+        );
+        assert_eq!(stick.data(), [0, 0, 0, 63, 0, 0, 2, 0]);
+        let read = [0x28, 0, 0, 0, 0, 1, 0, 0, 2, 0];
+        assert_eq!(stick.run(&read, 1024, false), (0, 0));
+        assert_eq!(stick.data::<4>(), *b"un  ");
+        let text = GuestAddress(DATA);
+        stick.driver.memory.write_slice(b"deux", text).unwrap();
+        let write = [0x2A, 0, 0, 0, 0, 5, 0, 0, 1, 0];
+        assert_eq!(stick.run(&write, 512, true), (0, 0));
+        assert_eq!(
+            stick.run(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, true),
+            (0, 0)
+        );
+        assert_eq!(std::fs::read(&path).unwrap()[5 * 512..][..4], *b"deux");
+
+        // Au-delà de la fin : refusé, avec sa raison.
+        let beyond = [0x28, 0, 0, 0, 0, 63, 0, 0, 2, 0];
+        assert_eq!(stick.run(&beyond, 1024, false), (1, 1024));
+        assert_eq!(stick.run(&[3, 0, 0, 0, 18, 0], 18, false), (0, 0));
+        let sense = stick.data::<18>();
+        assert_eq!((sense[2], sense[12]), (5, 0x21));
+        // Sens contraire à la commande, puis commande inconnue.
+        assert_eq!(stick.run(&write, 512, false).0, 2);
+        assert_eq!(stick.run(&[0xFF; 6], 0, false).0, 1);
+
+        // Une commande illisible bloque les canaux.
+        stick.give(31, DATA);
+        assert_eq!(stick.event().1, STALLED);
+
+        assert_eq!(released.try_recv().ok(), None);
+        ports.unplug(2);
+        released.recv().unwrap();
+        assert!(!ports.is_used());
+
+        let (mut stick, _ports) = Stick::new(disk(true));
+        assert_eq!(stick.run(&write, 512, true).0, 1);
+        assert_eq!(stick.run(&[3, 0, 0, 0, 18, 0], 18, false), (0, 0));
+        assert_eq!(stick.data::<18>()[12], 0x27);
+        drop((stick, _ports));
+        released.recv().unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

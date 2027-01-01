@@ -2,18 +2,23 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::address::{Address, Mac, Subnet};
+use crate::address::{Address, Address6, Mac, Subnet, Subnet6};
 use crate::filter::{Acl, Rule};
+use crate::routing::{Eigrp, Ospf, Rip};
 
 const SWITCH_PORTS: u8 = 8;
 const ROUTER_PORTS: u8 = 4;
 /// VLAN de départ de tous les ports, et des trames sans étiquette d'un trunk.
 pub const NATIVE_VLAN: u16 = 1;
+/// Port fictif des interfaces loopback : aucun câble ne peut y être.
+const LOOPBACK_PORT: u8 = 0xFF;
+/// Port fictif par lequel un switch parle en son nom.
+pub const OWN_PORT: u8 = 0xFE;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Topology {
@@ -36,6 +41,8 @@ pub struct Device {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
+// Un labo a trop peu d'appareils pour que leur taille compte.
+#[expect(clippy::large_enum_variant)]
 pub enum Kind {
     Pc(Pc),
     Switch(Switch),
@@ -60,6 +67,9 @@ pub struct Pc {
     pub address: Option<Address>,
     pub gateway: Option<Ipv4Addr>,
     pub dns: Option<Ipv4Addr>,
+    /// Sans adresse IPv6, elle se complète avec le réseau qu'annonce un routeur.
+    pub address6: Option<Address6>,
+    pub gateway6: Option<Ipv6Addr>,
 }
 
 /// Un service sans contenu n'écoute pas.
@@ -112,6 +122,18 @@ pub struct Switch {
     pub ports: Vec<SwitchPort>,
     /// Triés par numéro.
     pub vlans: Vec<Vlan>,
+    /// Ses propres adresses, pour l'administrer. Triées par VLAN.
+    #[serde(default)]
+    pub svis: Vec<Svi>,
+    pub gateway: Option<Ipv4Addr>,
+}
+
+/// Interface d'un switch dans un VLAN.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Svi {
+    pub vlan: u16,
+    pub address: Option<Address>,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,15 +164,96 @@ pub struct Router {
     pub interfaces: Vec<Interface>,
     #[serde(default)]
     pub routes: Vec<Route>,
+    /// Transmet l'IPv6, et l'annonce aux appareils voisins.
+    #[serde(default)]
+    pub unicast6: bool,
+    #[serde(default)]
+    pub routes6: Vec<Route6>,
     #[serde(default)]
     pub dhcp: DhcpServer,
     #[serde(default)]
     pub acls: Vec<Acl>,
+    pub rip: Option<Rip>,
+    pub ospf: Option<Ospf>,
+    pub eigrp: Option<Eigrp>,
+    #[serde(default)]
+    pub nat: Nat,
+}
+
+/// Réglages de la traduction d'adresses.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Nat {
+    #[serde(default)]
+    pub pools: Vec<NatPool>,
+    #[serde(default)]
+    pub rules: Vec<NatRule>,
+    #[serde(default)]
+    pub statics: Vec<NatStatic>,
+}
+
+/// Adresses publiques à donner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NatPool {
+    pub name: String,
+    pub mask: Ipv4Addr,
+    pub range: Range,
+}
+
+/// Traduit les adresses que choisit une liste.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NatRule {
+    pub list: String,
+    /// Plusieurs appareils partagent une adresse.
+    pub overload: bool,
+    pub to: NatTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NatTarget {
+    /// Adresse de l'interface de ce nom.
+    Interface(String),
+    Pool(String),
+}
+
+/// Adresse publique toujours donnée au même appareil.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NatStatic {
+    pub local: Ipv4Addr,
+    pub global: Ipv4Addr,
+    /// Un seul port est alors redirigé.
+    pub ports: Option<NatPorts>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NatPorts {
+    pub tcp: bool,
+    pub local: u16,
+    pub global: u16,
+}
+
+impl NatPorts {
+    pub fn protocol(self) -> &'static str {
+        match self.tcp {
+            true => "tcp",
+            false => "udp",
+        }
+    }
+}
+
+/// Côté d'une interface pour la traduction d'adresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NatSide {
+    Inside,
+    Outside,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Interface {
     pub port: u8,
+    /// Numéro de l'interface loopback : elle n'a pas de câble et marche toujours.
+    pub loopback: Option<u16>,
     /// Numéro de la sous-interface.
     pub sub: Option<u16>,
     /// VLAN de la sous-interface.
@@ -162,12 +265,36 @@ pub struct Interface {
     /// Listes qui filtrent ce qui entre et ce qui sort par ici.
     pub acl_in: Option<String>,
     pub acl_out: Option<String>,
+    pub nat: Option<NatSide>,
+    /// Coût pour OSPF, à la place de celui d'un câble gigabit.
+    pub ospf_cost: Option<u16>,
+    /// Débit annoncé, en kbit/s, et délai, en dizaines de microsecondes : ils
+    /// servent au choix des routes et ne ralentissent rien.
+    pub bandwidth: Option<u32>,
+    pub delay: Option<u32>,
+    #[serde(default)]
+    pub addresses6: Vec<Address6>,
+    /// Adresse de lien local choisie à la main.
+    pub local6: Option<Ipv6Addr>,
+    /// Parle IPv6 même sans adresse globale.
+    #[serde(default)]
+    pub enabled6: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Route {
     pub to: Subnet,
     pub via: Ipv4Addr,
+    /// Distance administrative, si ce n'est pas 1 : la plus petite l'emporte.
+    pub distance: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Route6 {
+    pub to: Subnet6,
+    pub via: Ipv6Addr,
+    /// Nom de l'interface de sortie, qu'une adresse de lien local ne dit pas.
+    pub interface: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -223,6 +350,8 @@ impl Kind {
                 id: NATIVE_VLAN,
                 name: "default".into(),
             }],
+            svis: Vec::new(),
+            gateway: None,
         })
     }
 
@@ -235,8 +364,14 @@ impl Kind {
         Self::Router(Router {
             interfaces: (0..ROUTER_PORTS).map(interface).collect(),
             routes: Vec::new(),
+            unicast6: false,
+            routes6: Vec::new(),
             dhcp: DhcpServer::default(),
             acls: Vec::new(),
+            rip: None,
+            ospf: None,
+            eigrp: None,
+            nat: Nat::default(),
         })
     }
 
@@ -346,18 +481,84 @@ impl Switch {
         self.vlans.retain(|vlan| vlan.id != id);
         Ok(())
     }
+
+    /// Interface du switch dans ce VLAN, créée si elle manque. Celle du VLAN 1 est
+    /// éteinte au départ, comme sur un vrai switch.
+    pub fn open_svi(&mut self, vlan: u16) -> &mut Svi {
+        let place = self.svis.binary_search_by_key(&vlan, |svi| svi.vlan);
+        let place = place.unwrap_or_else(|place| {
+            let svi = Svi {
+                vlan,
+                address: None,
+                enabled: vlan != NATIVE_VLAN,
+            };
+            self.svis.insert(place, svi);
+            place
+        });
+        &mut self.svis[place]
+    }
+
+    /// Refuse deux interfaces sur un même réseau.
+    pub fn set_address(&mut self, vlan: u16, address: Address) -> Result<(), String> {
+        for svi in self.svis.iter().filter(|svi| svi.vlan != vlan) {
+            let used = svi.address.map(Address::subnet);
+            if used.is_some_and(|used| used.overlaps(address.subnet())) {
+                let (subnet, vlan) = (address.subnet(), svi.vlan);
+                return Err(format!("{subnet} chevauche le réseau du VLAN {vlan}"));
+            }
+        }
+        self.open_svi(vlan).address = Some(address);
+        Ok(())
+    }
 }
 
 impl Interface {
+    pub fn loopback(number: u16) -> Self {
+        Self {
+            port: LOOPBACK_PORT,
+            loopback: Some(number),
+            enabled: true,
+            ..Self::default()
+        }
+    }
+
     pub fn name(&self) -> String {
-        match self.sub {
-            Some(sub) => format!("G0/{}.{sub}", self.port),
-            None => format!("G0/{}", self.port),
+        match (self.loopback, self.sub) {
+            (Some(number), _) => format!("Lo{number}"),
+            (None, Some(sub)) => format!("G0/{}.{sub}", self.port),
+            (None, None) => format!("G0/{}", self.port),
+        }
+    }
+
+    pub fn speaks6(&self) -> bool {
+        self.enabled6 || self.local6.is_some() || !self.addresses6.is_empty()
+    }
+
+    /// Adresse de lien local, choisie ou tirée de sa MAC.
+    pub fn local_address(&self, device: u32) -> Ipv6Addr {
+        let usual = || Mac::of(device, self.port).local_address();
+        self.local6.unwrap_or_else(usual)
+    }
+
+    /// Lit une adresse pour cette interface : un /32 n'a de sens que sur une loopback.
+    pub fn parse_address(&self, text: &str) -> Result<Address, String> {
+        match self.loopback {
+            Some(_) => Address::loopback(text),
+            None => text.parse(),
         }
     }
 }
 
 impl Router {
+    /// Place de cette interface loopback, créée si elle manque.
+    pub fn open_loopback(&mut self, number: u16) -> usize {
+        let same = |i: &Interface| i.loopback == Some(number);
+        self.interfaces.iter().position(same).unwrap_or_else(|| {
+            self.interfaces.push(Interface::loopback(number));
+            self.interfaces.len() - 1
+        })
+    }
+
     /// Refuse deux interfaces sur un même réseau : le routeur ne saurait choisir.
     pub fn set_address(&mut self, index: usize, address: Address) -> Result<(), String> {
         for (other, interface) in self.interfaces.iter().enumerate() {
@@ -372,10 +573,41 @@ impl Router {
         Ok(())
     }
 
-    pub fn add_route(&mut self, route: Route) {
-        if !self.routes.contains(&route) {
-            self.routes.push(route);
+    /// Refuse deux interfaces sur un même réseau.
+    pub fn add_address6(&mut self, index: usize, address: Address6) -> Result<(), String> {
+        for (other, interface) in self.interfaces.iter().enumerate() {
+            let mut used = interface.addresses6.iter().map(|used| used.subnet());
+            if other != index
+                && let Some(subnet) = used.find(|used| *used == address.subnet())
+            {
+                let name = interface.name();
+                return Err(format!("{subnet} est déjà le réseau de {name}"));
+            }
         }
+        let addresses = &mut self.interfaces[index].addresses6;
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+        Ok(())
+    }
+
+    /// Une adresse de lien local ne suffit pas à dire par où passer.
+    pub fn add_route6(&mut self, route: Route6) -> Result<(), String> {
+        if route.via.is_unicast_link_local() && route.interface.is_none() {
+            return Err(format!(
+                "{} est de lien local : donnez aussi l'interface de sortie, comme G0/1",
+                route.via
+            ));
+        }
+        self.routes6.retain(|known| *known != route);
+        self.routes6.push(route);
+        Ok(())
+    }
+
+    pub fn add_route(&mut self, route: Route) {
+        self.routes
+            .retain(|known| (known.to, known.via) != (route.to, route.via));
+        self.routes.push(route);
     }
 
     pub fn acl(&self, name: &str) -> Option<&Acl> {
@@ -416,14 +648,23 @@ impl DhcpServer {
     }
 
     pub fn is_excluded(&self, ip: Ipv4Addr) -> bool {
-        let is_in = |range: &Range| (range.first..=range.last).contains(&ip);
-        self.excluded.iter().any(is_in)
+        self.excluded.iter().any(|range| range.contains(ip))
     }
 
     pub fn exclude(&mut self, range: Range) {
         if !self.excluded.contains(&range) {
             self.excluded.push(range);
         }
+    }
+}
+
+impl Range {
+    pub fn contains(self, ip: Ipv4Addr) -> bool {
+        (self.first..=self.last).contains(&ip)
+    }
+
+    pub fn addresses(self) -> impl Iterator<Item = Ipv4Addr> {
+        (self.first.to_bits()..=self.last.to_bits()).map(Ipv4Addr::from_bits)
     }
 }
 
@@ -462,7 +703,8 @@ impl Device {
             Kind::Pc(card) | Kind::Server(Server { card, .. }) => {
                 card.address.into_iter().collect()
             }
-            Kind::Switch(_) | Kind::Vm(_) => Vec::new(),
+            Kind::Vm(_) => Vec::new(),
+            Kind::Switch(switch) => switch.svis.iter().filter_map(|svi| svi.address).collect(),
             Kind::Router(router) => router.interfaces.iter().filter_map(|i| i.address).collect(),
         }
     }
@@ -564,6 +806,26 @@ impl Topology {
     pub fn peer(&self, end: End) -> Option<End> {
         let link = self.link_at(end)?;
         link.other(end).filter(|_| self.is_up(link))
+    }
+
+    /// Vrai si cette interface d'un routeur peut servir.
+    pub fn is_ready(&self, device: u32, interface: &Interface) -> bool {
+        let port = interface.port;
+        // Sans VLAN, une sous-interface ne reçoit rien.
+        let is_set = interface.sub.is_none() || interface.vlan.is_some();
+        let is_linked =
+            || interface.loopback.is_some() || self.peer(End { device, port }).is_some();
+        interface.enabled && is_set && is_linked()
+    }
+
+    /// Vrai si cette interface d'un switch peut servir : il faut un port en service
+    /// dans son VLAN.
+    pub fn is_svi_ready(&self, device: u32, switch: &Switch, svi: &Svi) -> bool {
+        let is_live = |(port, settings): (u8, &SwitchPort)| {
+            settings.carries(svi.vlan) && self.peer(End { device, port }).is_some()
+        };
+        let mut ports = (0..).zip(&switch.ports);
+        svi.enabled && switch.has_vlan(svi.vlan) && ports.any(is_live)
     }
 
     /// Ports coupés pour casser les boucles entre switchs, comme le fait STP : un

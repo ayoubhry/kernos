@@ -1,4 +1,5 @@
-//! Instantanés du disque d'une VM éteinte.
+//! Instantanés d'une VM : son disque et, si elle n'est pas éteinte, sa mémoire. Une
+//! VM en marche se met pour cela en pause, puis reprend aussitôt.
 //!
 //! Le disque garde toujours le même nom. Prendre un instantané fige son fichier
 //! sous un autre nom et pose dessus une couche vide, qui devient le disque. Chaque
@@ -14,7 +15,10 @@ use std::{fs, io, thread};
 use serde::{Deserialize, Serialize};
 use vmm_core::DiskImage;
 
-use super::{Activity, Machine, TPM_FILE, copy_or_remove};
+use super::{
+    Activity, Config, Files, Machine, Networks, PAUSE_FILE, Status, TPM_FILE, copy_or_remove,
+    paused_size,
+};
 use crate::journal::now;
 use crate::session::Repaint;
 
@@ -28,6 +32,24 @@ pub struct Snapshot {
     pub created: String,
     /// À côté du disque.
     file: String,
+    /// Réglages de la VM, au format de `vm.toml`, si l'instantané contient sa
+    /// mémoire : elle ne peut reprendre qu'avec le même matériel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<String>,
+}
+
+impl Snapshot {
+    /// Vrai si la VM y reprendra avec ses programmes ouverts.
+    pub fn is_live(&self) -> bool {
+        self.settings.is_some()
+    }
+}
+
+/// Instantané demandé à une VM en marche, qui se met d'abord en pause.
+pub struct Pending {
+    name: String,
+    /// Faux si l'utilisateur a entre-temps demandé l'arrêt ou la pause.
+    pub resume: bool,
 }
 
 impl Machine {
@@ -39,7 +61,54 @@ impl Machine {
     }
 
     pub fn take_snapshot(&mut self, name: &str, repaint: &Repaint) -> Result<(), String> {
+        if self.status() == Status::Running {
+            if !self.can_pause() {
+                return Err("une VM avec l'accélération 3D doit d'abord être éteinte".into());
+            }
+            self.check_list()?;
+            self.pending = Some(Pending {
+                name: name.to_owned(),
+                resume: true,
+            });
+            self.pause();
+            return Ok(());
+        }
         self.check_ready()?;
+        let taken = self.freeze(name);
+        self.tidy(repaint);
+        taken
+    }
+
+    /// La VM s'est mise en pause pour cet instantané.
+    pub(super) fn finish_snapshot(
+        &mut self,
+        pending: &Pending,
+        files: &Files,
+        networks: &mut Networks,
+        repaint: &Repaint,
+    ) -> Result<(), String> {
+        // Même sans instantané, la VM reprend son travail.
+        if let Err(error) = self.freeze(&pending.name) {
+            self.report(error);
+        }
+        self.usage = None;
+        if pending.resume {
+            return self.boot(files, networks, repaint);
+        }
+        self.window = None;
+        Ok(())
+    }
+
+    /// Fige l'état d'une VM éteinte ou en pause.
+    fn freeze(&mut self, name: &str) -> Result<(), String> {
+        let settings = match self.paused {
+            Some(_) => {
+                let mut config = self.config.clone();
+                config.snapshots.clear();
+                Some(toml::to_string(&config).map_err(|e| e.to_string())?)
+            }
+            None => None,
+        };
         let disk = self.disk();
         let error = |e: io::Error| format!("création de l'instantané impossible : {e}");
         let number = next_number(&disk).map_err(error)?;
@@ -47,6 +116,7 @@ impl Machine {
         // Le fichier a un instant deux noms : le disque ne manque jamais.
         fs::hard_link(&disk, &frozen)
             .and_then(|()| copy_or_remove(&self.dir.join(TPM_FILE), &tpm_path(&frozen)))
+            .and_then(|()| link_or_remove(&self.dir.join(PAUSE_FILE), &state_path(&frozen)))
             .and_then(|()| {
                 replace_with_layer(&disk, &frozen, number + 1).inspect_err(|_| {
                     let _ = fs::remove_file(&frozen);
@@ -57,6 +127,7 @@ impl Machine {
             name: name.trim().to_owned(),
             created: local_time(),
             file: file_name(&frozen).to_string_lossy().into_owned(),
+            settings,
         });
         let saved = self.save();
         match saved {
@@ -67,30 +138,53 @@ impl Machine {
             // Absent de la liste, il sera fondu dans le disque au rangement.
             Err(_) => drop(self.config.snapshots.pop()),
         }
-        self.tidy(repaint);
         saved
     }
 
-    /// Remet le disque dans l'état d'un instantané. Ce qui a changé depuis est
-    /// perdu ; l'instantané reste.
+    /// Remet la VM dans l'état d'un instantané : éteinte, ou en pause s'il contient
+    /// sa mémoire. Ce qui a changé depuis est perdu ; l'instantané reste.
     pub fn restore_snapshot(&mut self, index: usize, repaint: &Repaint) -> Result<(), String> {
         self.check_ready()?;
         let disk = self.disk();
-        let frozen = disk.with_file_name(&self.config.snapshots[index].file);
+        let snapshot = &self.config.snapshots[index];
+        let frozen = disk.with_file_name(&snapshot.file);
+        let settings = snapshot.settings.as_ref();
+        let settings = settings.map(|text| toml::from_str::<Config>(text));
+        let settings = settings
+            .transpose()
+            .map_err(|e| format!("réglages de l'instantané illisibles : {e}"))?;
+        if settings.is_some() && !state_path(&frozen).is_file() {
+            return Err("le fichier qui garde la mémoire de cet instantané a disparu".into());
+        }
         next_number(&disk)
             .and_then(|number| replace_with_layer(&disk, &frozen, number))
             .and_then(|()| copy_or_remove(&tpm_path(&frozen), &self.dir.join(TPM_FILE)))
+            .and_then(|()| link_or_remove(&state_path(&frozen), &self.dir.join(PAUSE_FILE)))
             .map_err(|e| format!("retour à l'instantané impossible : {e}"))?;
         let name = &self.config.snapshots[index].name;
         self.journal
             .write(&format!("Retour à l'instantané « {name} »"));
+        self.paused = paused_size(&self.dir);
+        let saved = match settings {
+            Some(settings) => {
+                let current = self.config.clone();
+                self.config = Config {
+                    name: current.name,
+                    disk: current.disk,
+                    snapshots: current.snapshots,
+                    ..settings
+                };
+                self.save()
+            }
+            None => Ok(()),
+        };
         // Leur contenu ne correspond plus au disque.
         self.terminal = None;
         self.screen = None;
         self.window = None;
         self.restart_pending = false;
         self.tidy(repaint);
-        Ok(())
+        saved
     }
 
     /// Le disque et les autres instantanés ne changent pas.
@@ -108,9 +202,17 @@ impl Machine {
     }
 
     fn check_ready(&self) -> Result<(), String> {
-        if let Some(reason) = self.lock_reason() {
-            return Err(reason.into());
+        if self.is_active() {
+            return Err("éteignez d'abord la VM, ou mettez-la en pause".into());
         }
+        self.check_list()?;
+        // Échoue si un autre programme utilise ce disque.
+        DiskImage::open(&self.disk(), false)
+            .map(drop)
+            .map_err(|e| format!("disque inutilisable : {e}"))
+    }
+
+    fn check_list(&self) -> Result<(), String> {
         if !self.config.installed {
             return Err("cette VM n'est pas entièrement installée".into());
         }
@@ -120,10 +222,7 @@ impl Machine {
                 "les instantanés ont changé dans une autre fenêtre ; relancez Kernos".into(),
             );
         }
-        // Échoue si un autre programme utilise ce disque.
-        DiskImage::open(&self.disk(), false)
-            .map(drop)
-            .map_err(|e| format!("disque inutilisable : {e}"))
+        Ok(())
     }
 
     /// Libère en arrière-plan la place de ce qui ne sert plus.
@@ -135,7 +234,7 @@ impl Machine {
         let repaint = repaint.clone();
         let (tx, rx) = channel();
         thread::spawn(move || {
-            let result = remove_unlisted_chips(&disk, &listed);
+            let result = remove_unlisted_companions(&disk, &listed);
             let result = result.and_then(|()| tidy(&disk, &listed)).map_err(|e| {
                 format!(
                     "la place des anciens instantanés n'a pas pu être libérée : {e}. La VM \
@@ -162,6 +261,28 @@ fn frozen_path(disk: &Path, number: u64) -> PathBuf {
 /// Puce TPM telle qu'elle était avec ce fichier figé.
 fn tpm_path(frozen: &Path) -> PathBuf {
     frozen.with_extension("tpm")
+}
+
+/// Mémoire de la VM telle qu'elle était avec ce fichier figé.
+fn state_path(frozen: &Path) -> PathBuf {
+    frozen.with_extension("etat")
+}
+
+/// Donne à `to` le contenu de `from`, sans le copier, ou le retire si `from`
+/// n'existe pas. Ces fichiers ne sont jamais modifiés, seulement remplacés.
+fn link_or_remove(from: &Path, to: &Path) -> io::Result<()> {
+    remove_if_present(to)?;
+    match fs::hard_link(from, to) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Remplace d'un coup le disque par une couche vide posée sur `frozen`.
@@ -201,6 +322,7 @@ pub fn allocated(disk: &Path) -> io::Result<u64> {
     for (_, path) in frozen_files(disk)? {
         // Un rangement en cours peut retirer un fichier entre-temps.
         total += DiskImage::usage(&path).map_or(0, |(_, used)| used);
+        total += fs::metadata(state_path(&path)).map_or(0, |state| state.len());
     }
     Ok(total)
 }
@@ -224,22 +346,20 @@ pub fn remove(disk: &Path) -> io::Result<()> {
     };
     let frozen = frozen.into_iter().map(|(_, path)| path);
     for path in std::iter::once(disk.to_owned()).chain(frozen) {
-        match fs::remove_file(path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        remove_if_present(&state_path(&path))?;
+        remove_if_present(&path)?;
     }
     Ok(())
 }
 
-/// Efface les puces TPM des instantanés supprimés.
-fn remove_unlisted_chips(disk: &Path, listed: &HashSet<OsString>) -> io::Result<()> {
+/// Efface les puces TPM et les mémoires des instantanés supprimés.
+fn remove_unlisted_companions(disk: &Path, listed: &HashSet<OsString>) -> io::Result<()> {
     for entry in fs::read_dir(disk.parent().unwrap_or(Path::new(".")))? {
         let path = entry?.path();
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let number = stem.rsplit_once('-').and_then(|(_, n)| n.parse().ok());
         if let Some(frozen) = number.map(|number| frozen_path(disk, number))
-            && path == tpm_path(&frozen)
+            && [tpm_path(&frozen), state_path(&frozen)].contains(&path)
             && !listed.contains(&file_name(&frozen))
         {
             fs::remove_file(path)?;
@@ -415,6 +535,62 @@ mod tests {
         let kept = fs::read_dir(&dir).unwrap().flatten();
         let kept = kept.filter(|e| e.file_name().to_string_lossy().starts_with("disque-"));
         assert_eq!(kept.count(), 0);
+    }
+
+    #[test]
+    fn a_paused_machine_comes_back_with_its_memory_and_settings() {
+        let mut bench = Bench::new("memoire");
+        let pause = bench.machine().dir.join(PAUSE_FILE);
+        let date = |bench: &mut Bench| {
+            let file = fs::metadata(bench.machine().disk()).unwrap();
+            file.modified().unwrap()
+        };
+        bench.write(b"un  ");
+        bench.take("Éteinte");
+        bench.write(b"deux");
+        fs::write(&pause, "memoire").unwrap();
+        bench.library = open(&bench.root.0);
+        let old = date(&mut bench);
+        thread::sleep(std::time::Duration::from_millis(50));
+        bench.take("En pause");
+        assert!(bench.machine().status() == Status::Paused);
+        // Sinon, la reprise refuserait ce disque.
+        assert_eq!(date(&mut bench), old);
+        let live = |bench: &mut Bench| {
+            let snapshots = bench.machine().config.snapshots.iter();
+            snapshots.map(Snapshot::is_live).collect::<Vec<_>>()
+        };
+        assert_eq!(live(&mut bench), [false, true]);
+
+        // La VM a repris, changé, puis s'est éteinte.
+        fs::remove_file(&pause).unwrap();
+        bench.library = open(&bench.root.0);
+        bench.write(b"tri ");
+        bench.machine().config.memory_mib = 4096;
+        bench.machine().config.name = "Renommée".into();
+        bench.machine().save().unwrap();
+        bench.restore(1);
+        assert_eq!(fs::read(&pause).unwrap(), b"memoire");
+        assert!(bench.machine().status() == Status::Paused);
+        assert_eq!(date(&mut bench), old);
+        bench.library = open(&bench.root.0);
+        assert_eq!(bench.machine().config.memory_mib, 1024);
+        assert_eq!(bench.machine().config.name, "Renommée");
+        assert_eq!(live(&mut bench), [false, true]);
+        assert_eq!(&bench.word(), b"deux");
+
+        // Un rangement ne change pas la date non plus, même pour une VM en pause.
+        bench.delete(0);
+        assert_eq!(date(&mut bench), old);
+        assert_eq!(fs::read(&pause).unwrap(), b"memoire");
+        bench.take("Encore");
+        bench.delete(0);
+        bench.delete(0);
+        assert_eq!(date(&mut bench), old);
+        assert_eq!(bench.frozen_count(), 0);
+        let states = fs::read_dir(&bench.machine().dir).unwrap().flatten();
+        let states = states.filter(|e| e.path().extension().is_some_and(|e| e == "etat"));
+        assert_eq!(states.count(), 1, "celui de la pause");
     }
 
     #[test]

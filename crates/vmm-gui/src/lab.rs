@@ -6,7 +6,7 @@ mod panel;
 mod store;
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
@@ -371,26 +371,35 @@ impl LabPage {
                     }
                     Some(Some(_)) => return None,
                 },
-                Kind::Switch(_) => "un switch relie, mais n'a pas d'adresse à joindre",
-                _ if self.lab.addresses(device.id).is_empty() => "pas d'adresse IP",
-                _ => return None,
+                _ if !self.lab.addresses(device.id).is_empty() => return None,
+                Kind::Switch(_) => "un switch n'a pas d'adresse, sauf si vous lui en donnez une",
+                _ if !self.lab.addresses6(device.id).is_empty() => return None,
+                _ => "pas d'adresse IP",
             };
             Some(format!("{} : {reason}", device.name))
         })
     }
 
     /// Adresse à viser.
-    fn goal(&self, source: &Device, target: &Device) -> Option<Ipv4Addr> {
+    fn goal(&self, source: &Device, target: &Device) -> Option<IpAddr> {
         if let Kind::Vm(vm) = &target.kind {
-            return self.lab.vm_address(vm.card?)?;
+            return self.lab.vm_address(vm.card?)?.map(IpAddr::V4);
         }
         // Un routeur a plusieurs adresses : on vise celle qui est du même côté.
         let near = self.lab.addresses(source.id);
         let goals = self.lab.addresses(target.id);
+        // L'IPv6 sert quand l'un des deux n'a que lui.
+        if near.is_empty() || goals.is_empty() {
+            let near = self.lab.addresses6(source.id);
+            let goals = self.lab.addresses6(target.id);
+            let is_near = |ip| near.iter().any(|a| a.subnet().contains(ip));
+            let same_side = goals.iter().find(|goal| is_near(goal.ip()));
+            return same_side.or(goals.first()).map(|goal| goal.ip().into());
+        }
         let same_side = goals
             .iter()
             .find(|goal| near.iter().any(|a| a.subnet().contains(goal.ip())));
-        same_side.or(goals.first()).map(|goal| goal.ip())
+        same_side.or(goals.first()).map(|goal| goal.ip().into())
     }
 
     fn show_echo(&mut self, ctx: &Context, title: &Title, echo: Echo) {

@@ -90,7 +90,7 @@ const PORTS: [(&str, u16); 11] = [
     ("dns", 53),
 ];
 
-fn parse_port(text: &str) -> Result<u16, String> {
+pub fn parse_port(text: &str) -> Result<u16, String> {
     let known = PORTS.iter().find(|(name, _)| *name == text);
     known
         .map(|(_, port)| *port)

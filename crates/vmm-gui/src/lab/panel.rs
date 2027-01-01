@@ -1,13 +1,15 @@
 //! Volet de réglage de l'appareil ou du câble choisi.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use eframe::egui::{
     Align, CollapsingHeader, ComboBox, Label, Layout, RichText, ScrollArea, TextEdit, Ui, vec2,
 };
 use vmm_lab::{
-    Acl, Address, Device, DhcpServer, End, Kind, Lab, Link, PAGE_LEN, Pc, Pool, PortMode, Range,
-    Record, Route, Router, Rule, Server, Switch, Topology, Vm,
+    Acl, Address, Address6, Card6, Device, DhcpServer, Eigrp, End, Interface, Kind, Lab, Link,
+    NatPorts, NatRule, NatSide, NatStatic, NatTarget, Ospf, OspfNetwork, PAGE_LEN, Pc, Pool,
+    PortMode, Range, Record, Rip, Route, Route6, Router, Rule, Server, Switch, Topology, Vm,
+    classful,
 };
 
 use super::canvas::is_on;
@@ -20,6 +22,9 @@ use crate::widgets::{dot, field_label, status_color, status_text, text_row, titl
 
 const PC_HINT: &str = "192.168.1.10/24";
 const ROUTER_HINT: &str = "192.168.1.1/24";
+const LOOPBACK_HINT: &str = "1.1.1.1/32";
+const PC_HINT6: &str = "2001:db8:1::10/64";
+const ROUTER_HINT6: &str = "2001:db8:1::1/64";
 const NAME_LEN: usize = 30;
 
 /// Textes en cours de saisie, tant qu'ils ne sont pas forcément valables.
@@ -30,6 +35,10 @@ pub struct Form {
     addresses: Vec<Field>,
     gateway: Field,
     dns: Field,
+    /// Première adresse IPv6 de chaque carte ou interface.
+    addresses6: Vec<Field>,
+    gateway6: Field,
+    route6: [String; 2],
     /// Réseau, passerelle et DNS de chaque plage DHCP.
     pools: Vec<[Field; 3]>,
     excluded: String,
@@ -47,6 +56,7 @@ pub struct Form {
 enum Section {
     Vlans,
     Routes,
+    Six,
     Dhcp,
     Names,
     Filters,
@@ -157,16 +167,29 @@ impl Field {
         changed
     }
 
-    fn address(
+    fn address6(
         &mut self,
         ui: &mut Ui,
         hint: &str,
+        value: &mut Option<Address6>,
+        parse: impl Fn(&str) -> Result<Address6, String>,
+    ) -> bool {
+        self.edit(ui, hint, value, parse, |text| {
+            text.parse::<Ipv6Addr>().ok().map(|ip| format!("{ip}/64"))
+        })
+    }
+
+    /// `len` est le masque habituel, quand il n'est pas donné.
+    fn address(
+        &mut self,
+        ui: &mut Ui,
+        (hint, len): (&str, u8),
         value: &mut Option<Address>,
         parse: impl Fn(&str) -> Result<Address, String>,
     ) -> bool {
         self.edit(ui, hint, value, parse, |text| {
-            // Le masque habituel, quand il n'est pas donné.
-            text.parse::<Ipv4Addr>().ok().map(|ip| format!("{ip}/24"))
+            let ip = text.parse::<Ipv4Addr>();
+            ip.ok().map(|ip| format!("{ip}/{len}"))
         })
     }
 }
@@ -175,6 +198,12 @@ fn parse_ip(text: &str) -> Result<Ipv4Addr, String> {
     let text = text.trim();
     text.parse()
         .map_err(|_| format!("« {text} » n'est pas une adresse IP"))
+}
+
+fn parse_ip6(text: &str) -> Result<Ipv6Addr, String> {
+    let text = text.trim();
+    text.parse()
+        .map_err(|_| format!("« {text} » n'est pas une adresse IPv6"))
 }
 
 /// Ligne dont le bouton « Retirer » est à droite ; vrai s'il est cliqué.
@@ -257,6 +286,17 @@ impl Form {
                 addresses: vec![Field::new(card.address)],
                 gateway: Field::new(card.gateway),
                 dns: Field::new(card.dns),
+                addresses6: vec![Field::new(card.address6)],
+                gateway6: Field::new(card.gateway6),
+                ..form
+            },
+            (Kind::Switch(switch), _) => Self {
+                addresses: switch
+                    .svis
+                    .iter()
+                    .map(|svi| Field::new(svi.address))
+                    .collect(),
+                gateway: Field::new(switch.gateway),
                 ..form
             },
             (Kind::Router(router), _) => Self {
@@ -264,6 +304,11 @@ impl Form {
                     .interfaces
                     .iter()
                     .map(|i| Field::new(i.address))
+                    .collect(),
+                addresses6: router
+                    .interfaces
+                    .iter()
+                    .map(|i| Field::new(i.addresses6.first()))
                     .collect(),
                 ..form
             },
@@ -418,10 +463,14 @@ fn device(ui: &mut Ui, page: &mut LabPage, id: u32, library: &Library) -> Option
     );
     let mut action = None;
     let mut renewed = false;
+    let active6 = page.lab.card6(id);
     match &mut device.kind {
         Kind::Vm(settings) => action = vm(ui, settings, id, &page.lab, library),
-        Kind::Pc(settings) => renewed = pc(ui, form, settings, page.lab.card(id)),
-        Kind::Server(settings) => server(ui, form, settings),
+        Kind::Pc(settings) => {
+            renewed = pc(ui, form, settings, page.lab.card(id));
+            card6(ui, form, settings, active6);
+        }
+        Kind::Server(settings) => server(ui, form, settings, active6),
         Kind::Switch(settings) => switch(ui, form, settings, topology, id),
         Kind::Router(settings) => router(ui, form, settings, topology, id),
     }
@@ -582,9 +631,14 @@ fn pc(ui: &mut Ui, form: &mut Form, pc: &mut Pc, active: Option<Pc>) -> bool {
     ui.checkbox(&mut auto, "Adresse automatique (DHCP)");
     let active = active.unwrap_or_default();
     if auto != pc.auto {
+        let Pc {
+            address6, gateway6, ..
+        } = *pc;
         *pc = match auto {
             true => Pc {
                 auto,
+                address6,
+                gateway6,
                 ..Pc::default()
             },
             // Les réglages reçus deviennent ceux du PC.
@@ -625,7 +679,7 @@ fn pc(ui: &mut Ui, form: &mut Form, pc: &mut Pc, active: Option<Pc>) -> bool {
 fn card(ui: &mut Ui, form: &mut Form, card: &mut Pc) {
     field_label(ui, "Adresse IP et masque");
     if let Some(field) = form.addresses.first_mut() {
-        field.address(ui, PC_HINT, &mut card.address, str::parse);
+        field.address(ui, (PC_HINT, 24), &mut card.address, str::parse);
     }
     field_label(ui, "Passerelle");
     form.gateway.ip(ui, "Aucune", &mut card.gateway);
@@ -639,9 +693,43 @@ fn card(ui: &mut Ui, form: &mut Form, card: &mut Pc) {
     form.dns.ip(ui, "Aucun", &mut card.dns);
 }
 
-fn server(ui: &mut Ui, form: &mut Form, server: &mut Server) {
-    card(ui, form, &mut server.card);
+/// Adresse IPv6 d'un PC ou d'un serveur : reçue d'un routeur, ou donnée ici.
+fn card6(ui: &mut Ui, form: &mut Form, card: &mut Pc, active: Option<Card6>) {
     ui.add_space(8.0);
+    let is_used = active.is_some_and(|active| active.address.is_some());
+    let header = CollapsingHeader::new("IPv6").default_open(is_used);
+    header.show(ui, |ui| {
+        field_label(ui, "Adresse");
+        if let Some(field) = form.addresses6.first_mut() {
+            field.address6(ui, PC_HINT6, &mut card.address6, str::parse);
+        }
+        field_label(ui, "Passerelle");
+        let gateway = &mut card.gateway6;
+        form.gateway6.edit(
+            ui,
+            "Celle qu'annonce le routeur",
+            gateway,
+            parse_ip6,
+            |_| None,
+        );
+        let Some(active) = active else {
+            return;
+        };
+        match active.address.filter(|_| active.auto) {
+            Some(address) => muted(ui, format!("Reçue d'un routeur : {address}")),
+            None if active.address.is_none() => muted(
+                ui,
+                "Laissez vide pour prendre celle qu'annonce un routeur du même réseau.",
+            ),
+            None => {}
+        }
+        muted(ui, format!("De lien local : {}", active.local));
+    });
+}
+
+fn server(ui: &mut Ui, form: &mut Form, server: &mut Server, active6: Option<Card6>) {
+    card(ui, form, &mut server.card);
+    card6(ui, form, &mut server.card, active6);
     CollapsingHeader::new("Page web")
         .default_open(server.page.is_some())
         .show(ui, |ui| {
@@ -841,10 +929,70 @@ fn switch(ui: &mut Ui, form: &mut Form, switch: &mut Switch, topology: &Topology
         }
     });
     form.show_refusal(ui, Section::Vlans);
+    management(ui, form, switch);
+}
+
+/// Adresses du switch lui-même.
+fn management(ui: &mut Ui, form: &mut Form, switch: &mut Switch) {
+    field_label(ui, "Adresses du switch");
+    let mut removed = None;
+    for index in 0..switch.svis.len() {
+        let mut svi = switch.svis[index].clone();
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut svi.enabled, format!("VLAN {}", svi.vlan))
+                .on_hover_text("Interface allumée");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Retirer").clicked() {
+                    removed = Some(index);
+                }
+            });
+        });
+        if let Some(field) = form.addresses.get_mut(index) {
+            let had_address = svi.address.is_some();
+            let check = |text: &str| {
+                let address = text.parse()?;
+                switch.clone().set_address(svi.vlan, address)?;
+                Ok(address)
+            };
+            if field.address(ui, ("192.168.1.2/24", 24), &mut svi.address, check) {
+                svi.enabled |= !had_address && svi.address.is_some();
+            }
+        }
+        switch.svis[index] = svi;
+    }
+    if let Some(index) = removed {
+        switch.svis.remove(index);
+        form.addresses.remove(index);
+    }
+    let has_svi = |vlan| switch.svis.iter().any(|svi| svi.vlan == vlan);
+    let free: Vec<_> = switch.vlans.iter().map(|vlan| vlan.id).collect();
+    let free: Vec<_> = free.into_iter().filter(|&vlan| !has_svi(vlan)).collect();
+    if !free.is_empty() {
+        ComboBox::from_id_salt("svi")
+            .width(ui.available_width())
+            .selected_text("Ajouter une adresse…")
+            .show_ui(ui, |ui| {
+                for vlan in free {
+                    let chosen = ui.selectable_label(false, format!("Dans le VLAN {vlan}"));
+                    if chosen.clicked() {
+                        switch.open_svi(vlan).enabled = true;
+                        let place = switch.svis.iter().position(|svi| svi.vlan == vlan);
+                        let place = place.unwrap_or_default();
+                        form.addresses.insert(place, Field::default());
+                    }
+                }
+            });
+    }
+    if switch.svis.is_empty() {
+        return muted(ui, "Pour le joindre lui-même, par un ping par exemple.");
+    }
+    field_label(ui, "Passerelle");
+    form.gateway.ip(ui, "Aucune", &mut switch.gateway);
 }
 
 fn router(ui: &mut Ui, form: &mut Form, router: &mut Router, topology: &Topology, id: u32) {
     field_label(ui, "Interfaces");
+    let mut removed = None;
     for index in 0..router.interfaces.len() {
         ui.push_id(index, |ui| {
             let mut interface = router.interfaces[index].clone();
@@ -856,10 +1004,18 @@ fn router(ui: &mut Ui, form: &mut Form, router: &mut Router, topology: &Topology
                 let note = match (interface.sub, interface.vlan) {
                     (Some(_), Some(vlan)) => Some(format!("VLAN {vlan}")),
                     (Some(_), None) => Some("sans VLAN".into()),
+                    _ if interface.loopback.is_some() => Some("loopback".into()),
                     _ => neighbor(topology, End { device: id, port }).map(str::to_owned),
                 };
                 if let Some(note) = note {
                     ui.add(Label::new(RichText::new(note).small()).truncate());
+                }
+                if interface.loopback.is_some() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Retirer").clicked() {
+                            removed = Some(index);
+                        }
+                    });
                 }
             });
             router.interfaces[index].enabled = interface.enabled;
@@ -867,18 +1023,37 @@ fn router(ui: &mut Ui, form: &mut Form, router: &mut Router, topology: &Topology
                 return;
             };
             let had_address = interface.address.is_some();
+            let hint = match interface.loopback {
+                Some(_) => (LOOPBACK_HINT, 32),
+                None => (ROUTER_HINT, 24),
+            };
             let check = |text: &str| {
-                let address = text.parse()?;
+                let address = router.interfaces[index].parse_address(text)?;
                 router.clone().set_address(index, address)?;
                 Ok(address)
             };
-            if field.address(ui, ROUTER_HINT, &mut interface.address, check) {
+            if field.address(ui, hint, &mut interface.address, check) {
                 let place = &mut router.interfaces[index];
                 place.address = interface.address;
                 // Donner une adresse, c'est vouloir s'en servir.
                 place.enabled |= !had_address && place.address.is_some();
             }
         });
+    }
+    if let Some(index) = removed {
+        router.interfaces.remove(index);
+        form.addresses.remove(index);
+        form.addresses6.remove(index);
+    }
+    let button = ui.button("Ajouter une interface loopback");
+    let button = button.on_hover_text(
+        "Adresse du routeur lui-même, sans câble : elle répond tant qu'un chemin y mène",
+    );
+    if button.clicked() {
+        let is_free = |n: &u16| router.interfaces.iter().all(|i| i.loopback != Some(*n));
+        router.open_loopback((0..).find(is_free).unwrap_or_default());
+        form.addresses.push(Field::default());
+        form.addresses6.push(Field::default());
     }
     muted(
         ui,
@@ -888,7 +1063,10 @@ fn router(ui: &mut Ui, form: &mut Form, router: &mut Router, topology: &Topology
     field_label(ui, "Routes ajoutées");
     let mut removed = None;
     for (index, route) in router.routes.iter().enumerate() {
-        if removable(ui, format!("{} par {}", route.to, route.via)) {
+        let backup = route
+            .distance
+            .map_or_else(String::new, |distance| format!(", distance {distance}"));
+        if removable(ui, format!("{} par {}{backup}", route.to, route.via)) {
             removed = Some(index);
         }
     }
@@ -901,13 +1079,28 @@ fn router(ui: &mut Ui, form: &mut Form, router: &mut Router, topology: &Topology
     if ui.button("Ajouter la route").clicked() {
         let route = to
             .parse()
-            .and_then(|to| parse_ip(via).map(|via| Route { to, via }));
+            .and_then(|to| parse_ip(via).map(|via| (to, via)))
+            .map(|(to, via)| Route {
+                to,
+                via,
+                distance: None,
+            });
         if form.note(Section::Routes, route.map(|route| router.add_route(route))) {
             form.route = Default::default();
         }
     }
     form.show_refusal(ui, Section::Routes);
     ui.add_space(8.0);
+    CollapsingHeader::new("Routage dynamique")
+        .default_open(router.rip.is_some() || router.ospf.is_some() || router.eigrp.is_some())
+        .show(ui, |ui| dynamic_routing(ui, router));
+    let is_used = router.unicast6 || router.interfaces.iter().any(Interface::speaks6);
+    CollapsingHeader::new("IPv6")
+        .default_open(is_used)
+        .show(ui, |ui| router6(ui, form, router));
+    CollapsingHeader::new("Traduction d'adresses (NAT)")
+        .default_open(router.interfaces.iter().any(|i| i.nat.is_some()))
+        .show(ui, |ui| translation(ui, router));
     let addresses = router.interfaces.iter().filter_map(|i| i.address);
     let offer = |address: Address| Pool {
         network: Some(address.subnet()),
@@ -919,6 +1112,234 @@ fn router(ui: &mut Ui, form: &mut Form, router: &mut Router, topology: &Topology
     CollapsingHeader::new("Filtrage (ACL)")
         .default_open(!router.acls.is_empty())
         .show(ui, |ui| filters(ui, form, router));
+}
+
+/// Adresses et routes IPv6 courantes ; le reste se fait par la console.
+fn router6(ui: &mut Ui, form: &mut Form, router: &mut Router) {
+    ui.checkbox(&mut router.unicast6, "Transmettre l'IPv6")
+        .on_hover_text("Les appareils voisins reçoivent alors aussi leur adresse");
+    for index in 0..router.interfaces.len() {
+        let Some(field) = form.addresses6.get_mut(index) else {
+            break;
+        };
+        let interface = &router.interfaces[index];
+        ui.label(RichText::new(interface.name()).small());
+        let mut address = interface.addresses6.first().copied();
+        let old = address;
+        let check = |text: &str| {
+            let address = text.parse()?;
+            router.clone().add_address6(index, address)?;
+            Ok(address)
+        };
+        let changed = ui.push_id(("ipv6", index), |ui| {
+            field.address6(ui, ROUTER_HINT6, &mut address, check)
+        });
+        if changed.inner {
+            let interface = &mut router.interfaces[index];
+            interface.addresses6.retain(|other| Some(*other) != old);
+            if let Some(address) = address {
+                interface.addresses6.insert(0, address);
+                interface.enabled |= old.is_none();
+            }
+        }
+    }
+    ui.add_space(4.0);
+    ui.label("Routes IPv6 ajoutées");
+    let mut removed = None;
+    for (index, Route6 { to, via, interface }) in router.routes6.iter().enumerate() {
+        let out = interface.as_ref().map(|name| format!(", {name}"));
+        if removable(ui, format!("{to} par {via}{}", out.unwrap_or_default())) {
+            removed = Some(index);
+        }
+    }
+    if let Some(index) = removed {
+        router.routes6.remove(index);
+    }
+    let [to, via] = &mut form.route6;
+    wide_field(ui, to, "Réseau à joindre : 2001:db8:2::/64");
+    wide_field(ui, via, "Routeur suivant : 2001:db8:f::2");
+    if ui.button("Ajouter la route IPv6").clicked() {
+        let route = to
+            .parse()
+            .and_then(|to| parse_ip6(via).map(|via| (to, via)))
+            .and_then(|(to, via)| {
+                router.add_route6(Route6 {
+                    to,
+                    via,
+                    interface: None,
+                })
+            });
+        if form.note(Section::Six, route) {
+            form.route6 = Default::default();
+        }
+    }
+    form.show_refusal(ui, Section::Six);
+    muted(
+        ui,
+        "Donnez une adresse en /64 et cochez la case : les PC et les VM du même réseau se \
+         donnent alors la leur.",
+    );
+}
+
+/// Réglages courants ; le reste se fait par la console.
+fn dynamic_routing(ui: &mut Ui, router: &mut Router) {
+    let own = router.interfaces.iter().filter_map(|i| i.address);
+    let own: Vec<_> = own.collect();
+    let mut on = router.rip.is_some();
+    if ui.checkbox(&mut on, "RIP version 2").changed() {
+        router.rip = on.then(|| {
+            let mut networks: Vec<_> = own.iter().map(|a| classful(a.ip()).ip()).collect();
+            networks.sort_unstable();
+            networks.dedup();
+            Rip {
+                version: Some(2),
+                networks,
+                auto_summary: false,
+                ..Rip::default()
+            }
+        });
+    }
+    let mut on = router.ospf.is_some();
+    if ui.checkbox(&mut on, "OSPF, zone 0").changed() {
+        router.ospf = on.then(|| Ospf {
+            process: 1,
+            networks: own
+                .iter()
+                .map(|address| OspfNetwork {
+                    range: address.subnet(),
+                    area: 0,
+                })
+                .collect(),
+            ..Ospf::default()
+        });
+    }
+    let mut on = router.eigrp.is_some();
+    if ui.checkbox(&mut on, "EIGRP, système 1").changed() {
+        router.eigrp = on.then(|| Eigrp {
+            system: 1,
+            networks: own.iter().map(|address| address.subnet()).collect(),
+            ..Eigrp::default()
+        });
+    }
+    let rip = router.rip.iter().flat_map(|rip| &rip.networks);
+    let mut shared: Vec<_> = rip.map(|network| format!("RIP : {network}")).collect();
+    let ospf = router.ospf.iter().flat_map(|ospf| &ospf.networks);
+    shared.extend(ospf.map(|n| format!("OSPF : {}, zone {}", n.range, n.area)));
+    if let Some(eigrp) = &router.eigrp {
+        let networks = eigrp.networks.iter();
+        shared.extend(networks.map(|n| format!("EIGRP {} : {n}", eigrp.system)));
+    }
+    for line in shared {
+        ui.label(RichText::new(line).small());
+    }
+    muted(
+        ui,
+        "Les routeurs qui utilisent le même protocole s'apprennent leurs réseaux. Cocher prend \
+         les adresses déjà réglées ; le détail se règle par la console, avec « router rip », \
+         « router ospf 1 » ou « router eigrp 1 ».",
+    );
+}
+
+fn translation(ui: &mut Ui, router: &mut Router) {
+    let side_name = |side| match side {
+        None => "sans NAT",
+        Some(NatSide::Inside) => "intérieur",
+        Some(NatSide::Outside) => "extérieur",
+    };
+    for (index, interface) in router.interfaces.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            let label = Label::new(RichText::new(interface.name()).small());
+            ui.add_sized(vec2(48.0, 20.0), label);
+            ComboBox::from_id_salt(("nat", index))
+                .width(110.0)
+                .selected_text(side_name(interface.nat))
+                .show_ui(ui, |ui| {
+                    for side in [None, Some(NatSide::Inside), Some(NatSide::Outside)] {
+                        ui.selectable_value(&mut interface.nat, side, side_name(side));
+                    }
+                });
+        });
+    }
+    let mut removed = None;
+    for (index, rule) in router.nat.rules.iter().enumerate() {
+        let to = match &rule.to {
+            NatTarget::Interface(name) => name.clone(),
+            NatTarget::Pool(name) => format!("plage {name}"),
+        };
+        if removable(ui, format!("Liste {} par {to}", rule.list)) {
+            removed = Some(index);
+        }
+    }
+    if let Some(index) = removed {
+        router.nat.rules.remove(index);
+    }
+    let mut removed = None;
+    for (index, fixed) in router.nat.statics.iter().enumerate() {
+        let NatStatic { local, global, .. } = fixed;
+        let text = match fixed.ports {
+            Some(ports) => {
+                let NatPorts {
+                    local: inner,
+                    global: outer,
+                    ..
+                } = ports;
+                format!("{global}:{outer} vers {local}:{inner}")
+            }
+            None => format!("{global} vers {local}"),
+        };
+        if removable(ui, text) {
+            removed = Some(index);
+        }
+    }
+    if let Some(index) = removed {
+        router.nat.statics.remove(index);
+    }
+
+    let on_side = |side| {
+        router
+            .interfaces
+            .iter()
+            .filter(move |i| i.nat == Some(side))
+    };
+    let inside = on_side(NatSide::Inside).filter_map(|i| i.address);
+    let inside: Vec<_> = inside.map(Address::subnet).collect();
+    let outside = on_side(NatSide::Outside).next().map(Interface::name);
+    if router.nat.rules.is_empty()
+        && let Some(outside) = outside.filter(|_| !inside.is_empty())
+        && ui
+            .button(format!("Partager l'adresse de {outside}"))
+            .clicked()
+    {
+        let mut numbers = (1..100).map(|number: u8| number.to_string());
+        if let Some(name) = numbers.find(|name| router.acl(name).is_none()) {
+            let mut acl = Acl::new(&name, false);
+            acl.rules = inside.into_iter().map(source_rule).collect();
+            router.acls.push(acl);
+            router.nat.rules.push(NatRule {
+                list: name,
+                overload: true,
+                to: NatTarget::Interface(outside),
+            });
+        }
+    }
+    muted(
+        ui,
+        "Choisissez le côté de chaque interface, puis partagez l'adresse extérieure. Plages et \
+         redirections de ports : par la console, avec « ip nat ».",
+    );
+}
+
+/// Autorise ce qui vient de ce réseau.
+fn source_rule(from: vmm_lab::Subnet) -> Rule {
+    Rule {
+        permit: true,
+        protocol: None,
+        from,
+        from_port: None,
+        to: vmm_lab::Subnet::ANY,
+        to_port: None,
+        detail: None,
+    }
 }
 
 fn filters(ui: &mut Ui, form: &mut Form, router: &mut Router) {

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use vmm_clipboard::{Link, Side, SystemClipboard};
+use vmm_clipboard::{Link, Side, SystemClipboard, downloads};
 use windows_sys::Win32::Devices::Communication::{
     COMMTIMEOUTS, DCB, GetCommState, PURGE_RXCLEAR, PURGE_TXCLEAR, PurgeComm, SetCommState,
     SetCommTimeouts, SetupComm,
@@ -100,12 +100,15 @@ fn share(port: File, stop: &StopSignal) -> io::Result<()> {
     let mut link = Link::new(
         Side::SerialGuest,
         Some(Box::new(SystemClipboard::default())),
-        Box::new(move |data| {
+        Box::new(move |data: &[u8]| {
             if !has_failed.load(Ordering::Relaxed) && output.as_ref().write_all(data).is_err() {
                 has_failed.store(true, Ordering::Relaxed);
             }
         }),
     );
+    if let Some(folder) = downloads() {
+        link.receive_files(folder);
+    }
     let deadline = Instant::now() + PATIENCE;
     link.opened(true);
     let mut screen = Screen::default();

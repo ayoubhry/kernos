@@ -18,8 +18,8 @@ pub struct Host {
     internet: bool,
     gateway_target: Option<IpAddr>,
     dns: Option<(Instant, Option<SocketAddr>)>,
-    /// Service rendu à l'invité, et son port sur la passerelle.
-    pub service: Option<(u16, Service)>,
+    /// Services rendus à l'invité, chacun sur un port de la passerelle.
+    pub services: Vec<(u16, Service)>,
 }
 
 impl Host {
@@ -30,14 +30,17 @@ impl Host {
             internet: settings.internet,
             gateway_target,
             dns: None,
-            service: None,
+            services: Vec::new(),
         }
     }
 
     /// Se connecte pour l'invité. `None` si c'est interdit ou impossible.
     pub fn connect(&mut self, remote: SocketAddrV4) -> Option<mio::net::TcpStream> {
-        if let Some((port, service)) = &self.service
-            && remote == SocketAddrV4::new(self.subnet.gateway(), *port)
+        if *remote.ip() == self.subnet.gateway()
+            && let Some((_, service)) = self
+                .services
+                .iter()
+                .find(|(port, _)| *port == remote.port())
         {
             return serve(service.clone()).ok();
         }
@@ -83,7 +86,7 @@ fn serve(service: Service) -> io::Result<mio::net::TcpStream> {
     };
     ours.set_nonblocking(true)?;
     theirs.set_nodelay(true)?;
-    let builder = thread::Builder::new().name("partage".into());
+    let builder = thread::Builder::new().name("service".into());
     builder.spawn(move || service(theirs))?;
     Ok(mio::net::TcpStream::from_std(ours))
 }

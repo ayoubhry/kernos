@@ -1,6 +1,10 @@
 ﻿# Compile Kernos et fabrique son installateur, dist\Kernos-<version>.msi, avec les
 # seuls outils de Windows : makecab et le service Windows Installer.
-param([switch]$SkipBuild)
+#
+# -Certificate : empreinte d'un certificat de signature de code installé sur ce PC,
+# clé USB ou puce comprises. Le programme et l'installateur sont alors signés et datés ;
+# seule leur empreinte part au serveur d'horodatage, jamais les fichiers.
+param([switch]$SkipBuild, [string]$Certificate, [string]$TimestampServer = 'http://timestamp.digicert.com')
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path $PSScriptRoot
@@ -10,9 +14,28 @@ $manifest = Join-Path $root 'Cargo.toml'
 $version = (Select-String $manifest -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 $msi = Join-Path $root "dist\Kernos-$version.msi"
 
+# Trouvé avant de compiler, pour échouer tout de suite.
+if ($Certificate) {
+    $thumbprint = $Certificate -replace '[^0-9A-Fa-f]'
+    $signer = Get-ChildItem Cert:\CurrentUser\My, Cert:\LocalMachine\My -CodeSigningCert |
+        Where-Object { $_.Thumbprint -eq $thumbprint -and $_.HasPrivateKey } | Select-Object -First 1
+    if (-not $signer) { throw "Aucun certificat de signature de code n'a cette empreinte sur ce PC." }
+}
+function Add-Signature([string]$path) {
+    $signature = Set-AuthenticodeSignature -FilePath $path -Certificate $signer -HashAlgorithm SHA256 `
+        -IncludeChain NotRoot -TimestampServer $TimestampServer
+    # Sans date, la signature cesserait de valoir à l'expiration du certificat.
+    if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+        throw "Signature de $path impossible : $($signature.StatusMessage)"
+    }
+}
+
 if (-not $SkipBuild) {
     # Sinon, Kernos demanderait Visual C++, absent d'un Windows neuf.
-    $env:RUSTFLAGS = '-C target-feature=+crt-static'
+    # Les messages d'erreur ne doivent pas non plus citer les dossiers de ce PC.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $env:CARGO_ENCODED_RUSTFLAGS = '-Ctarget-feature=+crt-static',
+        "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$root=kernos" -join [char]0x1f
     & $cargo build --release --locked --package vmm-gui --manifest-path $manifest
     if ($LASTEXITCODE -ne 0) { throw 'La compilation a échoué.' }
 }
@@ -70,13 +93,20 @@ $notices = Join-Path $work 'licences.txt'
 # --- Fichiers installés : identifiant, composant, nom court|nom long, source ---
 
 $exe = Join-Path $root 'target\release\vmm-gui.exe'
+if ($Certificate) {
+    Copy-Item $exe "$work\Kernos.exe"
+    $exe = "$work\Kernos.exe"
+    Add-Signature $exe
+}
 $files = @(
     @('Kernos.exe', 'Programme', 'Kernos.exe', $exe),
     @('Licence', 'Programme', 'LICENCE.txt', (Join-Path $root 'LICENSE')),
     @('Licences', 'Programme', 'TIERS.txt|Licences des bibliothèques.txt', $notices),
     @('Alpine', 'Scripts', 'ALPINE.ps1|fetch-alpine.ps1', (Join-Path $PSScriptRoot 'fetch-alpine.ps1')),
+    @('Android', 'Scripts', 'ANDROID.ps1|fetch-android.ps1', (Join-Path $PSScriptRoot 'fetch-android.ps1')),
     @('Installation', 'Scripts', 'INSTALL.sh|alpine-install.sh', (Join-Path $PSScriptRoot 'alpine-install.sh')),
     @('Virgl', 'Acceleration', 'VIRGL.dll|libvirglrenderer-1.dll', (Join-Path $root '3d\libvirglrenderer-1.dll')),
+    @('VirglVulkan', 'Acceleration', 'VIRGLVK.dll|libvirglrenderer-vulkan.dll', (Join-Path $root '3d\libvirglrenderer-vulkan.dll')),
     @('Epoxy', 'Acceleration', 'EPOXY.dll|libepoxy-0.dll', (Join-Path $root '3d\libepoxy-0.dll')),
     @('Winpthread', 'Acceleration', 'PTHREAD.dll|libwinpthread-1.dll', (Join-Path $root '3d\libwinpthread-1.dll')),
     @('Libgcc', 'Acceleration', 'LIBGCC.dll|libgcc_s_seh-1.dll', (Join-Path $root '3d\libgcc_s_seh-1.dll'))
@@ -443,6 +473,7 @@ Invoke-Com $database 'Commit' 'InvokeMethod' @() | Out-Null
 foreach ($object in $summary, $database, $installer) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($object) }
 [GC]::Collect()
 [GC]::WaitForPendingFinalizers()
+if ($Certificate) { Add-Signature $msi }
 
 Remove-Item -Recurse -Force $work
 $size = [Math]::Round((Get-Item $msi).Length / 1MB, 1)

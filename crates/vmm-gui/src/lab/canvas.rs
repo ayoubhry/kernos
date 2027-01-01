@@ -260,6 +260,10 @@ fn note(lab: &Lab, device: &Device) -> Option<String> {
     }
     match lab.addresses(device.id)[..] {
         [address] => Some(address.to_string()),
+        [] if !lab.addresses6(device.id).is_empty() => {
+            let address = lab.addresses6(device.id).first()?.ip();
+            Some(address.to_string())
+        }
         [] if device.kind.card().is_some_and(|card| card.auto) => Some("sans adresse".into()),
         _ => None,
     }

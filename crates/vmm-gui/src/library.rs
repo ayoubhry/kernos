@@ -7,9 +7,9 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
@@ -29,7 +29,7 @@ use crate::window::{Request, Shown, Window};
 
 use networks::read_cards;
 pub use networks::replace_file;
-use snapshots::Snapshot;
+use snapshots::{Pending, Snapshot};
 
 pub use networks::{Card, Link, MAX_CARDS, Network, NetworkForm, Networks, Rule};
 
@@ -44,6 +44,15 @@ const PAUSE_FILE: &str = "pause.etat";
 const TPM_FILE: &str = "puce.tpm";
 /// Affiché par `alpine-install.sh` quand tout s'est bien passé.
 const INSTALL_SUCCESS: &str = "INSTALLATION REUSSIE";
+/// Ce que `fetch-android.ps1` écrit dans le dossier de la VM : l'archive en cours de
+/// téléchargement, puis le disque qu'elle contient.
+const ANDROID_ARCHIVE: &str = "android.partiel";
+const ANDROID_ARCHIVE_LEN: u64 = 1_204_614_752;
+const ANDROID_IMAGE: &str = "android.qcow2";
+/// Taille du disque du système d'Android, en Mio ; ses données viennent après.
+pub const ANDROID_SYSTEM_MIB: u64 = 5120;
+/// Place qu'il faut au moment où l'archive, l'image et le disque coexistent.
+const ANDROID_ROOM: u64 = 8 << 30;
 const BOOT_OPTIONS: &str = "root=/dev/vda rootfstype=ext4 modules=virtio_pci,virtio_blk,ext4";
 const USAGE_REFRESH: Duration = Duration::from_secs(2);
 
@@ -76,9 +85,20 @@ pub struct Config {
     pub uefi: Option<Uefi>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<Share>,
+    /// Reçoit les fichiers que la VM dépose. Jamais sans que l'utilisateur l'ait demandé.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inbox: bool,
     /// Du plus ancien au plus récent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snapshots: Vec<Snapshot>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "signature voulue par serde"
+)]
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 fn one_cpu() -> u32 {
@@ -95,8 +115,14 @@ impl Config {
         match &self.uefi {
             None => Some(System::Alpine),
             Some(uefi) if uefi.windows => Some(System::Windows),
+            Some(uefi) if uefi.android.is_some() => Some(System::Android),
             Some(_) => self.system.or_else(|| System::from_text(&self.name)),
         }
+    }
+
+    pub fn is_android(&self) -> bool {
+        let uefi = self.uefi.as_ref();
+        uefi.is_some_and(|uefi| uefi.android.is_some())
     }
 
     /// Vrai si la VM dessine en 3D. Windows n'a pas de pilote pour cela.
@@ -107,7 +133,12 @@ impl Config {
 
     /// Windows lit le dossier partagé par le réseau, à travers une carte NAT.
     pub fn can_share(&self) -> bool {
-        !self.is_windows() || self.cards.iter().any(|card| card.link == Link::Nat)
+        !self.is_windows() || self.has_nat()
+    }
+
+    /// Vrai si une carte joint la passerelle que Kernos tient pour cette VM seule.
+    pub fn has_nat(&self) -> bool {
+        self.cards.iter().any(|card| card.link == Link::Nat)
     }
 }
 
@@ -142,6 +173,13 @@ pub struct Uefi {
     /// Pour cela, prend la carte de NVIDIA d'un PC qui en a deux.
     #[serde(default)]
     pub nvidia: bool,
+    /// Offre aussi Vulkan, encore à l'essai.
+    #[serde(default)]
+    pub vulkan: bool,
+    /// Pour Android : taille en Mio du disque de son système. La suite du fichier est son
+    /// second disque, celui de ses données.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android: Option<u64>,
 }
 
 /// Vrai si un pilote de NVIDIA est installé : on peut alors choisir sa carte.
@@ -179,12 +217,28 @@ pub struct NewMachine {
     /// ISO à démarrer ; sinon, Alpine est installé automatiquement.
     pub iso: Option<PathBuf>,
     pub windows: bool,
+    /// Android, à télécharger.
+    pub android: bool,
+}
+
+/// Téléchargement en cours ; l'abandonner l'arrête.
+struct Download {
+    result: Receiver<Result<(), String>>,
+    process: Arc<Mutex<Option<Child>>>,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        if let Some(process) = self.process.lock().unwrap().as_mut() {
+            let _ = process.kill();
+        }
+    }
 }
 
 enum Activity {
     Off,
     Importing(Receiver<Result<(), String>>),
-    Downloading(Receiver<Result<(), String>>),
+    Downloading(Download),
     Installing(Session),
     Running(Session),
     /// Libère la place d'anciens instantanés.
@@ -226,6 +280,8 @@ pub struct Machine {
     usage: Option<(Instant, u64, u64)>,
     /// Taille du fichier où la VM est en pause, si elle l'est.
     paused: Option<u64>,
+    /// Instantané à prendre dès que la VM sera en pause.
+    pending: Option<Pending>,
 }
 
 impl Machine {
@@ -254,6 +310,7 @@ impl Machine {
             error: None,
             unsaved: false,
             usage: None,
+            pending: None,
         }
     }
 
@@ -362,6 +419,17 @@ impl Machine {
         self.session().map(|session| session.started.elapsed())
     }
 
+    /// Octets déjà téléchargés d'Android, et leur total.
+    pub fn download_progress(&self) -> Option<(u64, u64)> {
+        if !self.config.is_android() {
+            return None;
+        }
+        let archive = fs::metadata(self.dir.join(ANDROID_ARCHIVE));
+        // L'archive disparaît une fois son contenu extrait.
+        let len = archive.map_or(ANDROID_ARCHIVE_LEN, |file| file.len());
+        Some((len, ANDROID_ARCHIVE_LEN))
+    }
+
     /// Ce que la VM consomme, tant qu'elle tourne.
     pub fn history(&self) -> Option<&History> {
         self.session().map(|session| &session.history)
@@ -412,10 +480,18 @@ impl Machine {
             // L'installateur, lui, n'attend rien.
             _ => None,
         };
+        let has_desktop_link = uefi.is_some_and(|uefi| uefi.clipboard || uefi.resizable);
+        let uploads = match &self.activity {
+            Activity::Running(session) if keys.is_some() && has_desktop_link => {
+                Some(session.uploads.clone())
+            }
+            _ => None,
+        };
         let shown = Shown {
             name: self.config.name.clone(),
             running: keys.is_some(),
             pausing,
+            taking_snapshot: self.pending.is_some(),
             is_windows: uefi.is_some_and(|uefi| uefi.windows),
             restart_pending: self.restart_pending,
             can_pause: !self.config.is_accelerated(),
@@ -423,6 +499,15 @@ impl Machine {
             screen: self.screen.clone(),
             terminal: self.terminal.clone(),
             keys,
+            uploads,
+            arrivals: match &self.activity {
+                Activity::Running(session) => Some(session.arrivals.clone()),
+                _ => None,
+            },
+            usb: match &self.activity {
+                Activity::Running(session) if !session.is_pausing() => Some(session.usb.clone()),
+                _ => None,
+            },
         };
         window.show(ctx, shown)
     }
@@ -451,16 +536,21 @@ impl Machine {
         }
         self.error = None;
         self.restart_pending = false;
-        let is_ready = self.paused.is_some() || self.config.uefi.is_some() || files.has_alpine();
-        let result = if is_ready {
-            self.launch(files, networks, repaint)
-        } else {
-            self.terminal = None;
-            self.screen = None;
-            self.window = None;
-            let result = files.download(repaint.clone());
-            self.activity = Activity::Downloading(result);
-            Ok(())
+        let download = match &self.config.uefi {
+            _ if self.paused.is_some() => None,
+            Some(_) if self.config.installed => None,
+            Some(_) => Some(files.download_android(&self.dir, &self.disk(), repaint)),
+            None if files.has_alpine() => None,
+            None => Some(files.download_alpine(repaint)),
+        };
+        let result = match download {
+            None => self.launch(files, networks, repaint),
+            Some(download) => download.map(|download| {
+                self.terminal = None;
+                self.screen = None;
+                self.window = None;
+                self.activity = Activity::Downloading(download);
+            }),
         };
         if let Err(error) = result {
             self.report(error);
@@ -523,12 +613,16 @@ impl Machine {
     }
 
     pub fn stop(&mut self) {
+        self.stay_paused();
         match &mut self.activity {
             Activity::Installing(session) | Activity::Running(session) => session.stop(),
-            Activity::Off
-            | Activity::Importing(_)
-            | Activity::Downloading(_)
-            | Activity::Tidying(_) => {}
+            // Une fois le script fini, le disque se prépare : mieux vaut attendre.
+            Activity::Downloading(download) => {
+                if download.process.lock().unwrap().is_some() {
+                    self.activity = Activity::Off;
+                }
+            }
+            Activity::Off | Activity::Importing(_) | Activity::Tidying(_) => {}
         }
     }
 
@@ -546,6 +640,18 @@ impl Machine {
         }
         if let Activity::Running(session) = &mut self.activity {
             session.pause();
+        }
+    }
+
+    /// Vrai si la pause en cours ne sert qu'à prendre un instantané.
+    pub fn is_taking_snapshot(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// La VM ne reprendra pas après l'instantané en cours.
+    fn stay_paused(&mut self) {
+        if let Some(pending) = &mut self.pending {
+            pending.resume = false;
         }
     }
 
@@ -588,6 +694,9 @@ impl Machine {
         {
             options.extend(files.share_options(share)?);
         }
+        if self.config.inbox && self.config.has_nat() {
+            options.push("--inbox".into());
+        }
         options.extend(["--state".into(), self.dir.join(PAUSE_FILE).into()]);
         self.journal.write(&self.summary(networks));
         let has_screen = self.config.uefi.is_some();
@@ -629,7 +738,17 @@ impl Machine {
         if let Activity::Running(session) = &mut self.activity
             && session.take_refusal()
         {
+            self.pending = None;
+            let uses_stick = session.usb.is_used();
             let memory = size_text(self.config.memory_mib << 20);
+            if uses_stick {
+                self.report(
+                    "une clé USB est branchée à cette VM. Éjectez-la dans la VM, retirez-la avec \
+                     le bouton « Clé USB », puis recommencez."
+                        .into(),
+                );
+                return;
+            }
             self.report(format!(
                 "la mise en pause a échoué, et la VM continue. Vérifiez qu'il reste un peu plus \
                  de {memory} libres sur le disque du PC ; le journal donne la raison exacte."
@@ -638,9 +757,16 @@ impl Machine {
         let result = match &mut self.activity {
             // La bibliothèque suit les importations, qui peuvent retirer la VM.
             Activity::Off | Activity::Importing(_) => return,
-            Activity::Downloading(result) => match result.try_recv() {
+            Activity::Downloading(download) => match download.result.try_recv() {
                 Err(TryRecvError::Empty) => return,
-                Ok(Ok(())) => self.launch(files, networks, repaint),
+                Ok(Ok(())) => {
+                    // Android est livré tout installé.
+                    self.config.installed |= self.config.uefi.is_some();
+                    self.activity = Activity::Off;
+                    self.usage = None;
+                    self.save()
+                        .and_then(|()| self.launch(files, networks, repaint))
+                }
                 Ok(Err(error)) => {
                     self.activity = Activity::Off;
                     Err(error)
@@ -688,7 +814,14 @@ impl Machine {
                 self.journal.write(&format!("{end}, après {uptime}"));
                 self.activity = Activity::Off;
                 self.paused = paused_size(&self.dir);
+                let pending = self.pending.take();
+                if pending.is_some() && !matches!(exit, Exit::Paused) {
+                    self.report("la VM s'est arrêtée avant la fin de l'instantané".into());
+                }
                 match exit {
+                    Exit::Paused if let Some(pending) = pending => {
+                        self.finish_snapshot(&pending, files, networks, repaint)
+                    }
                     Exit::Reboot if self.has_windows_on_disk() => self
                         .eject()
                         .and_then(|()| self.boot(files, networks, repaint)),
@@ -719,7 +852,8 @@ pub struct Files {
     /// Dossiers des données et du programme, qu'une VM ne doit pas modifier.
     own: [PathBuf; 2],
     alpine: PathBuf,
-    download_script: PathBuf,
+    alpine_script: PathBuf,
+    android_script: PathBuf,
     install_script: PathBuf,
     /// Bibliothèques de l'accélération 3D.
     acceleration: PathBuf,
@@ -775,16 +909,24 @@ impl Files {
         if uefi.windows {
             options.push("--windows".into());
         }
+        if let Some(system) = uefi.android {
+            options.extend(["--split-disk".into(), system.to_string().into()]);
+            options.push("--touch".into());
+        }
         if uefi.sound {
             options.push("--sound".into());
         }
-        if uefi.resizable {
+        // Android garde la taille de départ, mais veut une carte graphique qui en change.
+        if uefi.resizable || uefi.android.is_some() {
             options.push("--resizable".into());
         }
         if config.is_accelerated() {
             options.extend(["--acceleration".into(), self.acceleration.clone().into()]);
             if uefi.nvidia {
                 options.push("--nvidia".into());
+            }
+            if uefi.vulkan {
+                options.push("--vulkan".into());
             }
         }
         if uefi.clipboard {
@@ -834,31 +976,92 @@ impl Files {
     }
 
     /// Télécharge et vérifie Alpine en arrière-plan.
-    fn download(&self, repaint: Repaint) -> Receiver<Result<(), String>> {
-        let mut command = Command::new("powershell.exe");
-        command
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&self.download_script)
-            .arg(&self.alpine);
-        hide_console(&mut command);
-        let (tx, rx) = channel();
-        thread::spawn(move || {
-            let result = match command.output() {
-                Ok(output) if output.status.success() => Ok(()),
-                Ok(output) => {
-                    let details = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                    Err(format!("téléchargement d'Alpine impossible\n{details}"))
-                }
-                Err(e) => Err(format!("téléchargement d'Alpine impossible : {e}")),
-            };
-            // Échoue si l'interface s'est fermée entre-temps.
-            let _ = tx.send(result);
-            repaint.request();
-        });
-        rx
+    fn download_alpine(&self, repaint: &Repaint) -> Result<Download, String> {
+        let done = || Ok(());
+        download("d'Alpine", &self.alpine_script, &self.alpine, done, repaint)
+    }
+
+    /// Télécharge et vérifie Android dans le dossier de sa VM, puis en fait `disk`, à la
+    /// place du disque vide.
+    fn download_android(
+        &self,
+        dir: &Path,
+        disk: &Path,
+        repaint: &Repaint,
+    ) -> Result<Download, String> {
+        if let Ok(Space { total, used }) = monitor::disk_space(dir)
+            && total - used < ANDROID_ROOM
+        {
+            let room = size_text(ANDROID_ROOM);
+            return Err(format!(
+                "il faut {room} libres sur le disque du PC pour préparer Android"
+            ));
+        }
+        let usage = DiskImage::usage(disk).map_err(|e| format!("disque illisible : {e}"))?;
+        let (capacity, _) = usage;
+        let image = dir.join(ANDROID_IMAGE);
+        let (partial, disk) = (dir.join(PARTIAL_DISK_FILE), disk.to_owned());
+        let convert = move || {
+            let _ = fs::remove_file(&partial);
+            DiskImage::convert(&image, &partial)?;
+            if DiskImage::usage(&partial)?.0 != ANDROID_SYSTEM_MIB << 20 {
+                return Err(io::Error::other("image d'une taille inattendue"));
+            }
+            DiskImage::grow(&partial, capacity)?;
+            fs::rename(&partial, &disk)?;
+            fs::remove_file(&image)
+        };
+        let finish =
+            move || convert().map_err(|e| format!("préparation du disque impossible : {e}"));
+        download("d'Android", &self.android_script, dir, finish, repaint)
     }
 }
 
+/// Lance `script` en arrière-plan avec ce dossier, puis `finish` s'il a réussi.
+fn download(
+    name: &'static str,
+    script: &Path,
+    folder: &Path,
+    finish: impl FnOnce() -> Result<(), String> + Send + 'static,
+    repaint: &Repaint,
+) -> Result<Download, String> {
+    let mut command = Command::new("powershell.exe");
+    command
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .args([script, folder])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    hide_console(&mut command);
+    let mut process = command
+        .spawn()
+        .map_err(|e| format!("téléchargement {name} impossible : {e}"))?;
+    let mut errors = process.stderr.take().expect("sortie redirigée");
+    let shared = Arc::new(Mutex::new(Some(process)));
+    let (tx, rx) = channel();
+    let (process, repaint) = (shared.clone(), repaint.clone());
+    thread::spawn(move || {
+        let mut details = Vec::new();
+        // Jusqu'à la fin du script, même arrêté de force.
+        let _ = errors.read_to_end(&mut details);
+        let process = process.lock().unwrap().take();
+        let result = match process.expect("pris ici seulement").wait() {
+            Ok(status) if status.success() => finish(),
+            Ok(_) => {
+                let details = String::from_utf8_lossy(&details).trim().to_owned();
+                Err(format!("téléchargement {name} impossible\n{details}"))
+            }
+            Err(e) => Err(format!("téléchargement {name} impossible : {e}")),
+        };
+        // Échoue si l'interface s'est fermée entre-temps.
+        let _ = tx.send(result);
+        repaint.request();
+    });
+    Ok(Download {
+        result: rx,
+        process: shared,
+    })
+}
 pub struct Library {
     dir: PathBuf,
     pub files: Files,
@@ -879,7 +1082,8 @@ impl Library {
                     scripts.parent().unwrap_or(scripts).to_owned(),
                 ],
                 alpine: data.join("alpine"),
-                download_script: scripts.join("fetch-alpine.ps1"),
+                alpine_script: scripts.join("fetch-alpine.ps1"),
+                android_script: scripts.join("fetch-android.ps1"),
                 install_script: scripts.join("alpine-install.sh"),
                 acceleration: scripts.with_file_name("3d"),
             },
@@ -937,6 +1141,7 @@ impl Library {
             cards: vec![Card::new(Link::Nat)],
             uefi: None,
             share: None,
+            inbox: false,
             snapshots: Vec::new(),
         };
         self.add(config).map(|_| ())
@@ -988,26 +1193,34 @@ impl Library {
 
     /// Crée une VM et son disque vide ; [`Machine::start`] l'installe.
     pub fn create(&mut self, new: NewMachine) -> Result<usize, String> {
+        let system = match new.android {
+            true => Some(System::Android),
+            false => new.iso.as_deref().and_then(System::of_iso),
+        };
         let index = self.add(Config {
             name: new.name.trim().to_owned(),
             memory_mib: new.memory_mib,
             cpus: new.cpus,
             disk: DISK_FILE.into(),
             installed: new.iso.is_some(),
-            system: new.iso.as_deref().and_then(System::of_iso),
+            system,
             cards: new.network.map(Card::new).into_iter().collect(),
-            uefi: new.iso.map(|iso| Uefi {
-                iso: Some(iso),
+            uefi: (new.iso.is_some() || new.android).then(|| Uefi {
+                iso: new.iso,
                 resolution: RESOLUTIONS[0],
-                resizable: true,
+                resizable: !new.android,
                 windows: new.windows,
                 sound: true,
                 clipboard: false,
                 security: new.windows,
-                accelerated: false,
+                // Sans la 3D, Android est lent, et Android-x86 garde un écran noir.
+                accelerated: system == Some(System::Android),
                 nvidia: false,
+                vulkan: false,
+                android: new.android.then_some(ANDROID_SYSTEM_MIB),
             }),
             share: None,
+            inbox: false,
             snapshots: Vec::new(),
         })?;
         let machine = &self.machines[index];
@@ -1042,6 +1255,7 @@ impl Library {
         // Une VM venue d'ailleurs ne choisit ni ce qu'elle voit de ce PC, ni ses
         // ports ouverts ; et ses réseaux n'existent peut-être pas ici.
         config.share = None;
+        config.inbox = false;
         for card in &mut config.cards {
             let link = match card.link {
                 Link::Network(_) | Link::Lab => Link::Unplugged,
@@ -1221,7 +1435,10 @@ impl Library {
 
     /// Met en pause toutes les VM en marche.
     pub fn pause_all(&mut self) {
-        self.machines.iter_mut().for_each(Machine::pause);
+        for machine in &mut self.machines {
+            machine.stay_paused();
+            machine.pause();
+        }
     }
 
     pub fn is_any_running(&self) -> bool {
@@ -1385,6 +1602,7 @@ pub mod tests {
             network: None,
             iso: None,
             windows: false,
+            android: false,
         }
     }
 
@@ -1644,6 +1862,8 @@ pub mod tests {
             options.contains(&option.into())
         };
         library.machines[0].config.uefi.as_mut().unwrap().nvidia = true;
+        library.machines[0].config.uefi.as_mut().unwrap().vulkan = true;
+        assert!(!has(&library, "--vulkan"));
         assert!(!has(&library, "--acceleration") && !has(&library, "--nvidia"));
         library.machines[0]
             .config
@@ -1652,6 +1872,7 @@ pub mod tests {
             .unwrap()
             .accelerated = true;
         assert!(has(&library, "--acceleration") && has(&library, "--nvidia"));
+        assert!(has(&library, "--vulkan"));
         assert!(library.machines[0].config.is_accelerated());
         library.machines[0].config.uefi.as_mut().unwrap().windows = true;
         assert!(!has(&library, "--acceleration") && !has(&library, "--nvidia"));
@@ -1660,6 +1881,45 @@ pub mod tests {
         assert!(options(&library).is_err(), "ISO disparue");
         library.machines[0].config.uefi.as_mut().unwrap().iso = None;
         assert!(options(&library).is_ok());
+    }
+
+    #[test]
+    fn android_gets_two_disks_and_a_touch_screen() {
+        let root = TempRoot::new("android");
+        let mut library = open(&root.0);
+        let mut new = new_machine("Téléphone");
+        new.android = true;
+        new.disk_mib = ANDROID_SYSTEM_MIB + 3072;
+        library.create(new).unwrap();
+        let library = open(&root.0);
+        let machine = &library.machines[0];
+        // Rien n'est encore téléchargé.
+        assert!(machine.status() == Status::Incomplete);
+        assert_eq!(machine.config.system(), Some(System::Android));
+        let uefi = machine.config.uefi.as_ref().unwrap();
+        let options = library
+            .files
+            .uefi_options(uefi, &machine.config, &machine.dir);
+        let options = options.unwrap();
+        let split = options.iter().position(|option| option == "--split-disk");
+        assert_eq!(options[split.unwrap() + 1], "5120");
+        for option in ["--touch", "--resizable", "--acceleration"] {
+            assert!(options.contains(&option.into()), "{option}");
+        }
+    }
+
+    #[test]
+    fn an_android_iso_is_accelerated() {
+        let root = TempRoot::new("android-iso");
+        let mut library = open(&root.0);
+        for (iso, expected) in [("android-x86_64-16.0.iso", true), ("debian-13.iso", false)] {
+            let mut new = new_machine(iso);
+            new.iso = Some(iso.into());
+            let index = library.create(new).unwrap();
+            let config = &library.machines[index].config;
+            assert_eq!(config.is_accelerated(), expected, "{iso}");
+            assert!(!config.is_android(), "{iso}");
+        }
     }
 
     #[test]
@@ -1697,6 +1957,8 @@ pub mod tests {
             security: false,
             accelerated: false,
             nvidia: false,
+            vulkan: false,
+            android: None,
         });
         assert!(!config.can_share());
         config.cards[0].link = Link::Nat;
@@ -1705,15 +1967,19 @@ pub mod tests {
         // Une VM importée arrive sans partage.
         let machine = &mut library.machines[index];
         machine.config.share = Some(share(&folder.0, false));
+        machine.config.inbox = true;
         machine.config.installed = true;
         machine.save().unwrap();
         let mut library = open(&root.0);
         assert!(library.machines[0].config.share.is_some());
+        assert!(library.machines[0].config.inbox);
         let file = library.machines[0].dir.join(CONFIG_FILE);
         library.import(&file, &repaint()).unwrap();
         wait_until_idle(&mut library);
         let shares = library.machines.iter().filter(|m| m.config.share.is_some());
         assert_eq!((library.machines.len(), shares.count()), (2, 1));
+        let inboxes = library.machines.iter().filter(|m| m.config.inbox);
+        assert_eq!(inboxes.count(), 1);
     }
 
     #[test]
@@ -1730,7 +1996,6 @@ pub mod tests {
         assert!(machine.status() == Status::Paused && !machine.is_active());
         assert_eq!(machine.paused_size(), Some(9));
         assert!(machine.lock_reason().is_some());
-        assert!(machine.take_snapshot("a", &repaint()).is_err());
         let file = machine.dir.join(CONFIG_FILE);
         assert!(library.lab_card(0, &[]).is_err());
         assert!(library.import(&file, &repaint()).is_err());

@@ -12,8 +12,11 @@ const COMMAND: usize = 0x04;
 const STATUS: usize = 0x06;
 const BAR0: usize = 0x10;
 /// BAR de la RAM, distinct de celui des registres. `rom/gop.rs` le lit aussi.
-const RAM_BAR: usize = 0x18;
+const RAM_BAR: usize = 2;
 const ROM_BAR: usize = 0x30;
+/// Bits bas d'un BAR de 64 bits, « prefetchable » : le firmware le place alors
+/// au-dessus de 4 Gio, où les processeurs de l'invité ont le droit de le garder en cache.
+const BAR_64: u32 = 0b1100;
 const CAPABILITIES: usize = 0x34;
 const INTERRUPT_LINE: usize = 0x3C;
 const INTERRUPT_PIN: usize = 0x3D;
@@ -31,7 +34,7 @@ pub struct PciConfig {
     /// Emplacement et taille du BAR des registres.
     bar: usize,
     bar_size: u32,
-    ram: Option<CardRam>,
+    rams: Vec<CardRam>,
     rom: Vec<u8>,
     /// Emplacement du pointeur vers la prochaine capacité.
     next_link: usize,
@@ -40,6 +43,8 @@ pub struct PciConfig {
 
 /// RAM de la carte, que l'invité lit et écrit sans passer par nous.
 struct CardRam {
+    /// Emplacement de son BAR.
+    bar: usize,
     ram: Arc<dyn MovableRam>,
     len: u32,
     /// Où l'invité a le droit de la placer.
@@ -64,7 +69,7 @@ impl PciConfig {
             writable: [0; LEN],
             bar: BAR0,
             bar_size: 0,
-            ram: None,
+            rams: Vec::new(),
             rom: Vec::new(),
             next_link: CAPABILITIES,
             next_capability: FIRST_CAPABILITY,
@@ -110,20 +115,50 @@ impl PciConfig {
     /// Donne à la carte de la RAM, que l'invité place dans `window`. `len` est arrondi à
     /// une puissance de deux pour lui, mais pas dans `ram`.
     pub fn set_ram(&mut self, ram: Arc<dyn MovableRam>, len: u32, window: Range<u64>) {
-        let len = len.next_power_of_two();
-        self.allow_writes(RAM_BAR, &(!(len - 1)).to_le_bytes());
-        self.ram = Some(CardRam { ram, len, window });
+        self.add_ram(RAM_BAR, ram, len, window);
+    }
+
+    /// Comme [`Self::set_ram`], au BAR de ce numéro. Il prend aussi le suivant si
+    /// `window` est au-dessus de 4 Gio.
+    pub fn add_ram(
+        &mut self,
+        index: usize,
+        ram: Arc<dyn MovableRam>,
+        len: u32,
+        window: Range<u64>,
+    ) {
+        let (bar, len) = (BAR0 + index * 4, len.next_power_of_two());
+        self.allow_writes(bar, &(!(len - 1)).to_le_bytes());
+        if window.start > u32::MAX.into() {
+            self.set(bar, &BAR_64.to_le_bytes());
+            self.allow_writes(bar + 4, &u32::MAX.to_le_bytes());
+        }
+        self.rams.push(CardRam {
+            bar,
+            ram,
+            len,
+            window,
+        });
     }
 
     /// Met la RAM là où l'invité l'a demandée.
     fn place_ram(&self) {
-        let Some(CardRam { ram, len, window }) = &self.ram else {
-            return;
-        };
-        let start = u64::from(self.register(RAM_BAR));
-        let fits = window.start <= start && start + u64::from(*len) <= window.end;
-        // En cas d'échec, l'invité ne trouve rien à cette adresse.
-        let _ = ram.place((fits && self.memory_enabled()).then_some(start));
+        for CardRam {
+            bar,
+            ram,
+            len,
+            window,
+        } in &self.rams
+        {
+            let low = self.register(*bar);
+            let mut start = u64::from(low & !0xF);
+            if low & BAR_64 == BAR_64 {
+                start |= u64::from(self.register(bar + 4)) << 32;
+            }
+            let fits = window.start <= start && start <= window.end - u64::from(*len);
+            // En cas d'échec, l'invité ne trouve rien à cette adresse.
+            let _ = ram.place((fits && self.memory_enabled()).then_some(start));
+        }
     }
 
     /// Ajoute une option ROM, que le firmware lit pour y trouver un pilote.

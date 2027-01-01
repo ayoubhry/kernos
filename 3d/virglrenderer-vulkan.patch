@@ -1,0 +1,179 @@
+--- a/src/mesa/util/os_file.c
++++ b/src/mesa/util/os_file.c
+@@ -108,9 +108,9 @@
+ HANDLE
+ os_get_win32_handle_from_fd(int fd)
+ {
+-   intptr_t crt_handle = _get_osfhandle(fd);
+-   if (crt_handle != -1)
+-      return (HANDLE)crt_handle;
++   /* The CRT aborts on an unknown descriptor, unless the program asked otherwise. */
++   if (!os_fd_is_handle_token(fd))
++      return fd < 0 ? INVALID_HANDLE_VALUE : (HANDLE)_get_osfhandle(fd);
+ 
+    os_win32_handle_ensure_init();
+    EnterCriticalSection(&os_win32_handle_mutex);
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -178,7 +178,7 @@
+ 
+    while (!ctx->sync_thread.stop) {
+ #ifdef _WIN32
+-      HANDLE event = (HANDLE)_get_osfhandle(ctx->sync_thread.fence_eventfd);
++      HANDLE event = os_get_win32_handle_from_fd(ctx->sync_thread.fence_eventfd);
+       DWORD wait_ret = WaitForSingleObject(event, 100); /* 100ms timeout */
+       if (wait_ret == WAIT_FAILED) {
+          proxy_log("failed to wait on fence event");
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -421,12 +421,13 @@
+     * sampling produces valid pixels and the GL timer query actually
+     * completes.
+     *
+-    * Opt out with WINQ_DMABUF_SHIM_OFF=1 if the current test build regresses
++    * Kernos: off by default, NVIDIA loses the device when drawing with it.
++    * Used to be: opt out with WINQ_DMABUF_SHIM_OFF=1 if the current test build regresses
+     * for any workload; all the translation code stays in the binary either
+     * way, so toggling is free.
+     */
+    if (physical_dev->host_external_memory_win32 &&
+-       getenv("WINQ_DMABUF_SHIM_OFF") == NULL) {
++       getenv("WINQ_DMABUF_SHIM_ON") != NULL) {
+       const bool had_dma_buf_from_host = physical_dev->EXT_external_memory_dma_buf;
+       if (!had_dma_buf_from_host &&
+           !vkr_physical_device_has_extension(exts, advertised_count,
+--- a/src/virgl_context.c
++++ b/src/virgl_context.c
+@@ -24,6 +24,8 @@
+ 
+ #include "virgl_context.h"
+ 
++#include "util/os_file.h"
++
+ #include <errno.h>
+ 
+ #ifndef WIN32
+@@ -42,7 +44,7 @@
+    struct virgl_context *ctx = val;
+ 
+    if (ctx->in_fence_fd >= 0)
+-      close(ctx->in_fence_fd);
++      os_close_fd(ctx->in_fence_fd);
+ 
+    ctx->destroy(ctx);
+ }
+--- a/src/virgl_fence.c
++++ b/src/virgl_fence.c
+@@ -32,7 +32,7 @@
+ {
+    struct virgl_fence *fence = entry->data;
+    if (fence->fd >= 0)
+-      close(fence->fd);
++      os_close_fd(fence->fd);
+    free(fence);
+ }
+ 
+@@ -47,7 +47,7 @@
+    mtx_destroy(&virgl_fence_table_lock);
+ 
+    if (last_signalled_fence.fd >= 0)
+-      close(last_signalled_fence.fd);
++      os_close_fd(last_signalled_fence.fd);
+ }
+ 
+ int
+@@ -96,14 +96,14 @@
+    if (retire) {
+       if (!err) {
+          if (last_signalled_fence.fd >= 0)
+-            close(last_signalled_fence.fd);
++            os_close_fd(last_signalled_fence.fd);
+ 
+          last_signalled_fence.id = fence->id;
+          last_signalled_fence.fd = os_dupfd_cloexec(fence->fd);
+       }
+ 
+       _mesa_hash_table_u64_remove(virgl_fence_table, fence->id);
+-      close(fence->fd);
++      os_close_fd(fence->fd);
+       free(fence);
+    }
+ }
+--- a/src/virgl_util.c
++++ b/src/virgl_util.c
+@@ -41,6 +41,7 @@
+ #include <unistd.h>
+ #endif
+ 
++#include "util/os_file.h"
+ #include "util/os_misc.h"
+ #include "util/u_pointer.h"
+ #include "util/u_string.h"
+@@ -110,7 +111,8 @@
+    HANDLE event = CreateEventA(NULL, TRUE, initval ? TRUE : FALSE, NULL);
+    if (!event)
+       return -1;
+-   int fd = _open_osfhandle((intptr_t)event, 0);
++   /* The CRT refuses to wrap an event: GetFileType() does not know it. */
++   int fd = os_wrap_win32_handle(event);
+    if (fd < 0)
+       CloseHandle(event);
+    return fd;
+@@ -124,7 +126,7 @@
+ {
+ #ifdef _WIN32
+    (void)val;
+-   HANDLE event = (HANDLE)_get_osfhandle(fd);
++   HANDLE event = os_get_win32_handle_from_fd(fd);
+    if (event == INVALID_HANDLE_VALUE)
+       return -1;
+    return SetEvent(event) ? 0 : -1;
+@@ -151,7 +153,7 @@
+ void flush_eventfd(int fd)
+ {
+ #ifdef _WIN32
+-   HANDLE event = (HANDLE)_get_osfhandle(fd);
++   HANDLE event = os_get_win32_handle_from_fd(fd);
+    if (event != INVALID_HANDLE_VALUE)
+       ResetEvent(event);
+ #else
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1534,7 +1534,7 @@
+ #ifndef WIN32
+    ret = sync_accumulate("virglrenderer", &ctx->in_fence_fd, fence_fd);
+ #endif
+-   close(fence_fd);
++   os_close_fd(fence_fd);
+ 
+    return ret;
+ }
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -7466,7 +7466,7 @@
+ 
+    vrend_state.sync_thread = u_thread_create(thread_sync, NULL);
+    if (!vrend_state.sync_thread) {
+-      close(vrend_state.eventfd);
++      os_close_fd(vrend_state.eventfd);
+       vrend_state.eventfd = -1;
+       vrend_clicbs->destroy_gl_context_surfaceless(vrend_state.sync_context);
+       cnd_destroy(&vrend_state.fence_cond);
+@@ -7819,7 +7819,7 @@
+    vrend_state.finishing = true;
+ 
+    if (vrend_state.eventfd != -1) {
+-      close(vrend_state.eventfd);
++      os_close_fd(vrend_state.eventfd);
+       vrend_state.eventfd = -1;
+    }
+ 
+@@ -11412,7 +11412,7 @@
+        virgl_fence_set_fd(fence_id, fence_fd))
+       virgl_error("failed to export fence sync object\n");
+    if (fence_fd != -1)
+-      close(fence_fd);
++      os_close_fd(fence_fd);
+ #endif
+    return 0;
+ 

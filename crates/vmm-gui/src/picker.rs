@@ -1,11 +1,11 @@
-//! Fenêtres de Windows pour choisir un fichier ou un dossier. Chacune a son thread : ouverte
+//! Fenêtres de Windows pour choisir des fichiers ou un dossier. Chacune a son thread : ouverte
 //! depuis celui de l'interface, elle la figerait, écrans des VM compris.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
-use crate::session::Repaint;
+use crate::session::{Repaint, Uploads};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
@@ -56,6 +56,12 @@ impl Picker {
             Err(TryRecvError::Disconnected) => Some(None),
         }
     }
+}
+
+/// Envoie dans une VM les fichiers choisis. Le thread dure autant que la fenêtre.
+pub fn upload(uploads: Uploads) -> JoinHandle<()> {
+    let dialog = rfd::FileDialog::new().set_title("Envoyer des fichiers dans la VM");
+    thread::spawn(move || uploads.send(&dialog.pick_files().unwrap_or_default()))
 }
 
 pub fn warn(parent: &eframe::Frame, text: String) {

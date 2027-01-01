@@ -221,7 +221,8 @@ impl Screen<'_> {
         let Some(output) = &self.output else { return };
         let pointer = &self.display.pointer;
         // La VM dessine son propre curseur dès qu'elle connaît la souris.
-        output.window.set_cursor_visible(!pointer.is_active());
+        let is_drawn = pointer.is_active() && !self.display.touch;
+        output.window.set_cursor_visible(!is_drawn);
         let (x, y) = self
             .viewport(output.window.inner_size())
             .locate(position.x, position.y);

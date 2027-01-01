@@ -4,11 +4,13 @@ mod chip;
 mod clipboard;
 mod console;
 mod dvd;
+mod inbox;
 mod initrd;
 mod iso;
 mod nic;
 pub mod remote;
 mod speaker;
+pub mod usb;
 mod window;
 
 use std::path::{Path, PathBuf};
@@ -17,7 +19,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use vmm_clipboard::{Clipboard, TextFile};
+use vmm_clipboard::{Clipboard, ContentFile};
 use vmm_core::net::{Mac, Service};
 use vmm_core::{
     Acceleration, Demo, DiskImage, Graphics, LinuxBoot, MAX_CPUS, Machine, SataDrive, ScreenSize,
@@ -59,6 +61,11 @@ enum Command {
         #[arg(long, default_value_t = 4096)]
         size: u64,
     },
+    /// Crée un disque à partir d'une image qcow2 ou brute
+    ConvertDisk { source: PathBuf, path: PathBuf },
+    /// Ouvre une clé USB pour une VM, avec les droits d'un administrateur
+    #[command(hide = true)]
+    UsbOpen(usb::OpenArgs),
     /// Démarre un noyau Linux ou un firmware UEFI, relié à ce terminal par le
     /// port série
     Boot(Box<BootArgs>),
@@ -102,6 +109,15 @@ struct BootArgs {
     /// Image disque modifiable (répétable) : /dev/vda, puis /dev/vdb…
     #[arg(long)]
     disk: Vec<PathBuf>,
+    /// Présente le premier --disk comme deux disques, coupé après ce nombre de Mio :
+    /// Android range ses données sur le second
+    #[arg(
+        long,
+        value_name = "MIO",
+        requires = "disk",
+        conflicts_with = "windows"
+    )]
+    split_disk: Option<u64>,
     /// Image en lecture seule, ISO par exemple (répétable) : après les disques,
     /// ou avant eux avec --uefi, qui démarre donc l'ISO en priorité
     #[arg(long)]
@@ -124,6 +140,10 @@ struct BootArgs {
     /// Interdit à la VM de modifier le dossier partagé
     #[arg(long, requires = "share")]
     share_read_only: bool,
+    /// Reçoit les fichiers que la VM dépose sur la page http://10.0.2.2, dans ce dossier
+    /// ou dans Téléchargements\Kernos. Demande une carte réseau reliée à Internet
+    #[arg(long, value_name = "DOSSIER", num_args = 0..=1, require_equals = true)]
+    inbox: Option<Option<PathBuf>>,
     /// Ouvre une fenêtre avec l'écran de la VM, son clavier et sa souris
     #[arg(
         long,
@@ -139,6 +159,10 @@ struct BootArgs {
     /// de la fenêtre. Avec --windows, il faut le programme du CD « Kernos »
     #[arg(long, requires = "display")]
     resizable: bool,
+    /// Présente la souris comme un écran tactile, pour Android : le bouton droit
+    /// revient en arrière et celui du milieu à l'accueil
+    #[arg(long, requires = "display", conflicts_with = "windows")]
+    touch: bool,
     /// Dessine les images 3D de la VM avec la carte graphique de l'hôte, grâce aux
     /// bibliothèques de ce dossier. La VM ne peut alors plus se mettre en pause
     #[arg(
@@ -151,11 +175,14 @@ struct BootArgs {
     /// Sur un PC à deux cartes graphiques, prend celle de NVIDIA pour la 3D
     #[arg(long, requires = "acceleration")]
     nvidia: bool,
+    /// Offre aussi Vulkan à la VM ; encore à l'essai
+    #[arg(long, requires = "acceleration")]
+    vulkan: bool,
     /// Branche une carte son, reliée aux haut-parleurs de l'hôte ; avec un
     /// fichier, le son y est plutôt enregistré, au format WAV
     #[arg(long, value_name = "FICHIER", num_args = 0..=1, require_equals = true)]
     sound: Option<Option<PathBuf>>,
-    /// Échange le texte copié entre l'hôte et le bureau de la VM. Sous Linux,
+    /// Échange le texte et les images copiés entre l'hôte et le bureau de la VM. Sous Linux,
     /// spice-vdagent doit y être installé ; avec --windows, un CD « Kernos »
     /// contient le programme à y lancer une fois. Avec un fichier, il tient lieu de
     /// presse-papiers de l'hôte
@@ -206,6 +233,8 @@ pub fn run() -> anyhow::Result<ExitCode> {
             DiskImage::create(&path, bytes)
                 .with_context(|| format!("création de {} impossible", path.display()))?;
         }
+        Command::ConvertDisk { source, path } => DiskImage::convert(&source, &path)
+            .with_context(|| format!("conversion de {} impossible", source.display()))?,
         Command::Demo { mode, memory } => {
             let mut machine =
                 Machine::new(hypervisor()?.as_ref(), memory, Box::new(std::io::stdout()))?;
@@ -217,6 +246,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
                 bail!("l'invité a planté (triple faute)");
             }
         }
+        Command::UsbOpen(args) => args.run()?,
         Command::Boot(args) => {
             let reason = boot(hypervisor()?.as_ref(), &args)?;
             if args.supervised {
@@ -294,9 +324,17 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
         images.sort_by_key(|&(_, read_only)| !read_only);
     }
     let mut drives = Vec::new();
+    let mut split = args.split_disk;
     for (path, read_only) in images {
         let disk = DiskImage::open(path, read_only)
             .with_context(|| format!("ouverture du disque {} impossible", path.display()))?;
+        if let Some(mib) = split.filter(|_| !read_only) {
+            split = None;
+            for part in disk.split(mib.saturating_mul(1 << 20))? {
+                machine.attach_disk(part)?;
+            }
+            continue;
+        }
         match (args.windows, read_only) {
             (false, _) => machine.attach_disk(disk)?,
             (true, true) => drives.push(SataDrive::Dvd(disk)),
@@ -317,29 +355,42 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
         let (mac, link) = (Mac::random(), nic::Link::Nat(Vec::new()));
         nics.insert(0, nic::Nic { mac, link });
     }
-    let mut files = None;
+    let has_nat = nics.iter().any(|nic| matches!(nic.link, nic::Link::Nat(_)));
+    let mut services = Vec::new();
     if let Some(path) = &args.share {
         let folder = SharedFolder::open(path, args.share_read_only)
             .with_context(|| format!("partage de {} impossible", path.display()))?;
         if !args.windows {
             machine.attach_share(folder)?;
-        } else if nics.iter().any(|nic| matches!(nic.link, nic::Link::Nat(_))) {
-            files = Some(file_service(folder));
+        } else if has_nat {
+            services.push((vmm_smb::PORT, file_service(folder)));
         } else {
             bail!("le dossier partagé demande une carte réseau reliée à Internet");
         }
     }
+    if let Some(folder) = &args.inbox {
+        if !has_nat {
+            bail!("recevoir des fichiers de la VM demande une carte réseau reliée à Internet");
+        }
+        let folder = folder.clone().or_else(inbox::default_folder);
+        let folder = folder.context("dossier des téléchargements introuvable")?;
+        services.push((inbox::PORT, inbox::service(folder)));
+    }
     for nic in &nics {
-        machine.attach_network(nic.mac, nic.link.connect(files.as_ref())?)?;
+        machine.attach_network(nic.mac, nic.link.connect(&services)?)?;
     }
     let graphics = match &args.acceleration {
         Some(libraries) => Graphics::Accelerated(Acceleration {
             libraries: libraries.clone(),
             nvidia: args.nvidia,
+            vulkan: args.vulkan,
         }),
         None if args.resizable => Graphics::Resizable,
         None => Graphics::Fixed,
     };
+    if args.touch {
+        machine.use_touch();
+    }
     let display = args
         .display
         .map(|(width, height)| machine.attach_display(width, height, graphics))
@@ -355,11 +406,12 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
         Some(None) => machine.attach_sound(speaker::Speaker::default())?,
         _ => {}
     }
+    let usb = machine.attach_usb()?;
     if let Some(path) = &args.tpm {
         machine.attach_tpm(chip::open(path)?)?;
     }
     let clipboard: Option<Box<dyn Clipboard>> = match &args.clipboard {
-        Some(Some(path)) => Some(Box::new(TextFile::new(path.clone()))),
+        Some(Some(path)) => Some(Box::new(ContentFile::new(path.clone()))),
         #[cfg(windows)]
         Some(None) => Some(Box::new(vmm_clipboard::SystemClipboard::default())),
         _ => None,
@@ -368,7 +420,7 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
         .then(|| clipboard::connect(&mut machine, args.windows, clipboard))
         .transpose()?;
     let resizer = display.as_ref().and_then(|display| {
-        let (card, desktop) = (display.size.clone()?, desktop?);
+        let (card, desktop) = (display.size.clone()?, desktop.clone()?);
         Some(Resizer { card, desktop })
     });
     if let Some(path) = &args.state {
@@ -412,7 +464,13 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
     }
     let shown = if args.supervised {
         remote::report_usage(control.clone())?;
-        remote::serve(control, display, resizer, args.state.clone())?;
+        let links = remote::Links {
+            display,
+            resizer,
+            desktop,
+            usb,
+        };
+        remote::serve(control, links, args.state.clone())?;
         Ok(())
     } else {
         console::forward_input(control)?;

@@ -85,6 +85,8 @@ pub struct Display {
     pub framebuffer: Framebuffer,
     pub keyboard: Keyboard,
     pub pointer: Pointer,
+    /// Le pointeur est un écran tactile : l'invité ne dessine pas de curseur.
+    pub touch: bool,
     /// Présent si l'invité peut changer la taille de l'écran.
     pub size: Option<ScreenSize>,
 }

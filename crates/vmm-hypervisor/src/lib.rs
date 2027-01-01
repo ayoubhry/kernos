@@ -140,6 +140,8 @@ pub trait Vm: Send + Sync {
     ///
     /// Comme [`Self::map_ram`], dont l'adresse chez l'invité est ici ignorée.
     unsafe fn movable_ram(&self, ram: GuestRam) -> Arc<dyn MovableRam>;
+    /// Prépare une zone vide, que l'invité placera où il veut.
+    fn card_window(&self) -> Arc<dyn CardWindow>;
     fn create_vcpu(&self, index: u32) -> Result<Box<dyn Vcpu>>;
     /// Utilisable seulement avec [`VmConfig::local_apic`].
     fn interrupt_controller(&self) -> Arc<dyn InterruptController>;
@@ -154,6 +156,20 @@ pub trait Vm: Send + Sync {
 pub trait MovableRam: Send + Sync {
     /// `None` la retire.
     fn place(&self, guest_addr: Option<u64>) -> Result<()>;
+}
+
+/// Zone d'une carte où l'hôte montre à l'invité des morceaux de sa mémoire.
+pub trait CardWindow: MovableRam {
+    /// Montre `len` octets à partir de `offset`, sans recouvrir un autre morceau.
+    ///
+    /// # Safety
+    ///
+    /// `host_addr` et `len` doivent être alignés sur une page, et désigner de la
+    /// mémoire accessible en lecture et écriture jusqu'à la réussite de
+    /// [`Self::hide`].
+    unsafe fn show(&self, offset: u64, host_addr: *mut u8, len: u64) -> Result<()>;
+    /// Retire le morceau montré à partir de `offset`, s'il existe.
+    fn hide(&self, offset: u64) -> Result<()>;
 }
 
 pub trait Vcpu: Send {

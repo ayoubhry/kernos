@@ -1,6 +1,7 @@
 //! Assemblage d'une machine et exécution de ses vCPU, chacun dans son thread.
 
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,8 +16,8 @@ use vmm_devices::{
     Acceleration, AudioOutput, Block, BootScreen, DiskImage, Fs, Gpu, Input, IntelNet, IoApic,
     IrqLine, KeyboardReset, LinkWriter, Metered, Net, PciBus, PciConfigPorts, PciDevice, PciWindow,
     PmTimer, Port, PortEvent, PortWriter, PowerControl, PowerEvent, Priority, Rom, Rtc, Sata,
-    SataDrive, SerialLink, SerialPort, SharedFolder, Sound, TpmChip, Traffic, Usb, VirtioDevice,
-    VirtioPci,
+    SataDrive, SerialLink, SerialPort, SharedFolder, Sound, TpmChip, Traffic, Usb, UsbPorts,
+    VirtioDevice, VirtioPci,
 };
 use vmm_hypervisor::{
     ClockFrequencies, CpuidResult, ExitHandler, GuestRam, Hypervisor, Vcpu, VcpuExit, VcpuHandle,
@@ -81,6 +82,8 @@ pub enum Error {
     Pause(io::Error),
     #[error("une VM avec l'accélération 3D ne peut pas se mettre en pause")]
     AcceleratedPause,
+    #[error("retirez d'abord la clé USB branchée à la VM, après l'y avoir éjectée")]
+    UsbPause,
     #[error(
         "l'accélération 3D ne démarre pas : {0}. Mettez à jour le pilote de la carte graphique, ou \
          désactivez l'accélération pour cette VM"
@@ -148,9 +151,13 @@ pub struct Machine {
     network: Arc<Traffic>,
     has_com2: bool,
     has_tpm: bool,
+    has_touch: bool,
     /// Ses images vivent dans la carte de l'hôte : elle ne peut pas être mise en
     /// pause.
     is_accelerated: bool,
+    /// Deuxième fenêtre pour les BAR PCI, si une carte en a besoin.
+    high_window: Option<Range<u64>>,
+    usb: Option<UsbPorts>,
     screen: Option<Framebuffer>,
 }
 
@@ -307,6 +314,9 @@ impl Machine {
             has_com2: false,
             has_tpm: false,
             is_accelerated: false,
+            has_touch: false,
+            high_window: None,
+            usb: None,
             screen: None,
         })
     }
@@ -410,6 +420,12 @@ impl Machine {
         Ok(self.system.mmio.insert(uefi::KEYS_ADDR, len, rom)?)
     }
 
+    /// Le pointeur de [Self::attach_display] sera un écran tactile, le seul
+    /// qu'Android accepte sans capturer la souris de l'hôte.
+    pub fn use_touch(&mut self) {
+        self.has_touch = true;
+    }
+
     /// Branche un écran, un clavier et un pointeur. La machine doit venir de
     /// [`Self::new_pc`] ; seul un firmware UEFI sait allumer l'écran.
     pub fn attach_display(
@@ -445,14 +461,18 @@ impl Machine {
             }
         }
         let (keyboard, pointer) = if self.system.windows {
-            let controller = self.vm.interrupt_controller();
-            let (usb, keyboard, pointer) = Usb::new(&self.system.memory, controller);
+            let mut usb = self.usb_controller();
+            let input = usb.attach_input();
             self.plug(Box::new(usb), Usb::BAR_SIZE)?;
-            (keyboard, pointer)
+            input
         } else {
             let (device, keyboard) = Input::keyboard();
             self.attach(device)?;
-            let (device, pointer) = Input::pointer();
+            let (device, pointer) = if self.has_touch {
+                Input::touch()
+            } else {
+                Input::pointer()
+            };
             self.attach(device)?;
             (keyboard, pointer)
         };
@@ -461,18 +481,44 @@ impl Machine {
             framebuffer,
             keyboard,
             pointer,
+            touch: self.has_touch,
             size,
         })
+    }
+
+    fn usb_controller(&mut self) -> Usb {
+        let usb = Usb::new(&self.system.memory, self.vm.interrupt_controller());
+        self.usb = Some(usb.ports());
+        usb
+    }
+
+    /// Donne à la machine des prises où brancher des clés USB pendant qu'elle
+    /// tourne. Elle doit venir de [`Self::new_pc`] ou de [`Self::new_windows_pc`],
+    /// et avoir déjà son écran.
+    pub fn attach_usb(&mut self) -> Result<UsbPorts, Error> {
+        if self.usb.is_none() {
+            let usb = self.usb_controller();
+            self.plug(Box::new(usb), Usb::BAR_SIZE)?;
+        }
+        Ok(self.usb.clone().expect("posé juste avant"))
     }
 
     #[cfg(windows)]
     fn attach_accelerated(&mut self, card: Gpu, options: Acceleration) -> Result<(), Error> {
         self.is_accelerated = true;
-        let result = self.attach(vmm_devices::Gpu3d::new(card, options));
+        let window = options.vulkan.then(|| {
+            let place = memory::high_window(&self.system.memory);
+            self.high_window = Some(place.clone());
+            (self.vm.card_window(), place)
+        });
+        let result = self.attach(vmm_devices::Gpu3d::new(card, options, window));
         result.map_err(|error| match error {
             Error::Thread(error) => Error::Acceleration(error),
             error => error,
-        })
+        })?;
+        let bus = self.pci.as_ref().ok_or(Error::NoPciSlot)?;
+        bus.lock().unwrap().move_last_to_card_slot();
+        Ok(())
     }
 
     #[cfg(not(windows))]
@@ -649,6 +695,10 @@ impl Machine {
             cpus: self.vcpus.len() as u32,
             has_com2: self.has_com2,
             has_tpm: self.has_tpm,
+            high_window: self
+                .high_window
+                .as_ref()
+                .map(|range| (range.start, range.end)),
         })
     }
 
@@ -664,6 +714,7 @@ impl Machine {
             stop: Arc::default(),
             draft: Arc::default(),
             is_accelerated: self.is_accelerated,
+            usb: self.usb.clone(),
             memory_len: self
                 .memories()
                 .flat_map(GuestMemoryBackend::iter)
@@ -802,6 +853,7 @@ pub struct MachineControl {
     /// Présent si l'arrêt demandé est une mise en pause.
     draft: Arc<Mutex<Option<Draft>>>,
     is_accelerated: bool,
+    usb: Option<UsbPorts>,
     memory_len: u64,
     finished: Arc<AtomicBool>,
     handles: Arc<[Arc<dyn VcpuHandle>]>,
@@ -848,6 +900,10 @@ impl MachineControl {
     pub fn pause(&self, path: PathBuf) -> Result<(), Error> {
         if self.is_accelerated {
             return Err(Error::AcceleratedPause);
+        }
+        // La retirer d'office pourrait perdre ce que la VM n'y a pas encore écrit.
+        if self.usb.as_ref().is_some_and(UsbPorts::is_used) {
+            return Err(Error::UsbPause);
         }
         let mut draft = self.draft.lock().unwrap();
         if draft.is_some() || self.finished.load(Ordering::Acquire) {
