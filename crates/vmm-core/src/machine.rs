@@ -12,10 +12,11 @@ use vm_memory::{
 };
 use vmm_devices::state::{self, Archive, Stored};
 use vmm_devices::{
-    AudioOutput, Block, BootScreen, DiskImage, Fs, Gpu, Input, IntelNet, IoApic, IrqLine,
-    KeyboardReset, LinkWriter, Metered, Net, PciBus, PciConfigPorts, PciDevice, PciWindow, PmTimer,
-    Port, PortEvent, PortWriter, PowerControl, PowerEvent, Priority, Rom, Rtc, Sata, SataDrive,
-    SerialLink, SerialPort, SharedFolder, Sound, TpmChip, Traffic, Usb, VirtioDevice, VirtioPci,
+    Acceleration, AudioOutput, Block, BootScreen, DiskImage, Fs, Gpu, Input, IntelNet, IoApic,
+    IrqLine, KeyboardReset, LinkWriter, Metered, Net, PciBus, PciConfigPorts, PciDevice, PciWindow,
+    PmTimer, Port, PortEvent, PortWriter, PowerControl, PowerEvent, Priority, Rom, Rtc, Sata,
+    SataDrive, SerialLink, SerialPort, SharedFolder, Sound, TpmChip, Traffic, Usb, VirtioDevice,
+    VirtioPci,
 };
 use vmm_hypervisor::{
     ClockFrequencies, CpuidResult, ExitHandler, GuestRam, Hypervisor, Vcpu, VcpuExit, VcpuHandle,
@@ -27,7 +28,7 @@ use vmm_tpm::Tpm;
 use crate::acpi::Hardware;
 use crate::bus::{Bus, BusError};
 use crate::demo::{self, Demo, HYPERVISOR_SIGNATURE};
-use crate::display::{Display, Framebuffer};
+use crate::display::{Display, Framebuffer, Graphics};
 use crate::pause::{self, Draft, Parts};
 use crate::{acpi, boot, firmware, linux, memory, topology, uefi};
 
@@ -78,6 +79,13 @@ pub enum Error {
     Thread(#[from] io::Error),
     #[error("la mise en pause a échoué : {0}")]
     Pause(io::Error),
+    #[error("une VM avec l'accélération 3D ne peut pas se mettre en pause")]
+    AcceleratedPause,
+    #[error(
+        "l'accélération 3D ne démarre pas : {0}. Mettez à jour le pilote de la carte graphique, ou \
+         désactivez l'accélération pour cette VM"
+    )]
+    Acceleration(io::Error),
     #[error("la reprise a échoué : {0}")]
     Resume(io::Error),
     #[error(
@@ -140,6 +148,9 @@ pub struct Machine {
     network: Arc<Traffic>,
     has_com2: bool,
     has_tpm: bool,
+    /// Ses images vivent dans la carte de l'hôte : elle ne peut pas être mise en
+    /// pause.
+    is_accelerated: bool,
     screen: Option<Framebuffer>,
 }
 
@@ -295,6 +306,7 @@ impl Machine {
             network: Arc::default(),
             has_com2: false,
             has_tpm: false,
+            is_accelerated: false,
             screen: None,
         })
     }
@@ -400,16 +412,14 @@ impl Machine {
 
     /// Branche un écran, un clavier et un pointeur. La machine doit venir de
     /// [`Self::new_pc`] ; seul un firmware UEFI sait allumer l'écran.
-    ///
-    /// `resizable` branche une carte dont l'invité change ensuite la taille, s'il en
-    /// a le pilote.
     pub fn attach_display(
         &mut self,
         width: u32,
         height: u32,
-        resizable: bool,
+        graphics: Graphics,
     ) -> Result<Display, Error> {
         let bus = self.pci.clone().ok_or(Error::NoPciSlot)?;
+        let resizable = !matches!(graphics, Graphics::Fixed);
         let framebuffer = Framebuffer::new(width, height, resizable)?;
         let region = framebuffer.memory.iter().next();
         let ram = guest_ram(region.expect("l'image a sa propre mémoire"));
@@ -423,7 +433,10 @@ impl Machine {
         let mut size = None;
         if resizable {
             let (card, resizer) = Gpu::new(boot, framebuffer.live.clone());
-            self.attach(card)?;
+            match graphics {
+                Graphics::Accelerated(options) => self.attach_accelerated(card, options)?,
+                _ => self.attach(card)?,
+            }
             size = Some(resizer);
         } else {
             let card = vmm_devices::Display::new(&boot);
@@ -450,6 +463,21 @@ impl Machine {
             pointer,
             size,
         })
+    }
+
+    #[cfg(windows)]
+    fn attach_accelerated(&mut self, card: Gpu, options: Acceleration) -> Result<(), Error> {
+        self.is_accelerated = true;
+        let result = self.attach(vmm_devices::Gpu3d::new(card, options));
+        result.map_err(|error| match error {
+            Error::Thread(error) => Error::Acceleration(error),
+            error => error,
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn attach_accelerated(&mut self, _: Gpu, _: Acceleration) -> Result<(), Error> {
+        Err(Error::Acceleration(io::ErrorKind::Unsupported.into()))
     }
 
     fn attach<D: VirtioDevice>(&mut self, device: D) -> Result<(), Error> {
@@ -635,6 +663,7 @@ impl Machine {
         let control = MachineControl {
             stop: Arc::default(),
             draft: Arc::default(),
+            is_accelerated: self.is_accelerated,
             memory_len: self
                 .memories()
                 .flat_map(GuestMemoryBackend::iter)
@@ -772,6 +801,7 @@ pub struct MachineControl {
     stop: Arc<AtomicBool>,
     /// Présent si l'arrêt demandé est une mise en pause.
     draft: Arc<Mutex<Option<Draft>>>,
+    is_accelerated: bool,
     memory_len: u64,
     finished: Arc<AtomicBool>,
     handles: Arc<[Arc<dyn VcpuHandle>]>,
@@ -813,8 +843,12 @@ impl MachineControl {
     /// reprendra. N'attend pas ; [`RunningMachine::join`] donne le résultat.
     ///
     /// Si la place manque sur le disque, l'invité continue comme si de rien
-    /// n'était. Seule une machine dotée d'interruptions sait se mettre en pause.
+    /// n'était. Seule une machine dotée d'interruptions, et sans accélération 3D,
+    /// sait se mettre en pause.
     pub fn pause(&self, path: PathBuf) -> Result<(), Error> {
+        if self.is_accelerated {
+            return Err(Error::AcceleratedPause);
+        }
         let mut draft = self.draft.lock().unwrap();
         if draft.is_some() || self.finished.load(Ordering::Acquire) {
             return Ok(());

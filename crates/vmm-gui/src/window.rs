@@ -19,6 +19,8 @@ const SURROUNDINGS: Vec2 = vec2(16.0, titlebar::HEIGHT + 60.0);
 const CONSOLE_SIZE: Vec2 = vec2(900.0, 600.0);
 const MIN_SIZE: Vec2 = vec2(640.0, 420.0);
 
+/// Pourquoi le bouton de pause est grisé.
+pub const NO_PAUSE: &str = "Une VM avec l'accélération 3D ne peut pas se mettre en pause.";
 const PAUSING: &str = "Mise en pause : la mémoire de la VM s'écrit sur le disque…";
 
 /// Ce que la fenêtre montre, renouvelé par la fenêtre principale.
@@ -30,6 +32,8 @@ pub struct Shown {
     /// Proposer Ctrl+Alt+Suppr.
     pub is_windows: bool,
     pub restart_pending: bool,
+    /// Faux pour une VM en 3D.
+    pub can_pause: bool,
     pub resolution: Option<(u32, u32)>,
     pub screen: Option<Arc<Screen>>,
     pub terminal: Option<SharedTerminal>,
@@ -187,7 +191,12 @@ fn toolbar(ui: &mut Ui, help: &str, buttons: impl FnOnce(&mut Ui)) {
 }
 
 fn pause_button(ui: &mut Ui, state: &mut State) {
-    if state.shown.running && ui.button("Mettre en pause").clicked() {
+    if !state.shown.running {
+        return;
+    }
+    let button = egui::Button::new("Mettre en pause");
+    let response = ui.add_enabled(state.shown.can_pause, button);
+    if response.on_disabled_hover_text(NO_PAUSE).clicked() {
         state.requests.push(Request::Pause);
     }
 }
@@ -284,20 +293,24 @@ fn confirm_close(ctx: &Context, state: &mut State) {
             ui.set_width(520.0);
             let title = format!("« {} » est en marche", state.shown.name);
             ui.label(RichText::new(title).font(theme::strong(18.0)));
-            ui.label(
+            let can_pause = state.shown.can_pause;
+            let pause = if can_pause {
                 "En pause, la VM garde ses programmes ouverts et reprendra au même point. Vous \
-                 pouvez aussi la laisser tourner sans fenêtre : « Afficher », dans la fenêtre \
-                 principale, la rouvrira. Forcer l'arrêt fait perdre le travail non enregistré \
-                 dans la VM.",
-            );
+                 pouvez aussi la laisser"
+            } else {
+                "Avec l'accélération 3D, la VM ne peut pas se mettre en pause. Vous pouvez la \
+                 laisser"
+            };
+            ui.label(format!(
+                "{pause} tourner sans fenêtre : « Afficher », dans la fenêtre principale, la \
+                 rouvrira. Forcer l'arrêt fait perdre le travail non enregistré dans la VM."
+            ));
             ui.add_space(16.0);
             let size = vec2(ui.available_width(), 36.0);
             ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                 let button = |text| egui::Button::new(text).min_size(vec2(0.0, 36.0));
-                if ui
-                    .add(primary_button(ui.ctx(), "Mettre en pause"))
-                    .clicked()
-                {
+                let pause = primary_button(ui.ctx(), "Mettre en pause");
+                if can_pause && ui.add(pause).clicked() {
                     state.requests.push(Request::Pause);
                     state.confirm_close = false;
                 }

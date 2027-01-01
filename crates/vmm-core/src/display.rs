@@ -2,13 +2,24 @@
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 use vmm_devices::screen::{self, Area, Image, LiveScreen, MAX_IMAGE_LEN};
-use vmm_devices::{Keyboard, Pointer, ScreenSize};
+use vmm_devices::{Acceleration, Keyboard, Pointer, ScreenSize};
 
 use crate::machine::Error;
 
 const PAGE: usize = 4096;
 /// Début de l'image dans sa propre mémoire ; l'invité la place ailleurs.
 const START: GuestAddress = GuestAddress(0);
+
+/// Carte graphique à brancher.
+#[derive(Debug, Clone)]
+pub enum Graphics {
+    /// Garde la taille du démarrage.
+    Fixed,
+    /// L'invité change ensuite la taille de l'écran, s'il en a le pilote.
+    Resizable,
+    /// De plus, dessine en 3D avec la carte de l'hôte.
+    Accelerated(Acceleration),
+}
 
 /// Image dessinée par l'invité.
 #[derive(Clone)]

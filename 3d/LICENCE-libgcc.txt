@@ -1,0 +1,11 @@
+libgcc_s_seh-1.dll vient de GCC, distribué par MSYS2 (paquet
+mingw-w64-ucrt-x86_64-gcc-libs).
+
+Copyright (C) Free Software Foundation, Inc.
+
+GCC est un logiciel libre, sous licence GNU GPL version 3 ou ultérieure, avec la
+« GCC Runtime Library Exception » version 3.1. Il est distribué sans aucune garantie.
+Le texte de la GPL est celui de la licence de Kernos, fournie avec lui.
+
+Exception : https://www.gnu.org/licenses/gcc-exception-3.1.html
+Code source : https://gcc.gnu.org/ et https://packages.msys2.org/base/mingw-w64-gcc

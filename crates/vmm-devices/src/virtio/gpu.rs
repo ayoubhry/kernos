@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap, VolatileSlice};
@@ -16,6 +17,9 @@ use crate::display::BootScreen;
 use crate::pci::PciConfig;
 use crate::screen::{CURSOR_SIZE, LiveScreen, MAX_IMAGE_LEN};
 use crate::state::{self, Archive, Stored, stored};
+
+#[cfg(windows)]
+pub mod virgl;
 
 const CONTROL: usize = 0;
 
@@ -173,6 +177,16 @@ stored!(Scanout {
 struct Shared {
     size: Mutex<(u32, u32)>,
     notifier: OnceLock<Notifier>,
+}
+
+/// Accélération 3D demandée pour une VM.
+#[derive(Debug, Clone)]
+pub struct Acceleration {
+    /// Dossier de virglrenderer et de ses bibliothèques.
+    pub libraries: PathBuf,
+    /// Sur un PC à deux cartes, prend celle de NVIDIA plutôt que celle du
+    /// processeur.
+    pub nvidia: bool,
 }
 
 /// Permet à l'hôte de changer la taille de l'écran.
@@ -339,6 +353,7 @@ impl Gpu {
         let draw = || copy(memory, resource, &self.screen, shown, part);
         if (shown.width, shown.height) == self.screen.size() {
             draw();
+            self.screen.mark_drawn();
         } else {
             self.screen.replace((shown.width, shown.height), draw);
         }

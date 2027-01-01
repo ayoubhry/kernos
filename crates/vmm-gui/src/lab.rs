@@ -213,6 +213,13 @@ impl LabPage {
         Ok(())
     }
 
+    /// Prend en compte les labos déposés par une extension.
+    pub fn sync(&mut self) {
+        if self.store.sync() {
+            self.load();
+        }
+    }
+
     /// Enregistre ce qui a changé.
     pub fn save_changes(&mut self, ctx: &Context) -> Result<(), String> {
         let stored = self.store.current();

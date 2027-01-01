@@ -1,0 +1,29 @@
+[package]
+name = "stagiaire-sio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+authors = ["ayoubhry"]
+description = "Stagiaire SIO : Opération Nordalis — RPG 2D Pixel Art BTS SIO SISR & Addon pour Kernos"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "links", "system_fonts", "wgpu_no_default_features"] }
+egui_extras = { version = "0.38.1", default-features = false, features = ["svg"] }
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+vmm-lab = { path = "../../crates/vmm-lab" }
+
+[target."cfg(windows)".dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = ["dx12", "parking_lot", "std", "wgsl"] }
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
+opt-level = "s"

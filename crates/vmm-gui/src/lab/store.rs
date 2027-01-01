@@ -20,12 +20,19 @@ struct Entry {
     stored: Stored,
     /// Garde les VM reliées, même quand un autre labo est affiché.
     lab: Lab,
+    /// Vrai si le fichier n'a pas reçu la dernière modification.
+    unsaved: bool,
 }
 
 impl Entry {
     fn new(path: PathBuf, stored: Stored) -> Self {
         let lab = Lab::new(stored.topology.clone());
-        Self { path, stored, lab }
+        Self {
+            path,
+            stored,
+            lab,
+            unsaved: false,
+        }
     }
 }
 
@@ -124,6 +131,33 @@ impl Store {
         self.write()
     }
 
+    /// Relit les labos qu'une extension a déposés ou modifiés. Renvoie vrai si le labo
+    /// choisi n'est plus le même : un nouveau est choisi d'office.
+    pub fn sync(&mut self) -> bool {
+        let mut changed = false;
+        let entries = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        for path in entries.map(|entry| entry.path()) {
+            if path.extension().is_none_or(|extension| extension != "toml") {
+                continue;
+            }
+            let Ok(fresh) = load(&path) else { continue };
+            match self.labs.iter().position(|lab| lab.path == path) {
+                None => {
+                    self.labs.push(Entry::new(path, fresh));
+                    self.index = self.labs.len() - 1;
+                    changed = true;
+                }
+                Some(index) => {
+                    let lab = &mut self.labs[index];
+                    if !lab.unsaved && lab.stored != fresh {
+                        lab.stored = fresh;
+                        changed |= index == self.index;
+                    }
+                }
+            }
+        }
+        changed
+    }
     pub fn save(&mut self, name: &str, topology: &Topology) -> Result<(), String> {
         self.labs[self.index].stored = Stored {
             name: name.to_owned(),
@@ -132,7 +166,13 @@ impl Store {
         self.write()
     }
 
-    fn write(&self) -> Result<(), String> {
+    fn write(&mut self) -> Result<(), String> {
+        let result = self.write_file();
+        self.labs[self.index].unsaved = result.is_err();
+        result
+    }
+
+    fn write_file(&self) -> Result<(), String> {
         let Entry { path, stored, .. } = &self.labs[self.index];
         let text = toml::to_string(stored).map_err(|e| e.to_string())?;
         fs::create_dir_all(&self.dir)
@@ -188,5 +228,30 @@ mod tests {
         store.delete_current().unwrap();
         let store = Store::open(&root.0);
         assert_eq!(store.names().collect::<Vec<_>>(), ["Labo 1", "Labo 2"]);
+    }
+
+    #[test]
+    fn labs_written_by_an_addon_appear_without_losing_changes() {
+        let root = TempRoot::new("labos-extension");
+        let mut store = Store::open(&root.0);
+        store.save("Mien", &Topology::default()).unwrap();
+        assert!(!store.sync());
+
+        let file = root.0.join("labos").join("nordalis.toml");
+        fs::write(&file, "name = 'Ticket 1'").unwrap();
+        assert!(store.sync());
+        assert_eq!(store.current().name, "Ticket 1");
+
+        // Un autre labo que celui affiché ne le dérange pas.
+        store.index = 0;
+        fs::write(&file, "name = 'Ticket 2'").unwrap();
+        assert!(!store.sync());
+        assert_eq!(store.names().collect::<Vec<_>>(), ["Mien", "Ticket 2"]);
+
+        // Une modification qui n'a pas pu être écrite est gardée.
+        store.labs[0].stored.name = "Modifié".into();
+        store.labs[0].unsaved = true;
+        assert!(!store.sync());
+        assert_eq!(store.current().name, "Modifié");
     }
 }

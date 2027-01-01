@@ -18,10 +18,11 @@ const PIXEL: usize = 4;
 const CURSOR_LEN: usize = CURSOR_SIZE * CURSOR_SIZE * PIXEL;
 
 // Des nombres de 32 bits, puis le curseur, puis l'image.
-const HEADER_LEN: usize = 24;
+const HEADER_LEN: usize = 28;
 const CHANGES: usize = 0;
 const SIZE: usize = 4;
 const CURSOR: usize = 12;
+const DRAWINGS: usize = 24;
 const CURSOR_PIXELS: usize = 0x1000;
 const PIXELS: usize = CURSOR_PIXELS + CURSOR_LEN;
 
@@ -67,6 +68,35 @@ pub enum Area {
     Boot,
     /// Un [`LiveScreen`].
     Live,
+}
+
+/// Change chaque fois que la carte modifie le [`LiveScreen`] : tant qu'elle reste la
+/// même, relire l'image ne sert à rien.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revision {
+    /// L'invité dessine directement dans l'image du démarrage, sans prévenir.
+    Unknown,
+    Live {
+        changes: u32,
+        drawings: u32,
+    },
+}
+
+/// À demander avant [`read`] : un dessin fait entre les deux sera alors relu. `None`
+/// si `fetch` échoue.
+pub fn revision(mut fetch: impl FnMut(Area, usize, &mut [u8]) -> bool) -> Option<Revision> {
+    let mut header = [0; HEADER_LEN];
+    if !fetch(Area::Live, 0, &mut header) {
+        return None;
+    }
+    let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+    Some(match word(SIZE) {
+        0 => Revision::Unknown,
+        _ => Revision::Live {
+            changes: word(CHANGES),
+            drawings: word(DRAWINGS),
+        },
+    })
 }
 
 /// Lit l'image affichée : celle du démarrage, de taille `boot`, tant que l'invité
@@ -175,6 +205,12 @@ impl LiveScreen {
         self.put(CHANGES, changes.wrapping_add(2));
     }
 
+    /// Annonce un dessin terminé, voir [`Revision`].
+    pub(crate) fn mark_drawn(&self) {
+        fence(Ordering::SeqCst);
+        self.put(DRAWINGS, self.get(DRAWINGS).wrapping_add(1));
+    }
+
     /// Pixels de l'image, à partir d'un décalage en octets.
     pub(crate) fn pixels(&self, offset: usize, len: usize) -> Option<VolatileSlice<'_>> {
         let at = GuestAddress((PIXELS + offset) as u64);
@@ -189,11 +225,13 @@ impl LiveScreen {
                 target.copy_from(&zeros);
             }
         }
+        self.mark_drawn();
     }
 
     pub(crate) fn move_cursor(&self, x: u32, y: u32) {
         self.put(CURSOR, x);
         self.put(CURSOR + 4, y);
+        self.mark_drawn();
     }
 
     /// `None` cache le curseur.
@@ -205,6 +243,7 @@ impl LiveScreen {
             written.expect("le curseur fait partie de la zone");
         }
         self.put(CURSOR + 8, pixels.is_some().into());
+        self.mark_drawn();
     }
 }
 
@@ -239,6 +278,31 @@ mod tests {
         // Un écran de taille fixe n'a pas de place pour une autre image.
         let fixed = LiveScreen::new(false).unwrap();
         assert!(fixed.pixels(0, 4).is_none());
+    }
+
+    #[test]
+    fn every_drawing_changes_the_revision() {
+        let screen = LiveScreen::new(true).unwrap();
+        let now = || revision(|_, offset, target| screen.fetch(offset, target)).unwrap();
+        assert_eq!(now(), Revision::Unknown);
+        screen.replace((2, 2), || ());
+        let mut known = now();
+        assert_eq!(now(), known, "rien n'a changé");
+        let drawings: [&dyn Fn(); 5] = [
+            &|| screen.mark_drawn(),
+            &|| screen.move_cursor(1, 1),
+            &|| screen.set_cursor(None),
+            &|| screen.blank(),
+            &|| screen.replace((3, 2), || ()),
+        ];
+        for draw in drawings {
+            draw();
+            assert_ne!(now(), known);
+            known = now();
+        }
+        screen.replace((0, 0), || ());
+        assert_eq!(now(), Revision::Unknown);
+        assert_eq!(revision(|_, _, _| false), None);
     }
 
     #[test]

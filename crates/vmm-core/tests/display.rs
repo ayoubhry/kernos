@@ -54,7 +54,9 @@ fn guest_uses_the_screen_keyboard_and_pointer() {
     machine
         .attach_disk(DiskImage::open(&iso, true).unwrap())
         .unwrap();
-    let display = machine.attach_display(1024, 768, false).unwrap();
+    let display = machine
+        .attach_display(1024, 768, vmm_core::Graphics::Fixed)
+        .unwrap();
     machine.load_firmware(&firmware).unwrap();
     let machine = machine.start().unwrap();
 

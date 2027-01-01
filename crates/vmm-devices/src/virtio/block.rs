@@ -59,13 +59,19 @@ impl Block {
         match kind {
             REQUEST_READ => {
                 let (mut offset, len) = self.locate(sector, writable)?;
-                for piece in pieces(writable) {
-                    let data = &mut self.buffer[..piece.len as usize];
+                let pieces: Vec<_> = pieces(writable).collect();
+                for (batch, batch_len) in batches(&pieces) {
+                    let data = &mut self.buffer[..batch_len];
                     self.disk.read_at(offset, data)?;
-                    memory
-                        .write_slice(data, piece.addr)
-                        .map_err(io::Error::other)?;
-                    offset += u64::from(piece.len);
+                    let mut rest = &*data;
+                    for piece in batch {
+                        let (part, others) = rest.split_at(piece.len as usize);
+                        memory
+                            .write_slice(part, piece.addr)
+                            .map_err(io::Error::other)?;
+                        rest = others;
+                    }
+                    offset += batch_len as u64;
                 }
                 Ok((STATUS_OK, len))
             }
@@ -74,11 +80,17 @@ impl Block {
                     return Err(io::ErrorKind::ReadOnlyFilesystem.into());
                 }
                 let (mut offset, _) = self.locate(sector, readable)?;
-                for piece in pieces(readable) {
-                    let data = &mut self.buffer[..piece.len as usize];
-                    read_guest(memory, piece.addr, data)?;
+                let pieces: Vec<_> = pieces(readable).collect();
+                for (batch, batch_len) in batches(&pieces) {
+                    let data = &mut self.buffer[..batch_len];
+                    let mut filled = 0;
+                    for piece in batch {
+                        let end = filled + piece.len as usize;
+                        read_guest(memory, piece.addr, &mut data[filled..end])?;
+                        filled = end;
+                    }
                     self.disk.write_at(offset, data)?;
-                    offset += u64::from(piece.len);
+                    offset += batch_len as u64;
                 }
                 Ok((STATUS_OK, 0))
             }
@@ -190,6 +202,26 @@ fn pieces(segments: &[Segment]) -> impl Iterator<Item = Segment> {
     })
 }
 
+/// Regroupe les morceaux qui tiennent ensemble dans le tampon, avec leur longueur
+/// totale, pour un seul accès au fichier : la mémoire d'un invité est souvent
+/// éparpillée page par page.
+fn batches(pieces: &[Segment]) -> impl Iterator<Item = (&[Segment], usize)> {
+    let mut rest = pieces;
+    std::iter::from_fn(move || {
+        let (mut count, mut len) = (0, 0);
+        for piece in rest {
+            if count > 0 && len + piece.len as usize > BUFFER_LEN {
+                break;
+            }
+            count += 1;
+            len += piece.len as usize;
+        }
+        let (batch, others) = rest.split_at(count);
+        rest = others;
+        (count > 0).then_some((batch, len))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::queue::tests::Driver;
@@ -249,6 +281,56 @@ mod tests {
         }
         let status = request(&mut block, &mut driver, 99, 0, 512);
         assert_eq!(status, STATUS_UNSUPPORTED);
+    }
+
+    #[test]
+    fn scattered_memory_keeps_its_order() {
+        let disk = TempDisk::new("eparpille", 1 << 20);
+        let mut block = Block::new(DiskImage::open(&disk.0, false).unwrap());
+        let mut driver = Driver::new();
+        let memory = driver.memory.clone();
+        // Dans le désordre, et plus que le tampon en tout comme en un seul segment.
+        let parts = [
+            (0x9_0000, 4096),
+            (0x1_0000, 300 << 10),
+            (0x8000, 512),
+            (0xA_0001, 100 << 10),
+            (0x8_0000, 1536),
+        ];
+        let mut run = |kind, round: u32| {
+            memory.write_obj(kind, GuestAddress(HEADER)).unwrap();
+            memory.write_obj(3u64, GuestAddress(HEADER + 8)).unwrap();
+            let mut seen = Vec::new();
+            let mut segments = vec![(HEADER, 16, false)];
+            for (addr, len) in parts {
+                let bytes: Vec<u8> = (0..len)
+                    .map(|i| ((i * 7 + len) % 251 * round) as u8)
+                    .collect();
+                memory.write_slice(&bytes, GuestAddress(addr)).unwrap();
+                segments.push((addr, len, kind == REQUEST_READ));
+            }
+            segments.push((STATUS, 1, true));
+            driver.submit(&segments);
+            let chain = driver.queue.pop(&memory).unwrap().unwrap();
+            block.handle(0, &memory, &chain);
+            assert_eq!(
+                memory.read_obj::<u8>(GuestAddress(STATUS)).unwrap(),
+                STATUS_OK
+            );
+            for (addr, len) in parts {
+                let mut bytes = vec![0; len as usize];
+                memory.read_slice(&mut bytes, GuestAddress(addr)).unwrap();
+                seen.extend(bytes);
+            }
+            seen
+        };
+        let written = run(REQUEST_WRITE, 1);
+        assert!(run(REQUEST_READ, 0) == written);
+        drop(block);
+        let mut stored = vec![0; written.len()];
+        let mut image = DiskImage::open(&disk.0, true).unwrap();
+        image.read_at(3 * 512, &mut stored).unwrap();
+        assert!(stored == written);
     }
 
     #[test]

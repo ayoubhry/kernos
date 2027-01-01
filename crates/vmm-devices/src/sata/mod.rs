@@ -135,7 +135,7 @@ impl Transfer<'_> {
     }
 
     /// Morceaux couvrant les `len` premiers octets, et leur position.
-    fn pieces(&self, len: u32) -> Vec<(GuestAddress, u32, u32)> {
+    fn pieces(&self, len: u32) -> Vec<Piece> {
         let mut pieces = Vec::new();
         let mut done = 0;
         for &(addr, segment) in &self.segments {
@@ -154,12 +154,17 @@ impl Transfer<'_> {
     /// Lit `len` octets du disque vers l'invité.
     fn read_disk(&mut self, disk: &mut DiskImage, offset: u64, len: u32) -> io::Result<()> {
         self.check(disk, offset, len)?;
-        for (addr, part, position) in self.pieces(len) {
-            let data = scratch(self.scratch, part);
-            disk.read_at(offset + u64::from(position), data)?;
-            self.memory
-                .write_slice(data, addr)
-                .map_err(io::Error::other)?;
+        let pieces = self.pieces(len);
+        for batch in batches(&pieces) {
+            let (start, batch_len) = extent(batch);
+            let data = scratch(self.scratch, batch_len);
+            disk.read_at(offset + u64::from(start), data)?;
+            for &(addr, part, position) in batch {
+                let part = &data[(position - start) as usize..][..part as usize];
+                self.memory
+                    .write_slice(part, addr)
+                    .map_err(io::Error::other)?;
+            }
         }
         Ok(())
     }
@@ -167,12 +172,17 @@ impl Transfer<'_> {
     /// Écrit `len` octets de l'invité sur le disque.
     fn write_disk(&mut self, disk: &mut DiskImage, offset: u64, len: u32) -> io::Result<()> {
         self.check(disk, offset, len)?;
-        for (addr, part, position) in self.pieces(len) {
-            let data = scratch(self.scratch, part);
-            self.memory
-                .read_slice(data, addr)
-                .map_err(io::Error::other)?;
-            disk.write_at(offset + u64::from(position), data)?;
+        let pieces = self.pieces(len);
+        for batch in batches(&pieces) {
+            let (start, batch_len) = extent(batch);
+            let data = scratch(self.scratch, batch_len);
+            for &(addr, part, position) in batch {
+                let part = &mut data[(position - start) as usize..][..part as usize];
+                self.memory
+                    .read_slice(part, addr)
+                    .map_err(io::Error::other)?;
+            }
+            disk.write_at(offset + u64::from(start), data)?;
         }
         Ok(())
     }
@@ -198,6 +208,30 @@ impl Transfer<'_> {
         }
         Ok(len)
     }
+}
+
+/// Adresse chez l'invité, longueur, et position dans le transfert.
+type Piece = (GuestAddress, u32, u32);
+
+/// Regroupe des morceaux qui se suivent sur le disque, pour un seul accès au fichier :
+/// la mémoire d'un invité est souvent éparpillée page par page.
+fn batches(pieces: &[Piece]) -> impl Iterator<Item = &[Piece]> {
+    let mut rest = pieces;
+    std::iter::from_fn(move || {
+        let &(_, _, start) = rest.first()?;
+        let fits = |&(_, part, position): &Piece| position + part - start <= PIECE_LEN;
+        // Un morceau seul tient toujours.
+        let count = rest.iter().take_while(|piece| fits(piece)).count().max(1);
+        let (batch, others) = rest.split_at(count);
+        rest = others;
+        Some(batch)
+    })
+}
+
+/// Position et longueur d'un groupe, qui n'est jamais vide.
+fn extent(batch: &[Piece]) -> (u32, u32) {
+    let (_, _, start) = batch[0];
+    (start, batch.iter().map(|&(_, part, _)| part).sum())
 }
 
 fn scratch(buffer: &mut Vec<u8>, len: u32) -> &mut [u8] {
@@ -730,15 +764,20 @@ mod tests {
 
         /// Exécute une commande dont les données sont coupées en deux.
         fn run(&self, fis: &[u8], packet: &[u8], len: u32) -> (u32, u32) {
+            self.run_parts(fis, packet, &[(DATA, 6), (DATA + 6, len - 6)])
+        }
+
+        fn run_parts(&self, fis: &[u8], packet: &[u8], parts: &[(u64, u32)]) -> (u32, u32) {
             let write = |addr, bytes: &[u8]| {
                 self.memory.write_slice(bytes, GuestAddress(addr)).unwrap();
             };
-            write(LIST, &(2u32 << 16 | 5).to_le_bytes());
+            write(LIST, &((parts.len() as u32) << 16 | 5).to_le_bytes());
             write(LIST + 8, &TABLE.to_le_bytes());
-            let mut table = vec![0; 0xA0];
+            let mut table = vec![0; 0x80 + parts.len() * 16];
             table[..fis.len()].copy_from_slice(fis);
             table[0x40..0x40 + packet.len()].copy_from_slice(packet);
-            for (at, addr, len) in [(0x80, DATA, 6), (0x90, DATA + 6, len - 6)] {
+            for (index, (addr, len)) in parts.iter().enumerate() {
+                let at = 0x80 + index * 16;
                 table[at..at + 8].copy_from_slice(&addr.to_le_bytes());
                 table[at + 12..at + 16].copy_from_slice(&(len - 1u32).to_le_bytes());
             }
@@ -777,6 +816,18 @@ mod tests {
     }
 
     #[test]
+    fn scattered_pages_share_one_access() {
+        let pages = |count: u32| -> Vec<Piece> {
+            let page = |i: u32| (GuestAddress(u64::from(i) * 0x3000), 4096, i * 4096);
+            (0..count).map(page).collect()
+        };
+        let extents = |pieces: &[Piece]| batches(pieces).map(extent).collect::<Vec<_>>();
+        assert_eq!(extents(&[]), []);
+        assert_eq!(extents(&pages(4)), [(0, 16384)]);
+        assert_eq!(extents(&pages(65)), [(0, PIECE_LEN), (PIECE_LEN, 4096)]);
+    }
+
+    #[test]
     fn disk_keeps_what_the_guest_writes() {
         let disk = TempDisk::new("sata", 1 << 20);
         let rig = Rig::new(SataDrive::Disk(DiskImage::open(&disk.0, false).unwrap()));
@@ -801,6 +852,48 @@ mod tests {
         assert_eq!(rig.run(&ata(0xEC, 0, 0), &[], 512), (0x50, 512));
         let identity = rig.data(512);
         assert_eq!(identity[200..204], 2048u32.to_le_bytes());
+    }
+
+    #[test]
+    fn scattered_memory_keeps_its_order() {
+        let disk = TempDisk::new("sata-eparpille", 1 << 20);
+        let rig = Rig::new(SataDrive::Disk(DiskImage::open(&disk.0, false).unwrap()));
+        // 800 secteurs dans le désordre, avec un morceau plus grand que le tampon.
+        let parts = [
+            (0x9_0000, 4096),
+            (0x1_0000, 300 << 10),
+            (0x8000, 514),
+            (0xA_0000, (96 << 10) - 514),
+        ];
+        let parts = &parts[..];
+        let sectors = parts.iter().map(|part| part.1).sum::<u32>() / 512;
+        let command = |code| {
+            let mut fis = ata(code, 3, sectors as u8);
+            fis[13] = (sectors >> 8) as u8;
+            fis
+        };
+        let mut written = Vec::new();
+        for &(addr, len) in parts {
+            let bytes: Vec<u8> = (0..len).map(|i| ((i * 7 + len) % 251) as u8).collect();
+            rig.memory.write_slice(&bytes, GuestAddress(addr)).unwrap();
+            written.extend(bytes);
+        }
+        let done = (0x50, sectors * 512);
+        assert_eq!(rig.run_parts(&command(0x35), &[], parts), done);
+        for &(addr, len) in parts {
+            let zeros = vec![0; len as usize];
+            rig.memory.write_slice(&zeros, GuestAddress(addr)).unwrap();
+        }
+        assert_eq!(rig.run_parts(&command(0x25), &[], parts), done);
+        let mut read = Vec::new();
+        for &(addr, len) in parts {
+            let mut bytes = vec![0; len as usize];
+            rig.memory
+                .read_slice(&mut bytes, GuestAddress(addr))
+                .unwrap();
+            read.extend(bytes);
+        }
+        assert!(read == written);
     }
 
     #[test]

@@ -12,9 +12,11 @@ members = [
     "crates/vmm-smb",
     "crates/vmm-tpm",
 ]
+# Les extensions sont des programmes à part, avec leurs propres dépendances.
+exclude = ["extensions"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 publish = false
 license = "GPL-3.0-only"

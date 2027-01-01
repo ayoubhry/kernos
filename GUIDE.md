@@ -31,8 +31,8 @@ L'interface graphique crée, règle et lance des VM, plusieurs à la fois : Alpi
 installé automatiquement et utilisé dans une console, ou un autre système, Linux ou Windows,
 depuis une image ISO, avec son écran. La machine émulée a un bus PCI, des disques, des cartes
 réseau, un IOAPIC, une horloge CMOS et l'arrêt ACPI. En démarrage UEFI, elle peut aussi
-avoir un écran, un clavier, une souris et une [carte son](#son). Elle a de 1 à 16 processeurs,
-sans accélération 3D.
+avoir un écran, avec ou sans [accélération 3D](#accélération-3d), un clavier, une souris et une
+[carte son](#son). Elle a de 1 à 16 processeurs.
 
 Ces périphériques sont VirtIO pour Linux. Windows reçoit du matériel dont il a déjà les
 pilotes : voir [Windows](#windows).
@@ -83,7 +83,7 @@ fonctionne, sans accélérer la VM.
 | `vmm-tpm` | Puce TPM 2.0 : le code C de référence de Microsoft, dans `vendor`, et ce qui le relie à Rust |
 | `vmm-core` | RAM invité, bus, chargeurs Linux et UEFI, firmware UEFI et clés du démarrage sécurisé, tables ACPI, boucle vCPU |
 | `vmm-cli` | Exécutable en ligne de commande, fenêtre de l'écran |
-| `vmm-gui` | Interface graphique `egui` : bibliothèque de VM, console, écran, réglages ; logo et icônes dans `assets` |
+| `vmm-gui` | Interface graphique `egui` : bibliothèque de VM, console, écran, réglages ; logo et icônes dans `assets`. Les logos des systèmes appartiennent à leurs propriétaires |
 
 ## Prérequis
 
@@ -286,7 +286,8 @@ la remet exactement où elle en était, programmes ouverts compris, même après
   remette à l'heure par Internet. Sous Linux, `hwclock -s` le fait tout de suite.
 - Les téléchargements et autres connexions ouvertes vers Internet sont coupés ; le réseau
   fonctionne ensuite normalement.
-- Une installation en cours d'Alpine par Kernos ne se met pas en pause.
+- Une installation en cours d'Alpine par Kernos ne se met pas en pause, ni une VM avec
+  l'[accélération 3D](#accélération-3d).
 - Essayé avec Alpine Linux, et avec l'environnement d'installation de Windows Server 2016, pas
   avec un Windows installé.
 
@@ -342,13 +343,38 @@ Un dossier qui contient Kernos ne se partage qu'en lecture seule.
 En ligne de commande : `--share C:\chemin\du\dossier`, et `--share-read-only` en plus pour la
 lecture seule.
 
+### Extensions
+
+Une extension est un programme indépendant, importé depuis « Composants & Extensions ». Kernos copie ses fichiers
+dans `extensions\<id>`, à côté des VM, après l'accord de l'utilisateur : elle a tous ses droits, sans isolation.
+Rien n'est lancé d'office. Elle est décrite par `addon.toml`, à côté de son programme ou un dossier au-dessus de
+`addon` :
+
+```toml
+id = "mon-outil"              # nom de son dossier : lettres sans accent, chiffres, - et _
+name = "Mon outil"
+version = "1.0"
+author = "Moi"                # facultatif, comme tout ce qui suit la description
+description = "Ce qu'il fait."
+executable = "mon-outil.exe"
+files = ["donnees/carte.txt"] # autres fichiers à copier ; aucun chemin ne peut sortir du dossier
+pinned = true                 # bouton dans la barre latérale
+pass_kernos_data = true       # ajoute « --kernos-data DOSSIER » aux arguments
+args = []
+```
+
+- `icone.svg`, facultative et blanche, remplace l'icône par défaut (64 Kio au plus).
+- Dans ce dossier de données, un fichier ajouté à `labos` apparaît à l'ouverture de la page « Labo réseau ».
+- Un exemple complet est dans `extensions/stagiaire-sio`, un jeu sur le métier d'administrateur réseau. Il a ses
+  propres dépendances, hors de celles de Kernos ; `build-addon.ps1` le prépare dans `dist\stagiaire-sio`.
+
 ## Installateur
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
-Compile Kernos et crée `dist\Kernos-0.5.0.msi` (5 Mo), avec les seuls outils de Windows. Sur le PC
+Compile Kernos et crée `dist\Kernos-0.6.0.msi` (8 Mo), avec les seuls outils de Windows. Sur le PC
 où on l'ouvre, ni Rust ni le code source ne sont nécessaires.
 
 - Il installe Kernos dans `Program Files`, avec un raccourci dans le menu Démarrer et, au choix,
@@ -364,7 +390,7 @@ où on l'ouvre, ni Rust ni le code source ne sont nécessaires.
 - Les VM créées depuis le dossier du projet n'y apparaissent pas : les reprendre avec « Importer ».
 - L'installateur n'est pas signé : Windows affiche « Éditeur inconnu » et peut demander une
   confirmation.
-- `msiexec /i Kernos-0.5.0.msi /qn`, dans un terminal administrateur, installe sans fenêtre ;
+- `msiexec /i Kernos-0.6.0.msi /qn`, dans un terminal administrateur, installe sans fenêtre ;
   `ENABLEHYPERV=1` active aussi l'hyperviseur, et peut alors redémarrer le PC.
 
 ## Sans interface graphique
@@ -413,7 +439,7 @@ cargo run --release -p vmm-cli -- boot --display --uefi --net --memory 2048 --di
 - Les raccourcis que Windows se réserve, comme Alt+Tab, n'atteignent pas la VM.
 - Fermer la fenêtre arrête la VM de force, après confirmation. Un redémarrage demandé par la
   VM ferme aussi la fenêtre : relancer la commande.
-- Pas d'accélération 3D.
+- Pas d'accélération 3D, sauf avec `--acceleration` : voir [Accélération 3D](#accélération-3d).
 - L'ISO « virt » d'Alpine n'active pas l'écran toute seule : `modprobe simpledrm` dans sa
   console série, ou `modprobe virtio_gpu` avec `--resizable`.
 
@@ -439,13 +465,33 @@ l'écran d'une VM reste noir, décocher « Adapter ensuite le bureau à la taill
   seconde.
 - La largeur est arrondie à un multiple de 8 pixels. L'écran a au moins 640 × 480 pixels.
 - Sans bureau, dans un terminal, l'écran peut rétrécir mais pas dépasser la taille du démarrage.
-- Vérifié avec GNOME (Wayland) et Xfce (X11) sous Alpine. Pas encore essayé avec Ubuntu, Debian,
-  Fedora ni KDE.
+- Vérifié avec GNOME et KDE Plasma (Wayland) et Xfce (X11) sous Alpine. Pas encore essayé avec Ubuntu,
+  Debian ni Fedora.
 - Vérifié avec Windows 11 installé : le bureau suit la fenêtre dès la fin de l'installation du pilote, sans
   redémarrer, et encore après un redémarrage ou une pause. Avec Windows Server 2016, vérifié dans son
   programme d'installation seulement.
 - La demande d'accord à l'administrateur n'a pas encore été vue sur un compte Windows ordinaire : la VM
   d'essai utilisait le compte « Administrateur », qui n'en a pas besoin.
+
+### Accélération 3D
+
+La carte graphique du PC peut dessiner l'écran d'une VM Linux, par OpenGL. Désactivée d'office, elle s'active
+dans « Configuration », VM éteinte. En ligne de commande : `--acceleration .\3d`, où `3d` est le
+dossier des bibliothèques, et `--nvidia` en plus pour choisir cette carte.
+
+- Mesuré sur un portable, avec Alpine et Weston en 1024 × 640 (glmark2) : 156 sans accélération, 2714 avec
+  l'Intel Iris Xe, 1308 avec la NVIDIA RTX 3070. L'image doit revenir de la carte vers Windows, ce qui coûte
+  plus avec une carte séparée. WebGL dans Firefox passe de 24 à presque 60 images par seconde.
+- La carte est celle que Windows choisit, ou la NVIDIA. Son nom est écrit dans le journal de la VM.
+- La pause est refusée : ce que contient la carte graphique ne peut pas être enregistré.
+- La VM utilise le pilote `virtio_gpu` de Linux et Mesa (virgl), déjà présents dans les distributions
+  courantes. L'écran s'adapte aussi à la fenêtre.
+- Pas de Vulkan, et rien pour Windows, qui n'a pas de pilote pour cette carte.
+- **Sécurité** : les commandes 3D de la VM sont exécutées par [virglrenderer](3d/LISEZMOI.md) et le pilote du
+  PC, dans le programme de la VM. Kernos vérifie leurs tailles et leurs adresses, mais une faille de ces deux
+  logiciels donnerait accès au PC. À réserver aux VM de confiance.
+- Vérifié sous Alpine avec Weston, GNOME, KDE Plasma et Firefox, sur Intel et NVIDIA. Pas encore essayé avec
+  Ubuntu, Fedora, une carte AMD, ni pendant des heures.
 
 ### Sécurité
 
@@ -572,6 +618,7 @@ cargo test --workspace                                 # sans hyperviseur
 cargo test -p vmm-core --test whp -- --ignored         # sur un vrai vCPU
 cargo test -p vmm-core --test display -- --ignored     # écran, clavier et souris (Alpine)
 cargo test -p vmm-core --test resize -- --ignored      # changement de taille de l'écran (Alpine)
+cargo test -p vmm-devices --lib -- --ignored             # commandes 3D hostiles, sur la carte graphique du PC
 cargo test -p vmm-smb --test windows -- --ignored      # dossier partagé, par le client du PC (Windows 11 24H2)
 cargo test -p vmm-cli --test alpine -- --ignored       # démarre et installe Alpine (exige Internet et fetch-alpine.ps1)
 ```

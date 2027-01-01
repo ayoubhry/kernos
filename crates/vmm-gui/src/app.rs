@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, CentralPanel, Color32, Context, CursorIcon, Frame, Layout, Margin, OpenUrl, Panel,
-    Rect, Response, RichText, ScrollArea, Sense, Theme, Ui, Vec2, ViewportCommand, ViewportId,
-    pos2, vec2,
+    self, Align, CentralPanel, Color32, Context, CursorIcon, Frame, Image, Layout, Margin, OpenUrl,
+    Panel, Rect, Response, RichText, ScrollArea, Sense, Theme, Ui, Vec2, ViewportCommand,
+    ViewportId, pos2, vec2,
 };
 use vmm_hypervisor::platform_hypervisor;
 
+use crate::addons::{Addons, Package};
 use crate::dialogs::{self, Creation, Dialog};
 use crate::icons::{self, Icon};
 use crate::lab::LabPage;
@@ -20,13 +21,15 @@ use crate::machine_view::Tab;
 use crate::monitor::{self, History};
 use crate::picker::{self, Picker, Purpose};
 use crate::session::Repaint;
+use crate::system::System;
 use crate::theme::{self, palette};
 use crate::widgets::{banner, dot, status_color, status_text, text_row, tool_button};
-use crate::window::Request;
+use crate::window::{NO_PAUSE, Request};
 use crate::{machine_view, network_view, pages, snapshot_view, titlebar, usage_view};
 
 const GITHUB_URL: &str = "https://github.com/ayoubhry/kernos";
 const RAIL_WIDTH: f32 = 69.0;
+const RAIL_BUTTON: f32 = 54.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -83,6 +86,13 @@ pub enum Action {
         index: usize,
         device: u32,
     },
+    /// Choisir un fichier `addon.toml` à importer dans Kernos.
+    PickAddon,
+    /// Accord donné par l'utilisateur.
+    ImportAddon,
+    LaunchAddon(usize),
+    TogglePinAddon(usize),
+    DeleteAddon(usize),
     /// Met les VM en pause, puis quitte.
     PauseAndQuit,
     Quit,
@@ -97,6 +107,7 @@ pub struct App {
     snapshot_name: Option<String>,
     host: History,
     lab: LabPage,
+    addons: Addons,
     dialog: Option<Dialog>,
     picker: Option<Picker>,
     hypervisor: Result<&'static str, String>,
@@ -109,9 +120,11 @@ impl App {
     pub fn new(ctx: &Context, data: &Path, scripts: &Path) -> Self {
         theme::install(ctx);
         let mut lab = LabPage::new(data);
+        let mut addons = Addons::open(data);
         Self {
-            error: lab.take_error(),
+            error: lab.take_error().or_else(|| addons.error.take()),
             lab,
+            addons,
             library: Library::open(data, scripts),
             page: Page::Machines,
             tab: Tab::Details,
@@ -229,6 +242,20 @@ impl App {
                     self.lab.set_vm(device, card, name);
                 })
             }
+            Action::PickAddon => {
+                self.pick(Purpose::Addon, frame);
+                Ok(())
+            }
+            Action::ImportAddon => match self.dialog.take() {
+                Some(Dialog::ImportAddon { package, .. }) => self.addons.import(*package),
+                _ => Ok(()),
+            },
+            Action::LaunchAddon(index) => self.addons.launch(index),
+            Action::TogglePinAddon(index) => self.addons.toggle_pin(index),
+            Action::DeleteAddon(index) => {
+                self.dialog = None;
+                self.addons.delete(index)
+            }
             Action::PauseAndQuit => {
                 self.library.pause_all();
                 self.dialog = Some(Dialog::Pausing);
@@ -314,6 +341,14 @@ impl App {
                 }
                 Err(error) => self.error = Some(error),
             },
+            Purpose::Addon => match Package::open(&file) {
+                Ok(package) => {
+                    let update = self.addons.is_installed(&package.manifest.id);
+                    let package = Box::new(package);
+                    self.dialog = Some(Dialog::ImportAddon { package, update });
+                }
+                Err(error) => self.error = Some(error),
+            },
             Purpose::Share => {
                 if let Some(Dialog::Settings(index)) = self.dialog {
                     let machine = &mut self.library.machines[index];
@@ -343,6 +378,8 @@ impl App {
                                     nouvelle VM depuis cette ISO.";
                         return picker::warn(frame, text.into());
                     }
+                    let system = &mut machine.config.system;
+                    *system = system.or_else(|| System::of_iso(&file));
                     uefi.iso = Some(file);
                     machine.unsaved = true;
                 }
@@ -376,25 +413,64 @@ impl App {
         }
     }
 
-    fn rail(&mut self, ui: &mut Ui) {
+    fn rail(&mut self, ui: &mut Ui) -> Option<Action> {
+        let mut action = None;
         ui.spacing_mut().item_spacing.y = 0.0;
         for (page, icon, name) in [
             (Page::Machines, Icon::Machines, "Machines"),
-            (Page::Components, Icon::Components, "Composants"),
+            (
+                Page::Components,
+                Icon::Components,
+                "Composants & Extensions",
+            ),
             (Page::Network, Icon::Network, "Réseau"),
             (Page::Lab, Icon::Lab, "Labo réseau"),
             (Page::Storage, Icon::Storage, "Stockage"),
             (Page::Usage, Icon::Usage, "Utilisation du PC"),
         ] {
-            if rail_button(ui, icon, name, self.page == page).clicked() {
+            if rail_button(
+                ui,
+                icon.image(27.0, Color32::WHITE),
+                name,
+                self.page == page,
+            )
+            .clicked()
+            {
+                if page == Page::Lab {
+                    self.lab.sync();
+                }
                 self.page = page;
             }
         }
+        // Raccourcis vers les extensions importées et épinglées.
+        for (index, addon) in self.addons.list.iter_mut().enumerate() {
+            // Garde la place du bouton du bas.
+            if !addon.manifest.pinned || ui.available_height() < 2.0 * RAIL_BUTTON {
+                continue;
+            }
+            let running = addon.is_running();
+            let tip = if running {
+                format!("{} (en marche)", addon.manifest.name)
+            } else {
+                format!("Lancer {}", addon.manifest.name)
+            };
+            if rail_button(ui, icons::addon(addon, 27.0, Color32::WHITE), &tip, running).clicked() {
+                action = Some(Action::LaunchAddon(index));
+            }
+        }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if rail_button(ui, Icon::GitHub, "Kernos sur GitHub", false).clicked() {
+            if rail_button(
+                ui,
+                Icon::GitHub.image(27.0, Color32::WHITE),
+                "Kernos sur GitHub",
+                false,
+            )
+            .clicked()
+            {
                 ui.ctx().open_url(OpenUrl::new_tab(GITHUB_URL));
             }
         });
+        action
     }
 
     fn status_bar(&self, ui: &mut Ui) {
@@ -474,10 +550,18 @@ impl App {
                 if tool_button(right, Icon::Stop, colors.danger, stop, true).clicked() {
                     action = Some(Action::Show(Dialog::Stop(index)));
                 }
+                let can_pause = machine.is_some_and(Machine::can_pause);
                 if status == Some(Status::Running)
-                    && tool_button(right, Icon::Pause, colors.paused, "Mettre en pause", true)
-                        .on_hover_text("Figer la VM pour la reprendre plus tard au même point")
-                        .clicked()
+                    && tool_button(
+                        right,
+                        Icon::Pause,
+                        colors.paused,
+                        "Mettre en pause",
+                        can_pause,
+                    )
+                    .on_hover_text("Figer la VM pour la reprendre plus tard au même point")
+                    .on_disabled_hover_text(NO_PAUSE)
+                    .clicked()
                 {
                     action = Some(Action::Pause(index));
                 }
@@ -640,7 +724,14 @@ impl App {
         let page = CentralPanel::no_frame().frame(frame).show(ui, |ui| {
             self.banners(ui);
             match self.page {
-                Page::Components => pages::components(ui, &self.library, &self.hypervisor),
+                Page::Components => {
+                    return pages::components(
+                        ui,
+                        &self.library,
+                        &self.hypervisor,
+                        &mut self.addons,
+                    );
+                }
                 Page::Network => return network_view::network_page(ui, &self.library),
                 Page::Storage => pages::storage(ui, &mut self.library),
                 Page::Usage => usage_view::host_usage(ui, &self.library, &self.host),
@@ -696,13 +787,15 @@ impl eframe::App for App {
             .exact_size(26.0)
             .frame(chrome.inner_margin(Margin::symmetric(12, 0)))
             .show(ui, |ui| self.status_bar(ui));
-        Panel::left("navigation")
+        let rail_action = Panel::left("navigation")
             .exact_size(RAIL_WIDTH)
             .resizable(false)
             .frame(chrome)
-            .show(ui, |ui| self.rail(ui));
+            .show(ui, |ui| self.rail(ui))
+            .inner;
 
         let mut actions = self.show_windows(&ctx);
+        actions.extend(rail_action);
         match self.page {
             Page::Machines => actions.extend(self.machines_page(ui)),
             Page::Lab => actions.extend(self.lab_page(ui)),
@@ -732,9 +825,9 @@ fn check_hypervisor() -> Result<&'static str, String> {
     }
 }
 
-fn rail_button(ui: &mut Ui, icon: Icon, name: &str, selected: bool) -> Response {
+fn rail_button(ui: &mut Ui, icon: Image<'static>, name: &str, selected: bool) -> Response {
     let colors = palette(ui.ctx());
-    let size = vec2(ui.available_width(), 54.0);
+    let size = vec2(ui.available_width(), RAIL_BUTTON);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name));
     let fill = if selected {
@@ -746,12 +839,9 @@ fn rail_button(ui: &mut Ui, icon: Icon, name: &str, selected: bool) -> Response 
     };
     ui.painter().rect_filled(rect, 0.0, fill);
     let color = if selected { colors.accent } else { colors.text };
-    icon.paint(
-        ui,
-        rect,
-        27.0,
-        color.gamma_multiply(if selected { 1.0 } else { 0.85 }),
-    );
+    let color = color.gamma_multiply(if selected { 1.0 } else { 0.85 });
+    let place = Rect::from_center_size(rect.center(), Vec2::splat(27.0));
+    icon.tint(color).paint_at(ui, place);
     response
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(name)
@@ -774,7 +864,7 @@ fn machine_row(ui: &mut Ui, machine: &Machine, selected: bool) -> Response {
     };
     ui.painter().rect_filled(rect, 6.0, fill);
     let logo = Rect::from_center_size(pos2(rect.left() + 41.0, rect.center().y), Vec2::splat(50.0));
-    icons::system(machine.config.uefi.is_some()).paint_at(ui, logo);
+    icons::paint_system(ui, logo, machine.config.system());
 
     let text = Rect::from_min_max(
         pos2(rect.left() + 88.0, rect.top() + 13.0),

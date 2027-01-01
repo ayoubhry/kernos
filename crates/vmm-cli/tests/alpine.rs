@@ -17,7 +17,8 @@ use vmm_core::net::{Mac, NetworkSettings, Subnet, Switch};
 use vmm_lab::{Kind, Lab, Outcome, Record, Session, Vm};
 
 /// Silence de la VM au-delà duquel le test échoue.
-const TIMEOUT: Duration = Duration::from_secs(30);
+// Large : un PC sur batterie peut être plusieurs fois plus lent.
+const TIMEOUT: Duration = Duration::from_secs(120);
 /// Durée maximale d'une étape : un téléchargement dépend de la connexion.
 const LONGEST_STEP: Duration = Duration::from_secs(900);
 /// Invite du shell de secours, puis celle du système installé.
@@ -628,6 +629,7 @@ fn paused_linux_resumes_where_it_was() {
     guest.check("dmesg -c >/dev/null; head -c 100000000 /dev/urandom > a && md5sum a > a.md5");
     guest.check("exec 3>/mnt/partage/ouvert && echo avant >&3");
     guest.check("(n=0; while :; do n=$((n + 1)); echo $n > /tmp/m; mv /tmp/m /tmp/n; sleep 0.1; done) & true");
+    guest.check("until [ -s /tmp/n ]; do sleep 0.1; done");
     let count = |guest: &mut Guest| -> u32 {
         let output = guest.check("echo compte=$(cat /tmp/n)=");
         output

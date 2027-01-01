@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{Context, ViewportId};
 use vmm_cli::remote::{Event, Input};
-use vmm_core::screen::{self, Area, Image};
+use vmm_core::screen::{self, Area, Image, Revision};
 
 use crate::journal::Journal;
 use crate::monitor::{History, Recorder};
@@ -283,17 +283,14 @@ fn follow(
             resizable,
         } => {
             if let Some(memory) = memory.take() {
-                let read = move |image: &mut Image| {
-                    screen::read((width, height), image, |area, offset, target| {
-                        let start = match area {
-                            Area::Boot => address,
-                            Area::Live => live,
-                        };
-                        memory.read(start + offset, target)
-                    })
+                let source = ScreenSource {
+                    memory,
+                    boot: address,
+                    boot_size: (width, height),
+                    live,
                 };
                 let screen = screen.clone();
-                screen.watch(resizable, read, repaint.clone());
+                screen.watch(resizable, source, repaint.clone());
             }
         }
         Event::InputReady(ready) => {
@@ -301,6 +298,38 @@ fn follow(
             repaint.request();
         }
         Event::Usage { .. } | Event::PauseRefused => {}
+    }
+}
+
+/// Écran d'une VM, lu dans la mémoire de son processus.
+pub struct ScreenSource {
+    memory: ProcessMemory,
+    /// Adresse et taille de l'image du démarrage.
+    boot: usize,
+    boot_size: (u32, u32),
+    /// Adresse de l'image d'un système qui pilote la carte.
+    live: usize,
+}
+
+impl ScreenSource {
+    fn fetch(&self, area: Area, offset: usize, target: &mut [u8]) -> bool {
+        let start = match area {
+            Area::Boot => self.boot,
+            Area::Live => self.live,
+        };
+        self.memory.read(start + offset, target)
+    }
+
+    /// `None` une fois la VM terminée.
+    pub fn revision(&self) -> Option<Revision> {
+        screen::revision(|area, offset, target| self.fetch(area, offset, target))
+    }
+
+    /// Faux une fois la VM terminée.
+    pub fn read(&self, image: &mut Image) -> bool {
+        screen::read(self.boot_size, image, |area, offset, target| {
+            self.fetch(area, offset, target)
+        })
     }
 }
 

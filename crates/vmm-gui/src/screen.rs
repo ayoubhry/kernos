@@ -1,6 +1,7 @@
 //! Écran d'une VM démarrée par UEFI : image, clavier et souris.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -12,9 +13,9 @@ use eframe::egui::{
 };
 use vmm_cli::remote::Input;
 use vmm_core::Pointer;
-use vmm_core::screen::Image;
+use vmm_core::screen::{Image, Revision};
 
-use crate::session::{Repaint, SharedInput, write};
+use crate::session::{Repaint, ScreenSource, SharedInput, write};
 use crate::terminal::{self, BACKGROUND};
 
 /// Intervalle entre deux lectures de l'écran, soit environ 60 images par seconde.
@@ -37,6 +38,13 @@ enum Pressed {
     Button(vmm_core::PointerButton),
 }
 
+/// Lignes de l'image pas encore envoyées à la carte graphique.
+struct Update {
+    /// Lignes concernées ; `None` si toute l'image est à remplacer.
+    rows: Option<Range<usize>>,
+    pixels: ColorImage,
+}
+
 pub struct Screen {
     input: SharedInput,
     /// Le système de la VM écoute le clavier et la souris.
@@ -45,8 +53,7 @@ pub struct Screen {
     resizable: AtomicBool,
     /// Taille de la place disponible, depuis quand, et si la VM la connaît.
     room: Mutex<Option<([u32; 2], Instant, bool)>>,
-    /// Image pas encore envoyée à la carte graphique.
-    next_image: Mutex<Option<ColorImage>>,
+    update: Mutex<Option<Update>>,
     texture: Mutex<Option<TextureHandle>>,
     last_seen: Mutex<Instant>,
     /// Touches et boutons enfoncés dans la VM.
@@ -62,7 +69,7 @@ impl Screen {
             ready: AtomicBool::new(false),
             resizable: AtomicBool::new(false),
             room: Mutex::default(),
-            next_image: Mutex::default(),
+            update: Mutex::default(),
             texture: Mutex::default(),
             last_seen: Mutex::new(Instant::now()),
             pressed: Mutex::default(),
@@ -78,31 +85,46 @@ impl Screen {
         self.ready.load(Ordering::Acquire)
     }
 
-    /// Suit l'image avec `read`, jusqu'à ce que cette fonction échoue parce que
-    /// la VM est terminée.
-    pub fn watch(
-        self: Arc<Self>,
-        resizable: bool,
-        read: impl Fn(&mut Image) -> bool + Send + 'static,
-        repaint: Repaint,
-    ) {
+    /// Suit l'image de `source` jusqu'à ce que la VM soit terminée.
+    pub fn watch(self: Arc<Self>, resizable: bool, source: ScreenSource, repaint: Repaint) {
         self.resizable.store(resizable, Ordering::Release);
         thread::spawn(move || {
             let mut image = Image::default();
             let mut next = Image::default();
+            let mut known = Revision::Unknown;
             loop {
                 let seen = self.last_seen.lock().unwrap().elapsed() < UNSEEN;
-                if !read(&mut next) {
+                let Some(revision) = source.revision() else {
                     return;
-                }
-                if seen && next != image {
-                    *self.next_image.lock().unwrap() = Some(convert(&next));
-                    std::mem::swap(&mut image, &mut next);
-                    repaint.request();
+                };
+                if seen && (revision == Revision::Unknown || revision != known) {
+                    if !source.read(&mut next) {
+                        return;
+                    }
+                    known = revision;
+                    if let Some(rows) = changed_rows(&image, &next) {
+                        self.send_rows(&next, rows);
+                        std::mem::swap(&mut image, &mut next);
+                        repaint.request();
+                    }
                 }
                 thread::sleep(if seen { REFRESH } else { UNSEEN_POLL });
             }
         });
+    }
+
+    /// Prépare ces lignes de l'image, et celles qui attendaient encore.
+    fn send_rows(&self, image: &Image, rows: Option<Range<usize>>) {
+        // Retirée le temps de la conversion : l'interface ne doit pas attendre.
+        let waiting = self.update.lock().unwrap().take();
+        let rows = match (rows, waiting) {
+            (Some(new), Some(Update { rows: old, .. })) => {
+                old.map(|old| old.start.min(new.start)..old.end.max(new.end))
+            }
+            (rows, _) => rows,
+        };
+        let pixels = convert(image, rows.clone().unwrap_or(0..image.height as usize));
+        *self.update.lock().unwrap() = Some(Update { rows, pixels });
     }
 
     fn send(&self, input: Input) {
@@ -151,13 +173,16 @@ impl Screen {
         *self.last_seen.lock().unwrap() = Instant::now();
         ui.painter().rect_filled(rect, rounding, BACKGROUND);
         let mut texture = self.texture.lock().unwrap();
-        if let Some(image) = self.next_image.lock().unwrap().take() {
-            match &mut *texture {
-                Some(texture) => texture.set(image, TextureOptions::LINEAR),
-                None => {
-                    let options = TextureOptions::LINEAR;
-                    *texture = Some(ui.ctx().load_texture("ecran", image, options));
+        let update = self.update.lock().unwrap().take();
+        if let Some(Update { rows, pixels }) = update {
+            let options = TextureOptions::LINEAR;
+            match (&mut *texture, rows) {
+                (Some(texture), Some(rows)) => {
+                    texture.set_partial([0, rows.start], pixels, options);
                 }
+                (Some(texture), None) => texture.set(pixels, options),
+                // La première image est toujours complète.
+                (None, _) => *texture = Some(ui.ctx().load_texture("ecran", pixels, options)),
             }
         }
         let Some(texture) = &*texture else {
@@ -276,13 +301,35 @@ fn message(input: Pressed, down: bool) -> Input {
     }
 }
 
-fn convert(image: &Image) -> ColorImage {
-    let (pixels, _) = image.pixels.as_chunks::<4>();
+/// Lignes qui diffèrent, de la première à la dernière : `None` s'il n'y en a pas,
+/// `Some(None)` si l'image a changé de taille.
+fn changed_rows(old: &Image, new: &Image) -> Option<Option<Range<usize>>> {
+    if (old.width, old.height) != (new.width, new.height) {
+        return Some(None);
+    }
+    let row_len = new.width as usize * 4;
+    if row_len == 0 {
+        return None;
+    }
+    let rows = || {
+        let old = old.pixels.chunks_exact(row_len);
+        old.zip(new.pixels.chunks_exact(row_len))
+    };
+    let first = rows().position(|(old, new)| old != new)?;
+    let last = rows().rposition(|(old, new)| old != new)?;
+    Some(Some(first..last + 1))
+}
+
+/// Convertit ces lignes de l'image.
+fn convert(image: &Image, rows: Range<usize>) -> ColorImage {
+    let row_len = image.width as usize * 4;
+    let bytes = &image.pixels[rows.start * row_len..rows.end * row_len];
+    let (pixels, _) = bytes.as_chunks::<4>();
     let colors = pixels
         .iter()
         .map(|&[blue, green, red, _]| Color32::from_rgb(red, green, blue))
         .collect();
-    ColorImage::new([image.width as usize, image.height as usize], colors)
+    ColorImage::new([image.width as usize, rows.len()], colors)
 }
 
 /// Plus grande place sans déformer l'image, de `size` pixels. Un léger
@@ -337,11 +384,31 @@ mod tests {
 
     #[test]
     fn colors_are_reordered() {
-        let image = convert(&Image {
+        let image = Image {
             width: 1,
-            height: 1,
-            pixels: vec![1, 2, 3, 0],
-        });
+            height: 2,
+            pixels: vec![9, 9, 9, 0, 1, 2, 3, 0],
+        };
+        let image = convert(&image, 1..2);
         assert_eq!(image.pixels(), [Color32::from_rgb(3, 2, 1)]);
+    }
+
+    #[test]
+    fn only_changed_rows_are_kept() {
+        let old = Image {
+            width: 2,
+            height: 4,
+            pixels: vec![0; 32],
+        };
+        let mut new = old.clone();
+        assert_eq!(changed_rows(&old, &new), None);
+        new.pixels[9] = 1;
+        assert_eq!(changed_rows(&old, &new), Some(Some(1..2)));
+        new.pixels[31] = 1;
+        assert_eq!(changed_rows(&old, &new), Some(Some(1..4)));
+        new.width = 4;
+        new.height = 2;
+        assert_eq!(changed_rows(&old, &new), Some(None));
+        assert_eq!(changed_rows(&Image::default(), &Image::default()), None);
     }
 }

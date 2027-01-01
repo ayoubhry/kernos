@@ -45,9 +45,11 @@ use state::Archive;
 pub use tpm::TpmChip;
 pub use traffic::{Metered, Traffic};
 pub use usb::Usb;
+#[cfg(windows)]
+pub use virtio::Gpu3d;
 pub use virtio::{
-    Block, Fs, Gpu, Input, MAX_FRAME_LEN, Net, NetBackend, Port, PortEvent, PortWriter, SHARE_TAG,
-    ScreenSize, VirtioDevice, VirtioPci,
+    Acceleration, Block, Fs, Gpu, Input, MAX_FRAME_LEN, Net, NetBackend, Port, PortEvent,
+    PortWriter, SHARE_TAG, ScreenSize, VirtioDevice, VirtioPci,
 };
 
 /// Périphérique accessible par ports d'E/S ou par MMIO.

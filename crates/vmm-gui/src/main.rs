@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod addons;
 mod app;
 mod chart;
 mod dialogs;
@@ -21,6 +22,7 @@ mod picker;
 mod screen;
 mod session;
 mod snapshot_view;
+mod system;
 mod terminal;
 mod theme;
 mod titlebar;

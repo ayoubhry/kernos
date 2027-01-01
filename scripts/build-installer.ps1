@@ -39,13 +39,17 @@ foreach ($package in $packages) {
 }
 # Ce que Kernos contient d'autre que des bibliothèques de Rust.
 $embedded = [ordered]@{
-    'Puce TPM : ms-tpm-20-ref de Microsoft' = 'vmm-tpm\vendor\LICENSE'
-    'Puce TPM : ms-tpm-20-ref-rs de Microsoft' = 'vmm-tpm\vendor\LICENSE-ms-tpm-20-ref-rs'
-    'Firmware UEFI : EDK2 et OpenSSL' = 'vmm-core\firmware\LICENSE.txt'
-    'Pilote d''écran pour Windows : viogpudo de Red Hat' = 'vmm-cli\drivers\viogpudo\LICENSE.txt'
+    'Puce TPM : ms-tpm-20-ref de Microsoft' = 'crates\vmm-tpm\vendor\LICENSE'
+    'Puce TPM : ms-tpm-20-ref-rs de Microsoft' = 'crates\vmm-tpm\vendor\LICENSE-ms-tpm-20-ref-rs'
+    'Firmware UEFI : EDK2 et OpenSSL' = 'crates\vmm-core\firmware\LICENSE.txt'
+    'Pilote d''écran pour Windows : viogpudo de Red Hat' = 'crates\vmm-cli\drivers\viogpudo\LICENSE.txt'
+    'Accélération 3D : virglrenderer' = '3d\LICENCE-virglrenderer.txt'
+    'Accélération 3D : libepoxy' = '3d\LICENCE-libepoxy.txt'
+    'Accélération 3D : winpthreads de mingw-w64' = '3d\LICENCE-libwinpthread.txt'
+    'Accélération 3D : libgcc de GCC' = '3d\LICENCE-libgcc.txt'
 }
 foreach ($name in $embedded.Keys) {
-    $text = [IO.File]::ReadAllText((Join-Path $root "crates\$($embedded[$name])")).Replace("`r`n", "`n").Trim()
+    $text = [IO.File]::ReadAllText((Join-Path $root $embedded[$name])).Replace("`r`n", "`n").Trim()
     if (-not $texts.Contains($text)) { $texts[$text] = @() }
     $texts[$text] += $name
 }
@@ -71,7 +75,11 @@ $files = @(
     @('Licence', 'Programme', 'LICENCE.txt', (Join-Path $root 'LICENSE')),
     @('Licences', 'Programme', 'TIERS.txt|Licences des bibliothèques.txt', $notices),
     @('Alpine', 'Scripts', 'ALPINE.ps1|fetch-alpine.ps1', (Join-Path $PSScriptRoot 'fetch-alpine.ps1')),
-    @('Installation', 'Scripts', 'INSTALL.sh|alpine-install.sh', (Join-Path $PSScriptRoot 'alpine-install.sh'))
+    @('Installation', 'Scripts', 'INSTALL.sh|alpine-install.sh', (Join-Path $PSScriptRoot 'alpine-install.sh')),
+    @('Virgl', 'Acceleration', 'VIRGL.dll|libvirglrenderer-1.dll', (Join-Path $root '3d\libvirglrenderer-1.dll')),
+    @('Epoxy', 'Acceleration', 'EPOXY.dll|libepoxy-0.dll', (Join-Path $root '3d\libepoxy-0.dll')),
+    @('Winpthread', 'Acceleration', 'PTHREAD.dll|libwinpthread-1.dll', (Join-Path $root '3d\libwinpthread-1.dll')),
+    @('Libgcc', 'Acceleration', 'LIBGCC.dll|libgcc_s_seh-1.dll', (Join-Path $root '3d\libgcc_s_seh-1.dll'))
 )
 $directives = @('.Set CabinetNameTemplate=kernos.cab', ".Set DiskDirectoryTemplate=`"$work`"",
     '.Set MaxDiskSize=0', '.Set Cabinet=on', '.Set Compress=on', '.Set CompressionType=LZX',
@@ -184,6 +192,7 @@ Add-Table 'Directory' @("*Directory $key", 'Directory_Parent CHAR(72)', 'Default
     @('ProgramFiles64Folder', 'TARGETDIR', '.'),
     @('INSTALLDIR', 'ProgramFiles64Folder', 'Kernos'),
     @('ScriptsDir', 'INSTALLDIR', 'scripts'),
+    @('AccelerationDir', 'INSTALLDIR', '3d'),
     @('ProgramMenuFolder', 'TARGETDIR', '.'),
     @('DesktopFolder', 'TARGETDIR', '.')
 )
@@ -192,13 +201,14 @@ Add-Table 'Component' @("*Component $key", 'ComponentId CHAR(38)', "Directory_ $
     "Condition $text", 'KeyPath CHAR(72)') @(
     @('Programme', '{3F6D3C1B-0D0B-4F43-8D5C-6B1E0A7C9D11}', 'INSTALLDIR', 256, $null, 'Kernos.exe'),
     @('Scripts', '{A17C2E94-5B7F-4C55-9E0A-1D8F3B6A2C22}', 'ScriptsDir', 256, $null, 'Alpine'),
+    @('Acceleration', '{5E2B7D18-94C3-4A6F-B0D5-2F7A8C1E6B44}', 'AccelerationDir', 256, $null, 'Virgl'),
     @('Bureau', '{C94E8A70-2E6D-4B1C-A3F7-7E5B9D0C4F33}', 'INSTALLDIR', 260, 'DESKTOPSHORTCUT', 'Bureau')
 )
 Add-Table 'Feature' @('*Feature CHAR(38) NOT NULL', 'Feature_Parent CHAR(38)', 'Title CHAR(64) LOCALIZABLE',
     'Description CHAR(255) LOCALIZABLE', "Display $number", "Level $number NOT NULL", 'Directory_ CHAR(72)',
     "Attributes $number NOT NULL") @(, @('Kernos', $null, 'Kernos', $null, 1, 1, 'INSTALLDIR', 0))
 Add-Table 'FeatureComponents' @('*Feature_ CHAR(38) NOT NULL', "*Component_ $key") @(
-    @('Kernos', 'Programme'), @('Kernos', 'Scripts'), @('Kernos', 'Bureau'))
+    @('Kernos', 'Programme'), @('Kernos', 'Scripts'), @('Kernos', 'Acceleration'), @('Kernos', 'Bureau'))
 
 $sequence = 0
 $rows = foreach ($file in $files) {

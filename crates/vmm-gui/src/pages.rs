@@ -2,10 +2,13 @@
 
 use eframe::egui::{Align, Color32, Label, Layout, ProgressBar, RichText, ScrollArea, Ui};
 
-use crate::icons::Icon;
+use crate::addons::Addons;
+use crate::app::Action;
+use crate::dialogs::Dialog;
+use crate::icons::{self, Icon};
 use crate::library::{Library, Machine};
-use crate::theme::{self, palette};
-use crate::widgets::{card, dot, size_text};
+use crate::theme::{self, danger_button, palette, primary_button};
+use crate::widgets::{card, dot, size_text, tool_button};
 
 pub fn page(ui: &mut Ui, title: &str, text: &str, content: impl FnOnce(&mut Ui)) {
     ScrollArea::vertical().show(ui, |ui| {
@@ -28,16 +31,22 @@ fn component(ui: &mut Ui, color: Color32, name: &str, state: &str, note: &str) {
     });
 }
 
-pub fn components(ui: &mut Ui, library: &Library, hypervisor: &Result<&'static str, String>) {
+pub fn components(
+    ui: &mut Ui,
+    library: &Library,
+    hypervisor: &Result<&'static str, String>,
+    addons: &mut Addons,
+) -> Option<Action> {
     let colors = palette(ui.ctx());
+    let mut action = None;
     let presence = |present: bool, absent: &'static str| match present {
         true => (colors.running, "Présent"),
         false => (colors.muted, absent),
     };
     page(
         ui,
-        "Composants",
-        "Ce dont Kernos a besoin pour faire tourner les VM.",
+        "Composants & Extensions",
+        "Ce dont Kernos a besoin pour faire tourner les VM, et les extensions que vous importez.",
         |ui| {
             match hypervisor {
                 Ok(name) => component(
@@ -71,8 +80,90 @@ pub fn components(ui: &mut Ui, library: &Library, hypervisor: &Result<&'static s
                 "Présent",
                 "Démarre les VM créées depuis une ISO. Fourni avec Kernos.",
             );
+
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Extensions").font(theme::strong(17.5)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if tool_button(
+                        ui,
+                        Icon::Import,
+                        colors.accent,
+                        "Importer une extension…",
+                        true,
+                    )
+                    .on_hover_text("Choisir le fichier addon.toml d'une extension Kernos")
+                    .clicked()
+                    {
+                        action = Some(Action::PickAddon);
+                    }
+                });
+            });
+
+            if addons.list.is_empty() {
+                card(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Aucune extension importée. Cliquez sur « Importer une extension… » et \
+                             sélectionnez le fichier addon.toml d'un module externe.",
+                        )
+                        .color(colors.muted),
+                    );
+                });
+            }
+
+            for (index, addon) in addons.list.iter_mut().enumerate() {
+                let running = addon.is_running();
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        dot(
+                            ui,
+                            if running {
+                                colors.running
+                            } else {
+                                colors.accent
+                            },
+                        );
+                        ui.add(icons::addon(addon, 18.0, colors.accent));
+                        ui.label(RichText::new(&addon.manifest.name).font(theme::strong(15.0)));
+                        ui.label(
+                            RichText::new(format!("v{}", addon.manifest.version))
+                                .small()
+                                .color(colors.muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(danger_button(ui.ctx(), "Supprimer…")).clicked() {
+                                action = Some(Action::Show(Dialog::DeleteAddon {
+                                    index,
+                                    name: addon.manifest.name.clone(),
+                                }));
+                            }
+                            let pin_text = if addon.manifest.pinned {
+                                "Retirer de la barre"
+                            } else {
+                                "Épingler à la barre"
+                            };
+                            if ui.button(pin_text).clicked() {
+                                action = Some(Action::TogglePinAddon(index));
+                            }
+                            let launch_label = if running { "En marche" } else { "Lancer" };
+                            if ui
+                                .add_enabled(!running, primary_button(ui.ctx(), launch_label))
+                                .clicked()
+                            {
+                                action = Some(Action::LaunchAddon(index));
+                            }
+                        });
+                    });
+                    ui.add(
+                        Label::new(RichText::new(&addon.manifest.description).color(colors.muted))
+                            .wrap(),
+                    );
+                });
+            }
         },
     );
+    action
 }
 
 pub fn storage(ui: &mut Ui, library: &mut Library) {

@@ -12,8 +12,9 @@ mod net;
 mod port;
 mod queue;
 
+use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -23,7 +24,9 @@ use vmm_hypervisor::InterruptController;
 
 pub use self::block::Block;
 pub use self::fs::{Fs, SHARE_TAG};
-pub use self::gpu::{Gpu, ScreenSize};
+#[cfg(windows)]
+pub use self::gpu::virgl::Gpu3d;
+pub use self::gpu::{Acceleration, Gpu, ScreenSize};
 pub use self::input::Input;
 pub use self::net::{MAX_FRAME_LEN, Net, NetBackend};
 pub use self::port::{Port, PortEvent, PortWriter};
@@ -54,6 +57,10 @@ pub trait VirtioDevice: Send + 'static {
     fn start(&mut self, _notifier: Notifier) -> io::Result<()> {
         Ok(())
     }
+    /// Appelé une fois après `start`, dans le thread qui traitera les requêtes.
+    fn begin(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// Un pilote reprend le périphérique depuis le début.
     fn reset(&mut self) {}
     /// Le périphérique a-t-il de quoi répondre à une requête de cette file ?
@@ -63,6 +70,15 @@ pub trait VirtioDevice: Send + 'static {
     }
     /// Traite une requête et renvoie le nombre d'octets écrits chez l'invité.
     fn handle(&mut self, queue: usize, memory: &GuestMemoryMmap, chain: &Chain) -> u32;
+    /// Étape que doit atteindre un travail lancé par [`Self::handle`] avant que la
+    /// requête ne soit rendue à l'invité ; `None` pour la rendre aussitôt.
+    fn take_ticket(&mut self) -> Option<u64> {
+        None
+    }
+    /// Dernière étape atteinte, à relire après chaque [`Notifier::progress`].
+    fn reached(&mut self) -> u64 {
+        u64::MAX
+    }
     /// Enregistre ou restaure ce que l'invité a changé.
     fn store(&mut self, _state: &mut Archive) -> state::Result {
         Ok(())
@@ -72,6 +88,8 @@ pub trait VirtioDevice: Send + 'static {
 enum Event {
     /// Une file est à examiner.
     Queue(usize),
+    /// Un travail de fond a avancé.
+    Progress,
     Reset,
     Store(Handover),
     Stop,
@@ -98,6 +116,12 @@ impl Notifier {
     pub fn wake(&self, queue: usize) {
         // Échoue si le périphérique est déjà détruit.
         let _ = self.events.send(Event::Queue(queue));
+    }
+
+    /// Fait relire [`VirtioDevice::reached`]. S'appelle depuis n'importe quel thread.
+    #[cfg_attr(not(windows), expect(dead_code, reason = "seule la 3D s'en sert"))]
+    pub fn progress(&self) {
+        let _ = self.events.send(Event::Progress);
     }
 
     /// Modifie la zone de configuration et prévient l'invité.
@@ -143,6 +167,8 @@ pub struct VirtioPci {
     driver_feature_select: u32,
     queue_select: u16,
     status: Arc<AtomicU8>,
+    /// Change à chaque remise à zéro, sous le verrou des files.
+    resets: Arc<AtomicU32>,
     queues: Queues,
     events: Sender<Event>,
     worker: Option<JoinHandle<()>>,
@@ -191,23 +217,34 @@ impl VirtioPci {
             driver_feature_select: 0,
             queue_select: 0,
             status: status.clone(),
+            resets: Arc::default(),
             queues: queues.clone(),
             events,
             worker: None,
         };
         this.describe_to_pci(vector_count);
-        let worker = Worker {
+        let mut worker = Worker {
             device,
             memory,
             queues,
             msix,
             status,
+            resets: this.resets.clone(),
+            late: VecDeque::new(),
         };
-        this.worker = Some(
-            thread::Builder::new()
-                .name("virtio".into())
-                .spawn(move || worker.run(&requests))?,
-        );
+        let (ready, outcome) = channel();
+        let run = move || {
+            let result = worker.device.begin();
+            let has_begun = result.is_ok();
+            let _ = ready.send(result);
+            if has_begun {
+                worker.run(&requests);
+            }
+        };
+        let thread = thread::Builder::new().name("virtio".into());
+        this.worker = Some(thread.spawn(run)?);
+        let panicked = |_| Err(io::Error::other("arrêt brutal d'un périphérique"));
+        outcome.recv().unwrap_or_else(panicked)?;
         Ok(this)
     }
 
@@ -320,7 +357,9 @@ impl VirtioPci {
         if status == 0 {
             // Prendre chaque verrou attend la fin de la requête en cours.
             for queue in self.queues.iter() {
-                *queue.lock().unwrap() = Queue::new();
+                let mut queue = queue.lock().unwrap();
+                *queue = Queue::new();
+                self.resets.fetch_add(1, Ordering::Relaxed);
             }
             self.driver_features = 0;
             self.set_config_vector(NO_VECTOR);
@@ -455,27 +494,58 @@ struct Worker<D> {
     queues: Queues,
     msix: Arc<Msix>,
     status: Arc<AtomicU8>,
+    resets: Arc<AtomicU32>,
+    /// Requêtes traitées, à rendre plus tard.
+    late: VecDeque<Late>,
+}
+
+struct Late {
+    ticket: u64,
+    /// Valeur de `resets` à son arrivée : elle ne concerne plus un nouveau pilote.
+    resets: u32,
+    queue: usize,
+    chain: Chain,
+    written: u32,
 }
 
 impl<D: VirtioDevice> Worker<D> {
     fn run(mut self, events: &Receiver<Event>) {
         while let Ok(event) = events.recv() {
-            match event {
-                Event::Queue(index) => {
-                    if self.drain(index).is_err() {
-                        // File corrompue : le pilote doit tout réinitialiser.
-                        self.status.fetch_or(STATUS_NEEDS_RESET, Ordering::AcqRel);
-                    }
+            let result = match event {
+                Event::Queue(index) => self.drain(index),
+                Event::Progress => self.complete(),
+                Event::Reset => {
+                    self.late.clear();
+                    self.device.reset();
+                    Ok(())
                 }
-                Event::Reset => self.device.reset(),
                 Event::Store(handover) => {
                     if handover.complete(|state| self.device.store(state)) {
                         return;
                     }
+                    Ok(())
                 }
                 Event::Stop => return,
+            };
+            if result.is_err() {
+                // File corrompue : le pilote doit tout réinitialiser.
+                self.status.fetch_or(STATUS_NEEDS_RESET, Ordering::AcqRel);
             }
         }
+    }
+
+    /// Rend les requêtes dont le travail est terminé.
+    fn complete(&mut self) -> Result<(), InvalidQueue> {
+        let reached = self.device.reached();
+        while let Some(late) = self.late.pop_front_if(|late| late.ticket <= reached) {
+            let mut queue = self.queues[late.queue].lock().unwrap();
+            if late.resets == self.resets.load(Ordering::Relaxed)
+                && queue.push_used(&self.memory, &late.chain, late.written)?
+            {
+                self.msix.trigger(queue.msix_vector);
+            }
+        }
+        Ok(())
     }
 
     fn drain(&mut self, index: usize) -> Result<(), InvalidQueue> {
@@ -495,6 +565,16 @@ impl<D: VirtioDevice> Worker<D> {
                 return Ok(());
             };
             let written = self.device.handle(index, &self.memory, &chain);
+            if let Some(ticket) = self.device.take_ticket() {
+                self.late.push_back(Late {
+                    ticket,
+                    resets: self.resets.load(Ordering::Relaxed),
+                    queue: index,
+                    chain,
+                    written,
+                });
+                continue;
+            }
             if queue.push_used(&self.memory, &chain, written)? {
                 self.msix.trigger(queue.msix_vector);
             }

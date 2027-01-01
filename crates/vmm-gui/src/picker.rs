@@ -11,6 +11,7 @@ use crate::session::Repaint;
 pub enum Purpose {
     Iso,
     Import,
+    Addon,
     Share,
 }
 
@@ -29,13 +30,16 @@ impl Picker {
             Purpose::Import => dialog
                 .set_title("Importer une VM Kernos")
                 .add_filter("VM Kernos (vm.toml)", &["toml"]),
+            Purpose::Addon => dialog
+                .set_title("Importer une extension Kernos")
+                .add_filter("Extension Kernos (addon.toml)", &["toml"]),
             Purpose::Share => dialog.set_title("Choisir le dossier à partager"),
         };
         let (tx, answer) = channel();
         thread::spawn(move || {
             let answer = match purpose {
                 Purpose::Share => dialog.pick_folder(),
-                Purpose::Iso | Purpose::Import => dialog.pick_file(),
+                Purpose::Iso | Purpose::Import | Purpose::Addon => dialog.pick_file(),
             };
             // Échoue si l'interface s'est fermée entre-temps.
             let _ = tx.send(answer);

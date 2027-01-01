@@ -1,0 +1,9 @@
+id = "stagiaire-sio"
+name = "Stagiaire SIO — Opération Nordalis"
+version = "0.1.0"
+author = "ayoubhry"
+description = "RPG 2D en pixel art d'apprentissage Systèmes, Réseaux et Cybersécurité (BTS SIO SISR) : 5 chapitres, 24 tickets + crise finale chez Nordalis, consoles simulées, classeur de procédures et export vers le Labo réseau de Kernos."
+executable = "stagiaire-sio.exe"
+pinned = true
+pass_kernos_data = true
+args = []

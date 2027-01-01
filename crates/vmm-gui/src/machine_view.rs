@@ -7,7 +7,7 @@ use eframe::egui::{
 
 use crate::app::Action;
 use crate::icons::Icon;
-use crate::library::{Machine, Networks, Share, Status};
+use crate::library::{Machine, Networks, Share, Status, has_nvidia};
 use crate::network_view::card_text;
 use crate::terminal::BACKGROUND;
 use crate::theme::{self, palette, primary_button};
@@ -241,6 +241,14 @@ fn details(ui: &mut Ui, machine: &mut Machine, networks: &Networks) {
                 screen += " au démarrage, puis la taille de la fenêtre";
             }
             property(ui, "Écran", &screen);
+            if !uefi.windows {
+                let acceleration = match (uefi.accelerated, uefi.nvidia && has_nvidia()) {
+                    (false, _) => "Désactivée",
+                    (true, false) => "Activée",
+                    (true, true) => "Activée, carte NVIDIA",
+                };
+                property(ui, "Accélération 3D", acceleration);
+            }
             let sound = if uefi.sound { "Activé" } else { "Désactivé" };
             property(ui, "Son", sound);
             let clipboard = if uefi.clipboard {

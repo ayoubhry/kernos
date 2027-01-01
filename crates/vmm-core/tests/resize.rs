@@ -4,10 +4,11 @@
 //! `cargo test -p vmm-core --test resize -- --ignored`
 
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use vmm_core::screen::Image;
-use vmm_core::{DiskImage, Machine, RunningMachine, SerialBuffer};
+use vmm_core::{Acceleration, DiskImage, Error, Graphics, Machine, RunningMachine, SerialBuffer};
 use vmm_hypervisor::platform_hypervisor;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,6 +37,24 @@ fn run(machine: &RunningMachine, serial: &SerialBuffer, command: &str) -> String
 #[test]
 #[ignore = "nécessite un hyperviseur actif et l'image Alpine"]
 fn linux_drives_the_card_and_follows_the_host() {
+    drive_the_card(Graphics::Resizable);
+}
+
+/// La même carte, avec la 3D en plus.
+#[test]
+#[ignore = "nécessite aussi une carte graphique avec OpenGL"]
+fn linux_drives_the_accelerated_card() {
+    drive_the_card(Graphics::Accelerated(Acceleration {
+        libraries: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../3d"),
+        nvidia: false,
+    }));
+}
+
+fn drive_the_card(graphics: Graphics) {
+    // Un programme ne peut avoir qu'une VM à la fois.
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock();
+    let is_accelerated = matches!(graphics, Graphics::Accelerated(_));
     let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
     let iso = std::fs::read_dir(images.join("alpine"))
         .unwrap()
@@ -51,7 +70,7 @@ fn linux_drives_the_card_and_follows_the_host() {
     machine
         .attach_disk(DiskImage::open(&iso, true).unwrap())
         .unwrap();
-    let display = machine.attach_display(1024, 768, true).unwrap();
+    let display = machine.attach_display(1024, 768, graphics).unwrap();
     let size = display.size.clone().unwrap();
     machine.load_firmware(&firmware).unwrap();
     let machine = machine.start().unwrap();
@@ -78,6 +97,7 @@ fn linux_drives_the_card_and_follows_the_host() {
     );
     println!("{output}");
     assert!(output.contains("\n1024x768"), "{output}");
+    assert_eq!(output.contains("+virgl"), is_accelerated, "{output}");
     // Un bureau verrait sinon deux écrans.
     let cards = run(&machine, &serial, "ls -d /sys/class/drm/card? | wc -l");
     assert!(cards.contains("\n1\r"), "{cards}");
@@ -107,5 +127,11 @@ fn linux_drives_the_card_and_follows_the_host() {
             shown.width, shown.height
         );
         assert!(is_lit(&shown));
+    }
+
+    if is_accelerated {
+        let refused = machine.control().pause("pause.etat".into());
+        assert!(matches!(refused, Err(Error::AcceleratedPause)));
+        run(&machine, &serial, "echo toujours là");
     }
 }

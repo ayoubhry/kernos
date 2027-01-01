@@ -20,7 +20,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use vmm_clipboard::{Clipboard, TextFile};
 use vmm_core::net::{Mac, Service};
 use vmm_core::{
-    Demo, DiskImage, LinuxBoot, MAX_CPUS, Machine, SataDrive, ScreenSize, SharedFolder, StopReason,
+    Acceleration, Demo, DiskImage, Graphics, LinuxBoot, MAX_CPUS, Machine, SataDrive, ScreenSize,
+    SharedFolder, StopReason,
 };
 use vmm_hypervisor::{Hypervisor, platform_hypervisor};
 
@@ -138,6 +139,18 @@ struct BootArgs {
     /// de la fenêtre. Avec --windows, il faut le programme du CD « Kernos »
     #[arg(long, requires = "display")]
     resizable: bool,
+    /// Dessine les images 3D de la VM avec la carte graphique de l'hôte, grâce aux
+    /// bibliothèques de ce dossier. La VM ne peut alors plus se mettre en pause
+    #[arg(
+        long,
+        value_name = "DOSSIER",
+        requires = "display",
+        conflicts_with = "windows"
+    )]
+    acceleration: Option<PathBuf>,
+    /// Sur un PC à deux cartes graphiques, prend celle de NVIDIA pour la 3D
+    #[arg(long, requires = "acceleration")]
+    nvidia: bool,
     /// Branche une carte son, reliée aux haut-parleurs de l'hôte ; avec un
     /// fichier, le son y est plutôt enregistré, au format WAV
     #[arg(long, value_name = "FICHIER", num_args = 0..=1, require_equals = true)]
@@ -319,9 +332,17 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
     for nic in &nics {
         machine.attach_network(nic.mac, nic.link.connect(files.as_ref())?)?;
     }
+    let graphics = match &args.acceleration {
+        Some(libraries) => Graphics::Accelerated(Acceleration {
+            libraries: libraries.clone(),
+            nvidia: args.nvidia,
+        }),
+        None if args.resizable => Graphics::Resizable,
+        None => Graphics::Fixed,
+    };
     let display = args
         .display
-        .map(|(width, height)| machine.attach_display(width, height, args.resizable))
+        .map(|(width, height)| machine.attach_display(width, height, graphics))
         .transpose()?;
     // En dernier : les autres cartes gardent leur place dans une VM déjà installée.
     match &args.sound {

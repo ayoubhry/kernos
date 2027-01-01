@@ -1,6 +1,6 @@
 # Manuel d'utilisation de Kernos
 
-Ce manuel explique Kernos pas à pas, sans connaissances particulières. Il correspond à la version 0.5.0.
+Ce manuel explique Kernos pas à pas, sans connaissances particulières. Il correspond à la version 0.6.0.
 
 Pressé ? Lisez les parties 1 à 3 : vous aurez une machine qui tourne.
 
@@ -51,7 +51,7 @@ leurs licences.
 
 **Les étapes :**
 
-1. Téléchargez `Kernos-0.5.0.msi` depuis la
+1. Téléchargez `Kernos-0.6.0.msi` depuis la
    [dernière version](https://github.com/ayoubhry/kernos/releases/latest), puis ouvrez-le.
 2. Si Windows affiche « **Windows a protégé votre ordinateur** », cliquez sur *Informations
    complémentaires*, puis *Exécuter quand même*. C'est attendu : Kernos n'a pas encore de signature
@@ -111,15 +111,34 @@ Alpine s'utilise au clavier, sans bureau ni souris. Pour l'éteindre, tapez `pow
 | Page | Contenu |
 |---|---|
 | **Machines** | La liste de vos machines |
-| **Composants** | Ce dont Kernos a besoin, et si c'est présent |
+| **Composants & Extensions** | Ce dont Kernos a besoin, et les programmes que vous lui ajoutez |
 | **Réseau** | Les réseaux entre machines |
 | **Labo réseau** | Le plan pour s'entraîner aux réseaux |
 | **Stockage** | La place prise par chaque machine |
 | **Utilisation du PC** | Processeur, mémoire et disque du PC |
 
+**Dans la liste**, chaque machine porte le logo de son système, reconnu d'après son image ISO : Windows, Debian,
+Ubuntu, Proxmox ou Alpine. Les autres Linux ont le manchot, et un système inconnu a un disque. Si le logo manque,
+mettez le nom du système dans celui de la machine.
+
 **Au centre**, les onglets d'une machine : *Détails*, *Instantanés*, *Ressources* et *Journal*.
 
 En bas à droite, vous pouvez passer du thème clair au thème sombre.
+
+### Ajouter une extension
+
+Une extension est un programme à part, lancé depuis Kernos.
+
+1. Ouvrez **Composants & Extensions**, puis **Importer une extension…**.
+2. Choisissez son fichier `addon.toml` : le programme doit être dans le même dossier.
+3. Lisez ce qui s'affiche, puis cliquez sur **Importer**. Son bouton apparaît dans la barre de gauche.
+
+Pour la mettre à jour, importez la nouvelle version. Pour l'enlever, cliquez sur **Supprimer…**, une fois
+l'extension fermée ; ce qu'elle a enregistré reste sur le PC.
+
+> [!WARNING]
+> Une extension peut lire et modifier vos fichiers comme vous, et Kernos ne la vérifie pas. N'importez que
+> celles dont vous connaissez l'auteur.
 
 ## 5. Utiliser une machine
 
@@ -149,6 +168,7 @@ La pause garde tout, programmes ouverts compris, même si vous quittez Kernos ou
 libère la mémoire de votre PC. Cliquez sur **Reprendre** pour continuer.
 
 - Il faut sur le disque un peu plus de place libre que la mémoire de la machine.
+- Une machine avec l'accélération 3D ne se met pas en pause : le bouton est grisé.
 - Pendant la pause, les réglages et les instantanés sont bloqués.
 - Les téléchargements en cours dans la machine sont coupés.
 - **Reprenez puis éteignez vos machines avant de mettre Kernos à jour** : une pause ne se reprend
@@ -186,6 +206,7 @@ Testés : Windows 11 Pro et Windows Server 2016. Windows 10 devrait convenir, ma
 | **Processeurs** | 1 à 16. Deux suffisent souvent ; ne dépassez pas la moitié de ceux du PC |
 | **Résolution de l'écran** | 1280 × 720, 1600 × 900 ou 1920 × 1080 |
 | **Adapter ensuite le bureau à la taille de la fenêtre** | À laisser coché, sauf si l'écran reste noir |
+| **Accélération 3D** | Linux seulement : la carte graphique du PC dessine l'écran de la machine. Désactivée d'office |
 | **Son** | Joue le son de la machine sur les haut-parleurs du PC |
 | **Presse-papiers** | Copier et coller du texte entre le PC et la machine. Désactivé d'office |
 | **Sécurité** | Puce TPM et démarrage sécurisé, exigés par Windows 11 |
@@ -195,6 +216,15 @@ Testés : Windows 11 Pro et Windows Server 2016. Windows 10 devrait convenir, ma
 
 Les machines Alpine installées par Kernos n'ont ni écran graphique ni son : elles ont donc moins de
 réglages. Avec « Sécurité », seuls les systèmes signés démarrent : Debian convient, l'ISO d'Alpine non.
+
+**L'accélération 3D** rend le bureau, les pages web et les programmes 3D d'une machine Linux plus rapides.
+
+- Gardez d'abord **Carte choisie par Windows**. Si le PC a une carte NVIDIA, vous pouvez l'essayer à la
+  place : l'une ou l'autre sera plus rapide selon le programme.
+- La machine ne pourra pas se mettre en pause : éteignez-la depuis son système.
+- Ses programmes atteignent la carte graphique du PC. Laissez la case vide pour une machine à laquelle
+  vous ne faites pas confiance.
+- La carte utilisée est écrite dans l'onglet **Journal**.
 
 ## 8. Écran et copier-coller
 
@@ -212,7 +242,7 @@ Relancez le même programme pour le retirer.
 
 **Dans une machine Linux :**
 
-- Avec un bureau GNOME récent, l'écran s'adapte tout seul.
+- Avec un bureau GNOME ou KDE récent, l'écran s'adapte tout seul.
 - Pour le copier-coller, et pour l'écran avec un bureau comme Xfce, installez `spice-vdagent`, puis
   redémarrez la machine :
 
@@ -355,6 +385,13 @@ Attendez d'abord une minute. Si rien ne vient, éteignez la machine et décochez
 </details>
 
 <details>
+<summary><strong>« L'accélération 3D ne démarre pas »</strong></summary>
+
+Mettez à jour le pilote de la carte graphique du PC, sur le site de son fabricant. Sinon, éteignez la machine
+et désactivez **Accélération 3D** dans **Configuration**. Faites de même si son écran s'affiche mal.
+</details>
+
+<details>
 <summary><strong>Mon Linux ne démarre pas depuis son ISO</strong></summary>
 
 Vérifiez que c'est une version 64 bits pour PC (« amd64 » ou « x86_64 », pas « arm64 »). Dans
@@ -381,7 +418,8 @@ que **Presse-papiers** est activé. Chaque utilisateur d'une machine Windows doi
 - Regardez **Utilisation du PC** : si la mémoire est pleine, fermez des programmes ou une machine.
 - Donnez-lui 2 processeurs ou plus.
 - Sur un portable, branchez le chargeur.
-- Kernos n'a pas d'accélération 3D : les jeux et les logiciels 3D ne conviennent pas.
+- Sous Linux avec un bureau, activez **Accélération 3D** dans **Configuration**. Une machine Windows n'y a
+  pas droit : les jeux et les logiciels 3D n'y conviennent pas.
 </details>
 
 <details>
@@ -401,7 +439,7 @@ système installé dans la machine.
 
 ### Ce que Kernos ne fait pas encore
 
-- L'accélération 3D par la carte graphique.
+- L'accélération 3D dans une machine Windows, et Vulkan dans une machine Linux.
 - Brancher une clé USB ou un autre appareil USB dans une machine.
 - Copier-coller des fichiers ou des images.
 - Prendre un instantané d'une machine en marche.

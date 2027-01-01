@@ -8,8 +8,8 @@ use std::ffi::OsString;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
@@ -23,6 +23,7 @@ use crate::monitor::{self, History, Space};
 use crate::network_view::card_text;
 use crate::screen::Screen;
 use crate::session::{Exit, Repaint, Session, SharedTerminal, hide_console};
+use crate::system::System;
 use crate::widgets::{duration_text, size_text};
 use crate::window::{Request, Shown, Window};
 
@@ -65,6 +66,9 @@ pub struct Config {
     disk: PathBuf,
     /// Faux tant que l'installation automatique d'Alpine n'est pas finie.
     installed: bool,
+    /// Reconnu à l'ISO ; absent si Kernos ne le connaît pas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<System>,
     #[serde(rename = "network", deserialize_with = "read_cards")]
     pub cards: Vec<Card>,
     /// Présent pour une VM créée depuis une ISO ; sinon, c'est Alpine.
@@ -84,6 +88,21 @@ fn one_cpu() -> u32 {
 impl Config {
     pub fn is_windows(&self) -> bool {
         self.uefi.as_ref().is_some_and(|uefi| uefi.windows)
+    }
+
+    /// Système dont montrer le logo, au besoin deviné d'après le nom de la VM.
+    pub fn system(&self) -> Option<System> {
+        match &self.uefi {
+            None => Some(System::Alpine),
+            Some(uefi) if uefi.windows => Some(System::Windows),
+            Some(_) => self.system.or_else(|| System::from_text(&self.name)),
+        }
+    }
+
+    /// Vrai si la VM dessine en 3D. Windows n'a pas de pilote pour cela.
+    pub fn is_accelerated(&self) -> bool {
+        let uefi = self.uefi.as_ref();
+        uefi.is_some_and(|uefi| uefi.accelerated && !uefi.windows)
     }
 
     /// Windows lit le dossier partagé par le réseau, à travers une carte NAT.
@@ -117,6 +136,21 @@ pub struct Uefi {
     /// n'a pas signé, comme Alpine, ne démarre alors plus.
     #[serde(default)]
     pub security: bool,
+    /// Dessine en 3D avec la carte graphique de l'ordinateur.
+    #[serde(default)]
+    pub accelerated: bool,
+    /// Pour cela, prend la carte de NVIDIA d'un PC qui en a deux.
+    #[serde(default)]
+    pub nvidia: bool,
+}
+
+/// Vrai si un pilote de NVIDIA est installé : on peut alors choisir sa carte.
+pub fn has_nvidia() -> bool {
+    static FOUND: OnceLock<bool> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let windows = std::env::var_os("SystemRoot").map(PathBuf::from);
+        windows.is_some_and(|windows| windows.join("System32").join("nvapi64.dll").is_file())
+    })
 }
 
 fn yes() -> bool {
@@ -202,7 +236,11 @@ impl Machine {
         Ok(Self::new(dir, config))
     }
 
-    fn new(dir: PathBuf, config: Config) -> Self {
+    fn new(dir: PathBuf, mut config: Config) -> Self {
+        // Pour une VM d'avant ce réglage, avant que son ISO ne soit éjectée.
+        let iso = config.uefi.as_ref().and_then(|uefi| uefi.iso.as_deref());
+        let guess = iso.and_then(System::from_file_name);
+        config.system = config.system.or(guess);
         Self {
             journal: Journal::open(&dir),
             paused: paused_size(&dir),
@@ -380,6 +418,7 @@ impl Machine {
             pausing,
             is_windows: uefi.is_some_and(|uefi| uefi.windows),
             restart_pending: self.restart_pending,
+            can_pause: !self.config.is_accelerated(),
             resolution: uefi.map(|uefi| uefi.resolution),
             screen: self.screen.clone(),
             terminal: self.terminal.clone(),
@@ -493,9 +532,18 @@ impl Machine {
         }
     }
 
+    /// Une VM en 3D ne sait pas se mettre en pause : ses images vivent dans la carte
+    /// graphique de l'ordinateur.
+    pub fn can_pause(&self) -> bool {
+        self.status() == Status::Running && !self.config.is_accelerated()
+    }
+
     /// Fige la VM, qui reprendra au même point même si Kernos ou l'ordinateur
     /// s'éteint entre-temps.
     pub fn pause(&mut self) {
+        if self.config.is_accelerated() {
+            return;
+        }
         if let Activity::Running(session) = &mut self.activity {
             session.pause();
         }
@@ -673,6 +721,8 @@ pub struct Files {
     alpine: PathBuf,
     download_script: PathBuf,
     install_script: PathBuf,
+    /// Bibliothèques de l'accélération 3D.
+    acceleration: PathBuf,
 }
 
 impl Files {
@@ -730,6 +780,12 @@ impl Files {
         }
         if uefi.resizable {
             options.push("--resizable".into());
+        }
+        if config.is_accelerated() {
+            options.extend(["--acceleration".into(), self.acceleration.clone().into()]);
+            if uefi.nvidia {
+                options.push("--nvidia".into());
+            }
         }
         if uefi.clipboard {
             options.push("--clipboard".into());
@@ -825,6 +881,7 @@ impl Library {
                 alpine: data.join("alpine"),
                 download_script: scripts.join("fetch-alpine.ps1"),
                 install_script: scripts.join("alpine-install.sh"),
+                acceleration: scripts.with_file_name("3d"),
             },
             networks: Networks::open(data),
             machines: Vec::new(),
@@ -876,6 +933,7 @@ impl Library {
             cpus: 1,
             disk,
             installed: true,
+            system: None,
             cards: vec![Card::new(Link::Nat)],
             uefi: None,
             share: None,
@@ -936,6 +994,7 @@ impl Library {
             cpus: new.cpus,
             disk: DISK_FILE.into(),
             installed: new.iso.is_some(),
+            system: new.iso.as_deref().and_then(System::of_iso),
             cards: new.network.map(Card::new).into_iter().collect(),
             uefi: new.iso.map(|iso| Uefi {
                 iso: Some(iso),
@@ -945,6 +1004,8 @@ impl Library {
                 sound: true,
                 clipboard: false,
                 security: new.windows,
+                accelerated: false,
+                nvidia: false,
             }),
             share: None,
             snapshots: Vec::new(),
@@ -1170,7 +1231,14 @@ impl Library {
     /// Vrai si toutes les VM actives peuvent se mettre en pause.
     pub fn can_pause_all(&self) -> bool {
         let mut active = self.machines.iter().filter(|m| m.is_active());
-        active.all(|m| matches!(m.status(), Status::Running | Status::Pausing))
+        active.all(|m| m.can_pause() || m.status() == Status::Pausing)
+    }
+
+    /// Nom d'une VM en marche que son accélération 3D empêche de se mettre en pause.
+    pub fn accelerated_machine(&self) -> Option<&str> {
+        let mut machines = self.machines.iter();
+        let found = machines.find(|m| m.status() == Status::Running && !m.can_pause());
+        found.map(|machine| machine.config.name.as_str())
     }
 
     /// Vrai si les seules VM actives rangent leur disque.
@@ -1496,6 +1564,11 @@ pub mod tests {
         fs::write(&iso, image).unwrap();
         assert_eq!(check_iso(&iso), Ok(true));
         assert_eq!(name_from_iso(&iso), "Debian");
+        // L'étiquette passe avant le nom du fichier.
+        assert_eq!(System::of_iso(&iso), Some(System::Debian));
+        image[32_808..32_811].copy_from_slice(b"PVE");
+        fs::write(&iso, image).unwrap();
+        assert_eq!(System::of_iso(&iso), Some(System::Proxmox));
 
         let mut library = open(&root.0);
         let new = NewMachine {
@@ -1505,7 +1578,23 @@ pub mod tests {
         library.create(new).unwrap();
         assert_eq!(library.free_name("Debian"), "Debian 2");
 
+        // Le logo reste une fois l'ISO éjectée et la VM renommée.
+        library.machines[0].eject().unwrap();
+        library.machines[0].config.name = "Serveur".into();
+        library.machines[0].save().unwrap();
         let mut library = open(&root.0);
+        let config = &mut library.machines[0].config;
+        assert_eq!(config.system(), Some(System::Proxmox));
+        // Pour une VM d'avant ce réglage, il vient du nom de l'ISO, puis du sien.
+        config.system = None;
+        assert_eq!(config.system(), None);
+        config.name = "Ubuntu 2".into();
+        assert_eq!(config.system(), Some(System::Ubuntu));
+        config.uefi.as_mut().unwrap().iso = Some(iso.clone());
+        library.machines[0].save().unwrap();
+
+        let mut library = open(&root.0);
+        assert_eq!(library.machines[0].config.system(), Some(System::Debian));
         let options = |library: &Library| {
             let config = &library.machines[0].config;
             let uefi = config.uefi.as_ref().unwrap();
@@ -1548,6 +1637,25 @@ pub mod tests {
         library.machines[0].config.uefi.as_mut().unwrap().resizable = false;
         assert!(!options(&library).unwrap().contains(&resizable));
 
+        // La 3D n'est utilisée que sur demande, et jamais avec Windows.
+        assert!(!toml::from_str::<Uefi>(old).unwrap().accelerated);
+        let has = |library: &Library, option: &str| {
+            let options = options(library).unwrap();
+            options.contains(&option.into())
+        };
+        library.machines[0].config.uefi.as_mut().unwrap().nvidia = true;
+        assert!(!has(&library, "--acceleration") && !has(&library, "--nvidia"));
+        library.machines[0]
+            .config
+            .uefi
+            .as_mut()
+            .unwrap()
+            .accelerated = true;
+        assert!(has(&library, "--acceleration") && has(&library, "--nvidia"));
+        assert!(library.machines[0].config.is_accelerated());
+        library.machines[0].config.uefi.as_mut().unwrap().windows = true;
+        assert!(!has(&library, "--acceleration") && !has(&library, "--nvidia"));
+
         fs::remove_file(&iso).unwrap();
         assert!(options(&library).is_err(), "ISO disparue");
         library.machines[0].config.uefi.as_mut().unwrap().iso = None;
@@ -1587,6 +1695,8 @@ pub mod tests {
             sound: true,
             clipboard: false,
             security: false,
+            accelerated: false,
+            nvidia: false,
         });
         assert!(!config.can_share());
         config.cards[0].link = Link::Nat;

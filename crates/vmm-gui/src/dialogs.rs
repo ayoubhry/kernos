@@ -4,8 +4,11 @@ use eframe::egui::{
     self, Align, Context, Frame, Id, Layout, Modal, RichText, ScrollArea, TextEdit, Ui, vec2,
 };
 
+use crate::addons::Package;
 use crate::app::Action;
-use crate::library::{Config, Library, Machine, NetworkForm, Networks, NewMachine, RESOLUTIONS};
+use crate::library::{
+    Config, Library, Machine, NetworkForm, Networks, NewMachine, RESOLUTIONS, Uefi, has_nvidia,
+};
 use crate::machine_view::resolution_text;
 use crate::network_view::{cards_dialog, cards_text, link_choice, network_dialog};
 use crate::theme::{self, danger_button, palette, primary_button};
@@ -38,6 +41,16 @@ pub enum Dialog {
     DeleteNetwork(u32),
     /// Nom du labo réseau ouvert.
     DeleteLab(String),
+    /// Demande l'accord avant de copier une extension.
+    ImportAddon {
+        package: Box<Package>,
+        /// Remplace une version déjà présente.
+        update: bool,
+    },
+    DeleteAddon {
+        index: usize,
+        name: String,
+    },
     Quit,
     /// Kernos quittera quand toutes les VM seront en pause.
     Pausing,
@@ -129,6 +142,15 @@ fn content(ui: &mut Ui, dialog: &mut Dialog, library: &mut Library) -> Option<Ac
             "Supprimer",
             Action::DeleteLab,
         ),
+        Dialog::ImportAddon { package, update } => import_addon(ui, package, *update),
+        Dialog::DeleteAddon { index, name } => confirmation(
+            ui,
+            &format!("Supprimer l'extension « {name} » ?"),
+            "Elle sera retirée de Kernos. Le fichier d'origine et ce qu'elle a enregistré restent \
+             sur ce PC.",
+            "Supprimer",
+            Action::DeleteAddon(*index),
+        ),
         Dialog::Stop(index) => {
             let config = &library.machines[*index].config;
             let proper = match config.uefi {
@@ -218,13 +240,16 @@ fn quit_dialog(ui: &mut Ui, library: &Library) -> Option<Action> {
     };
     let force = "Forcer l'arrêt et quitter";
     if !library.can_pause_all() {
-        return confirmation(
-            ui,
-            &title,
+        let mut text = String::from(
             "Quitter Kernos en forcera l'arrêt : le travail non enregistré dans les VM sera perdu.",
-            force,
-            Action::Quit,
         );
+        if let Some(name) = library.accelerated_machine() {
+            text += &format!(
+                " « {name} » utilise l'accélération 3D et ne peut pas se mettre en pause : \
+                 éteignez-la plutôt depuis son système."
+            );
+        }
+        return confirmation(ui, &title, &text, force, Action::Quit);
     }
     ui.label(RichText::new(title).font(theme::strong(18.0)));
     ui.label(
@@ -294,6 +319,10 @@ fn settings(
         if uefi.windows && uefi.resizable {
             ui.label(RichText::new(WINDOWS_TOOLS).small().color(colors.muted));
         }
+        if !uefi.windows {
+            field_label(ui, "Accélération 3D");
+            changed |= acceleration(ui, uefi);
+        }
         field_label(ui, "Son");
         let text = "Entendre la VM sur les haut-parleurs de cet ordinateur";
         changed |= ui.checkbox(&mut uefi.sound, text).changed();
@@ -352,6 +381,36 @@ fn settings(
         });
     });
     action
+}
+
+/// Dit si le réglage a changé.
+fn acceleration(ui: &mut Ui, uefi: &mut Uefi) -> bool {
+    let muted = palette(ui.ctx()).muted;
+    let text = "Dessiner avec la carte graphique de cet ordinateur";
+    let mut changed = ui.checkbox(&mut uefi.accelerated, text).changed();
+    if !uefi.accelerated {
+        return changed;
+    }
+    if has_nvidia() {
+        let name = |nvidia| match nvidia {
+            false => "Carte choisie par Windows, plus économe",
+            true => "Carte NVIDIA",
+        };
+        egui::ComboBox::from_id_salt("carte graphique")
+            .width(300.0)
+            .selected_text(name(uefi.nvidia))
+            .show_ui(ui, |ui| {
+                for choice in [false, true] {
+                    let label = ui.selectable_value(&mut uefi.nvidia, choice, name(choice));
+                    changed |= label.changed();
+                }
+            });
+    }
+    let help = "La VM ne pourra pas se mettre en pause. Ses programmes atteignent la carte \
+                graphique : laissez cette case vide pour une VM à laquelle vous ne faites pas \
+                confiance.";
+    ui.label(RichText::new(help).small().color(muted));
+    changed
 }
 
 /// Dit si le réglage a changé, et s'il faut ouvrir le choix d'un dossier.
@@ -463,6 +522,36 @@ fn creation_form(
         Some(false) => Some(Action::Close),
         None => action,
     }
+}
+
+fn import_addon(ui: &mut Ui, package: &Package, update: bool) -> Option<Action> {
+    let colors = palette(ui.ctx());
+    let addon = &package.manifest;
+    let (verb, button) = match update {
+        true => ("Remplacer", "Remplacer"),
+        false => ("Importer", "Importer"),
+    };
+    let title = format!("{verb} l'extension « {} » ?", addon.name);
+    ui.label(RichText::new(title).font(theme::strong(18.0)));
+    let author = match addon.author.as_str() {
+        "" => "auteur inconnu",
+        author => author,
+    };
+    let origin = format!("Version {}, {author}", addon.version);
+    ui.label(RichText::new(origin).color(colors.muted));
+    ui.label(&addon.description);
+    ui.add_space(8.0);
+    let warning = "Une extension est un programme : elle peut lire et modifier vos fichiers comme \
+                   vous. Kernos ne la vérifie pas. N'acceptez que si vous faites confiance à son \
+                   auteur.";
+    ui.label(RichText::new(warning).color(colors.danger));
+    ui.add_space(16.0);
+    buttons(ui, |ui| ui.add(primary_button(ui.ctx(), button)).clicked()).map(|confirmed| {
+        match confirmed {
+            true => Action::ImportAddon,
+            false => Action::Close,
+        }
+    })
 }
 
 fn confirmation(

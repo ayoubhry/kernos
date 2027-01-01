@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.5.0-2868df?style=flat-square" alt="Version 0.5.0" />
+  <img src="https://img.shields.io/badge/Version-0.6.0-2868df?style=flat-square" alt="Version 0.6.0" />
   <img src="https://img.shields.io/badge/Windows-10%20et%2011-blue?style=flat-square" alt="Windows 10 et 11" />
   <img src="https://img.shields.io/badge/Licence-GPLv3-green?style=flat-square" alt="Licence GPLv3" />
   <img src="https://img.shields.io/badge/Statut-En%20d%C3%A9veloppement-yellow?style=flat-square" alt="En développement" />
@@ -45,10 +45,12 @@ Cela sert par exemple à :
 | **Revenir en arrière** | Un *instantané* garde l'état du disque ; vous pouvez y revenir si quelque chose tourne mal. |
 | **Mettre en pause** | Figez une machine et reprenez-la plus tard au même endroit, même après avoir éteint le PC. |
 | **Travailler confortablement** | Le bureau suit la taille de la fenêtre, le son passe par vos haut-parleurs, et le texte se copie entre le PC et la machine. |
+| **Accélérer la 3D** | La carte graphique de votre PC peut dessiner l'écran d'une machine Linux. |
 | **Partager un dossier** | Un dossier de votre PC devient accessible dans la machine, sous Linux comme sous Windows. |
 | **Relier les machines** | Créez vos propres réseaux, avec ou sans accès à Internet. |
 | **Vous entraîner aux réseaux** | Le *labo réseau* : un plan où poser et relier PC, serveurs, switchs et routeurs, avec de vraies machines virtuelles si vous voulez. |
 | **Surveiller** | Processeur, mémoire, disque et réseau de chaque machine, en direct, et son journal. |
+| **Ajouter des extensions** | Importez des programmes à lancer depuis Kernos, comme *Stagiaire SIO*, un jeu sur les systèmes et les réseaux. |
 
 <p align="center">
   <img src="assets/screenshots/Labo.png" alt="Le labo réseau : des PC, des switchs, un routeur et un serveur reliés sur un plan" width="800" />
@@ -59,7 +61,7 @@ Cela sert par exemple à :
 **Il vous faut** un PC sous Windows 10 ou 11 (64 bits), de préférence sous Windows 11 avec un
 processeur Intel : c'est la seule configuration testée pour l'instant.
 
-1. Téléchargez `Kernos-0.5.0.msi` depuis la
+1. Téléchargez `Kernos-0.6.0.msi` depuis la
    [dernière version](https://github.com/ayoubhry/kernos/releases/latest), puis ouvrez-le.
 2. Windows peut afficher « **Windows a protégé votre ordinateur** » ou « Éditeur inconnu ». C'est
    normal : Kernos n'a pas encore de signature numérique, qui est payante. Cliquez sur
@@ -153,7 +155,7 @@ Dans le dossier `Kernos` de votre dossier personnel. Désinstaller Kernos ne les
 <details>
 <summary><strong>Qu'est-ce qui manque encore ?</strong></summary>
 
-L'accélération 3D, les appareils USB, la copie de fichiers et d'images par le presse-papiers, et les
+L'accélération 3D sous Windows, les appareils USB, la copie de fichiers et d'images par le presse-papiers, et les
 machines macOS ou Android. Kernos ne fonctionne pour l'instant que sur Windows ; Linux et macOS sont prévus.
 </details>
 
@@ -166,8 +168,10 @@ machines macOS ou Android. Kernos ne fonctionne pour l'instant que sur Windows ;
 - [x] Son, copier-coller de texte, écran adapté à la fenêtre
 - [x] Pause et reprise
 - [x] TPM et Secure Boot, pour Windows 11
+- [x] Accélération 3D, pour Linux
+- [x] Extensions
 - [ ] Signature de l'installateur
-- [ ] Accélération 3D, appareils USB
+- [ ] Accélération 3D pour Windows, appareils USB
 - [ ] Machines Android et macOS
 - [ ] Kernos sur Linux et macOS
 
