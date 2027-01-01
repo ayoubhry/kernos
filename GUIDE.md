@@ -2,7 +2,7 @@
 
 Ce guide complète le [README](README.md) : chaque fonction en détail, l'utilisation en ligne de
 commande et le fonctionnement interne. Pour apprendre à se servir de Kernos, lire plutôt le
-[manuel d'utilisation](MANUEL.md).
+[manuel d'utilisation](manuel/Manuel%20Kernos.pdf).
 
 **Utiliser** :
 [Interface](#interface-graphique) ·

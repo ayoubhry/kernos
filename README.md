@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://github.com/ayoubhry/kernos/releases/latest"><strong>Télécharger pour Windows</strong></a>
   &nbsp;·&nbsp; <a href="https://ayoubhry.github.io/kernos/">Site web</a>
-  &nbsp;·&nbsp; <a href="MANUEL.md"><strong>Manuel d'utilisation</strong></a>
+  &nbsp;·&nbsp; <a href="manuel/Manuel%20Kernos.pdf"><strong>Manuel d'utilisation</strong></a>
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/Machines.png" alt="La fenêtre principale de Kernos, avec la liste des machines virtuelles" width="800" />
+  <img src="assets/screenshots/Machines.png" alt="La fenêtre principale de Kernos, avec Alpine en marche, Debian et Windows dans la liste" width="800" />
 </p>
 
 ## Kernos, c'est quoi ?
@@ -92,7 +92,7 @@ conservées.
 3. Suivez l'installation, comme sur un vrai PC. À la fin, si Linux demande à redémarrer, cliquez sur
    *Éjecter l'ISO et redémarrer*.
 
-La suite est dans le **[manuel d'utilisation](MANUEL.md)** : réglages, dossier partagé, instantanés, réseaux,
+La suite est dans le **[manuel d'utilisation](manuel/Manuel%20Kernos.pdf)** : réglages, dossier partagé, instantanés, réseaux,
 et que faire en cas de problème.
 
 > [!TIP]
@@ -143,7 +143,7 @@ Choisissez d'abord le dossier dans **Configuration**, machine éteinte. Ensuite 
 - **Alpine installé par Kernos** : le dossier est dans `/mnt/partage`.
 - **Autre Linux** : tapez `mount -t virtiofs partage /mnt` en administrateur.
 
-[En savoir plus](MANUEL.md#9-partager-un-dossier)
+[En savoir plus](manuel/Manuel%20Kernos.pdf), partie 9 du manuel.
 </details>
 
 <details>
