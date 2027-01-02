@@ -13,6 +13,7 @@ mod speaker;
 pub mod usb;
 mod window;
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -118,6 +119,10 @@ struct BootArgs {
         conflicts_with = "windows"
     )]
     split_disk: Option<u64>,
+    /// Taille en octets d'une image placée juste après cette coupure : elle devient le
+    /// troisième disque, et les données commencent au Mio suivant
+    #[arg(long, value_name = "OCTETS", requires = "split_disk")]
+    split_image: Option<u64>,
     /// Image en lecture seule, ISO par exemple (répétable) : après les disques,
     /// ou avant eux avec --uefi, qui démarre donc l'ISO en priorité
     #[arg(long)]
@@ -301,6 +306,16 @@ fn load_kernel(machine: &mut Machine, kernel: &Path, args: &BootArgs) -> anyhow:
     Ok(())
 }
 
+/// Morceaux d'un disque de `size` octets, dans l'ordre où Android les attend : son système,
+/// ses données, puis l'image à démarrer à la place du système, s'il y en a une.
+fn android_disks(size: u64, system_mib: u64, image: Option<u64>) -> Vec<Range<u64>> {
+    let system = system_mib.saturating_mul(1 << 20);
+    let image = image.map(|len| system..system.saturating_add(len));
+    let end = image.as_ref().map_or(system, |image| image.end);
+    let data = end.checked_next_multiple_of(1 << 20).unwrap_or(end);
+    [0..system, data..size].into_iter().chain(image).collect()
+}
+
 fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReason> {
     let mut dvd_starts = None;
     let mut machine = if args.windows {
@@ -330,7 +345,8 @@ fn boot(hypervisor: &dyn Hypervisor, args: &BootArgs) -> anyhow::Result<StopReas
             .with_context(|| format!("ouverture du disque {} impossible", path.display()))?;
         if let Some(mib) = split.filter(|_| !read_only) {
             split = None;
-            for part in disk.split(mib.saturating_mul(1 << 20))? {
+            let parts = android_disks(disk.size(), mib, args.split_image);
+            for part in disk.split(&parts)? {
                 machine.attach_disk(part)?;
             }
             continue;

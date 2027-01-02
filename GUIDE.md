@@ -450,7 +450,7 @@ args = []
 powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
-Compile Kernos et crée `dist\Kernos-0.8.0.msi` (9 Mo), avec les seuls outils de Windows. Sur le PC
+Compile Kernos et crée `dist\Kernos-0.9.0.msi` (9 Mo), avec les seuls outils de Windows. Sur le PC
 où on l'ouvre, ni Rust ni le code source ne sont nécessaires.
 
 - Il installe Kernos dans `Program Files`, avec un raccourci dans le menu Démarrer et, au choix,
@@ -467,7 +467,7 @@ où on l'ouvre, ni Rust ni le code source ne sont nécessaires.
 - L'installateur n'est pas signé : Windows affiche « Éditeur inconnu » et peut demander une
   confirmation. Avec un certificat de signature de code installé sur le PC, ajouter
   `-Certificate EMPREINTE` à la commande ci-dessus signe le programme et l'installateur.
-- `msiexec /i Kernos-0.8.0.msi /qn`, dans un terminal administrateur, installe sans fenêtre ;
+- `msiexec /i Kernos-0.9.0.msi /qn`, dans un terminal administrateur, installe sans fenêtre ;
   `ENABLEHYPERV=1` active aussi l'hyperviseur, et peut alors redémarrer le PC.
 
 ## Sans interface graphique
@@ -592,7 +592,26 @@ redistribue pas cette image.
 - Vérifié : toucher, clavier, son, Internet, 3D sur Intel et NVIDIA, pause sans 3D, instantané, extinction.
 - **ISO Android-x86** : essayée en direct et installée, avec la tablette ordinaire, sans `--touch`. La 3D est activée
   d'office pour une ISO reconnue comme Android ; sans elle, il faut démarrer avec `nomodeset HWACCEL=0`. Une image
-  GSI ou ARM64 ne peut pas démarrer.
+  ARM64 ne peut pas démarrer, et une GSI seule non plus : il lui manque le noyau et les pilotes.
+
+#### Android de Google, à l'essai
+
+Le choix « Android 17 (Google) » démarre la [GSI officielle](https://developer.android.com/topic/generic-system-image/releases)
+`x86_64+GMS` avec le noyau et les pilotes de LineageOS. Chaque utilisateur accepte la licence de Google et télécharge
+l'image lui-même : Kernos ne la redistribue pas. `fetch-android.ps1 -google` en vérifie la somme SHA-256.
+
+- **Disques** : LineageOS cherche cette image sur un troisième disque. `--split-image 4197683200` la prend dans le
+  même fichier, entre le système et les données.
+- **Corrections**, faites par Kernos dans sa copie de LineageOS (`library\google.rs`), jamais dans l'image de Google :
+  le menu de démarrage lance la GSI et demande une batterie simulée (l'assistant de Google affiche quand même « Low
+  battery » la première fois ; « OK » puis « Start » suffit) ; deux sons que
+  l'Android de Google ne connaît pas sont retirés, sans quoi il redémarre en boucle. Si l'un de ces textes manque,
+  la préparation échoue sans rien modifier. Le menu affiche toujours « LineageOS 24.0 ».
+- **Applications** : pas de traducteur ARM dans cette image ; celles qui n'existent que pour ARM ne s'installent pas.
+- Vérifié depuis « Nouvelle » avec les vraies images, le 2 janvier 2027 : téléchargement et préparation en 5 à 6 min
+  (selon la connexion), premier démarrage en 2 à 3 min, puis moins de 45 s ; accueil, 3D, Internet, son, Play Store
+  jusqu'à la connexion, et données intactes après un arrêt forcé. La VM occupe alors 9 Gio. **Pas encore vérifié** : la
+  connexion à un compte et l'installation d'applications.
 
 ### Sécurité
 

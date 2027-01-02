@@ -1,5 +1,6 @@
 //! Bibliothèque de VM : un dossier par VM, avec sa configuration et son disque.
 
+mod google;
 mod networks;
 mod snapshots;
 
@@ -44,15 +45,19 @@ const PAUSE_FILE: &str = "pause.etat";
 const TPM_FILE: &str = "puce.tpm";
 /// Affiché par `alpine-install.sh` quand tout s'est bien passé.
 const INSTALL_SUCCESS: &str = "INSTALLATION REUSSIE";
-/// Ce que `fetch-android.ps1` écrit dans le dossier de la VM : l'archive en cours de
-/// téléchargement, puis le disque qu'elle contient.
-const ANDROID_ARCHIVE: &str = "android.partiel";
-const ANDROID_ARCHIVE_LEN: u64 = 1_204_614_752;
+/// Ce que `fetch-android.ps1` écrit dans le dossier de la VM : les archives en cours de
+/// téléchargement et leur taille, puis les images qu'elles contiennent.
+const ANDROID_ARCHIVE: (&str, u64) = ("android.partiel", 1_204_614_752);
 const ANDROID_IMAGE: &str = "android.qcow2";
+const GOOGLE_ARCHIVE: (&str, u64) = ("google.partiel", 2_182_498_735);
+const GOOGLE_IMAGE: &str = "google.img";
 /// Taille du disque du système d'Android, en Mio ; ses données viennent après.
-pub const ANDROID_SYSTEM_MIB: u64 = 5120;
-/// Place qu'il faut au moment où l'archive, l'image et le disque coexistent.
+const ANDROID_SYSTEM_MIB: u64 = 5120;
+/// Taille de l'image de Google, en octets, entre ce système et les données.
+const GOOGLE_LEN: u64 = 4_197_683_200;
+/// Place qu'il faut au moment où archives, images et disque coexistent.
 const ANDROID_ROOM: u64 = 8 << 30;
+const GOOGLE_ROOM: u64 = 16 << 30;
 const BOOT_OPTIONS: &str = "root=/dev/vda rootfstype=ext4 modules=virtio_pci,virtio_blk,ext4";
 const USAGE_REFRESH: Duration = Duration::from_secs(2);
 
@@ -120,9 +125,17 @@ impl Config {
         }
     }
 
+    /// Android téléchargé par Kernos, s'il fait tourner cette VM.
+    pub fn android(&self) -> Option<Android> {
+        let uefi = self.uefi.as_ref().filter(|uefi| uefi.android.is_some())?;
+        Some(match uefi.google {
+            Some(_) => Android::Google,
+            None => Android::Lineage,
+        })
+    }
+
     pub fn is_android(&self) -> bool {
-        let uefi = self.uefi.as_ref();
-        uefi.is_some_and(|uefi| uefi.android.is_some())
+        self.android().is_some()
     }
 
     /// Vrai si la VM dessine en 3D. Windows n'a pas de pilote pour cela.
@@ -180,6 +193,29 @@ pub struct Uefi {
     /// second disque, celui de ses données.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub android: Option<u64>,
+    /// Taille en octets de l'image de Google, démarrée à la place de ce système. Elle le
+    /// suit dans le fichier, et les données viennent après.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google: Option<u64>,
+}
+
+/// Android que Kernos sait télécharger.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Android {
+    Lineage,
+    /// L'image officielle de Google, avec les pilotes de LineageOS.
+    Google,
+}
+
+impl Android {
+    /// Plus petit disque possible, en Mio : le système, et au moins 3 Gio de données.
+    pub fn min_disk_mib(self) -> u64 {
+        let google = match self {
+            Self::Lineage => 0,
+            Self::Google => GOOGLE_LEN.div_ceil(1 << 20).next_multiple_of(1024),
+        };
+        ANDROID_SYSTEM_MIB + google + 3072
+    }
 }
 
 /// Vrai si un pilote de NVIDIA est installé : on peut alors choisir sa carte.
@@ -218,7 +254,7 @@ pub struct NewMachine {
     pub iso: Option<PathBuf>,
     pub windows: bool,
     /// Android, à télécharger.
-    pub android: bool,
+    pub android: Option<Android>,
 }
 
 /// Téléchargement en cours ; l'abandonner l'arrête.
@@ -421,15 +457,22 @@ impl Machine {
 
     /// Octets déjà téléchargés d'Android, et leur total.
     pub fn download_progress(&self) -> Option<(u64, u64)> {
-        if !self.config.is_android() {
-            return None;
-        }
-        let archive = fs::metadata(self.dir.join(ANDROID_ARCHIVE));
-        // L'archive disparaît une fois son contenu extrait.
-        let len = archive.map_or(ANDROID_ARCHIVE_LEN, |file| file.len());
-        Some((len, ANDROID_ARCHIVE_LEN))
+        let archives = match self.config.android()? {
+            Android::Lineage => &[(ANDROID_ARCHIVE, ANDROID_IMAGE)][..],
+            Android::Google => &[
+                (ANDROID_ARCHIVE, ANDROID_IMAGE),
+                (GOOGLE_ARCHIVE, GOOGLE_IMAGE),
+            ],
+        };
+        let done = archives.iter().map(|&((archive, len), image)| {
+            // L'archive disparaît une fois son contenu extrait.
+            match self.dir.join(image).exists() {
+                true => len,
+                false => fs::metadata(self.dir.join(archive)).map_or(0, |file| file.len()),
+            }
+        });
+        Some((done.sum(), archives.iter().map(|((_, len), _)| len).sum()))
     }
-
     /// Ce que la VM consomme, tant qu'elle tourne.
     pub fn history(&self) -> Option<&History> {
         self.session().map(|session| &session.history)
@@ -539,7 +582,10 @@ impl Machine {
         let download = match &self.config.uefi {
             _ if self.paused.is_some() => None,
             Some(_) if self.config.installed => None,
-            Some(_) => Some(files.download_android(&self.dir, &self.disk(), repaint)),
+            Some(uefi) => {
+                let google = uefi.google.is_some();
+                Some(files.download_android(google, &self.dir, &self.disk(), repaint))
+            }
             None if files.has_alpine() => None,
             None => Some(files.download_alpine(repaint)),
         };
@@ -911,6 +957,9 @@ impl Files {
         }
         if let Some(system) = uefi.android {
             options.extend(["--split-disk".into(), system.to_string().into()]);
+            if let Some(len) = uefi.google {
+                options.extend(["--split-image".into(), len.to_string().into()]);
+            }
             options.push("--touch".into());
         }
         if uefi.sound {
@@ -978,21 +1027,24 @@ impl Files {
     /// Télécharge et vérifie Alpine en arrière-plan.
     fn download_alpine(&self, repaint: &Repaint) -> Result<Download, String> {
         let done = || Ok(());
-        download("d'Alpine", &self.alpine_script, &self.alpine, done, repaint)
+        let args = [&self.alpine_script, &self.alpine].map(Into::into);
+        download("d'Alpine", &args, done, repaint)
     }
 
     /// Télécharge et vérifie Android dans le dossier de sa VM, puis en fait `disk`, à la
-    /// place du disque vide.
+    /// place du disque vide. Avec `google`, y ajoute le système de Google.
     fn download_android(
         &self,
+        google: bool,
         dir: &Path,
         disk: &Path,
         repaint: &Repaint,
     ) -> Result<Download, String> {
+        let needed = if google { GOOGLE_ROOM } else { ANDROID_ROOM };
         if let Ok(Space { total, used }) = monitor::disk_space(dir)
-            && total - used < ANDROID_ROOM
+            && total - used < needed
         {
-            let room = size_text(ANDROID_ROOM);
+            let room = size_text(needed);
             return Err(format!(
                 "il faut {room} libres sur le disque du PC pour préparer Android"
             ));
@@ -1000,6 +1052,7 @@ impl Files {
         let usage = DiskImage::usage(disk).map_err(|e| format!("disque illisible : {e}"))?;
         let (capacity, _) = usage;
         let image = dir.join(ANDROID_IMAGE);
+        let google_image = google.then(|| dir.join(GOOGLE_IMAGE));
         let (partial, disk) = (dir.join(PARTIAL_DISK_FILE), disk.to_owned());
         let convert = move || {
             let _ = fs::remove_file(&partial);
@@ -1008,27 +1061,39 @@ impl Files {
                 return Err(io::Error::other("image d'une taille inattendue"));
             }
             DiskImage::grow(&partial, capacity)?;
+            if let Some(image) = &google_image {
+                if fs::metadata(image)?.len() != GOOGLE_LEN {
+                    return Err(io::Error::other("image de Google d'une taille inattendue"));
+                }
+                let system = ANDROID_SYSTEM_MIB << 20;
+                DiskImage::insert(&partial, system, image)?;
+                google::adapt(&mut DiskImage::open(&partial, false)?, system)?;
+            }
             fs::rename(&partial, &disk)?;
+            google_image.iter().try_for_each(fs::remove_file)?;
             fs::remove_file(&image)
         };
         let finish =
             move || convert().map_err(|e| format!("préparation du disque impossible : {e}"));
-        download("d'Android", &self.android_script, dir, finish, repaint)
+        let mut args: Vec<OsString> = vec![self.android_script.clone().into(), dir.into()];
+        if google {
+            args.push("-google".into());
+        }
+        download("d'Android", &args, finish, repaint)
     }
 }
 
-/// Lance `script` en arrière-plan avec ce dossier, puis `finish` s'il a réussi.
+/// Lance en arrière-plan un script et ses paramètres, puis `finish` s'il a réussi.
 fn download(
     name: &'static str,
-    script: &Path,
-    folder: &Path,
+    script: &[OsString],
     finish: impl FnOnce() -> Result<(), String> + Send + 'static,
     repaint: &Repaint,
 ) -> Result<Download, String> {
     let mut command = Command::new("powershell.exe");
     command
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .args([script, folder])
+        .args(script)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -1193,7 +1258,8 @@ impl Library {
 
     /// Crée une VM et son disque vide ; [`Machine::start`] l'installe.
     pub fn create(&mut self, new: NewMachine) -> Result<usize, String> {
-        let system = match new.android {
+        let is_android = new.android.is_some();
+        let system = match is_android {
             true => Some(System::Android),
             false => new.iso.as_deref().and_then(System::of_iso),
         };
@@ -1205,10 +1271,10 @@ impl Library {
             installed: new.iso.is_some(),
             system,
             cards: new.network.map(Card::new).into_iter().collect(),
-            uefi: (new.iso.is_some() || new.android).then(|| Uefi {
+            uefi: (new.iso.is_some() || is_android).then(|| Uefi {
                 iso: new.iso,
                 resolution: RESOLUTIONS[0],
-                resizable: !new.android,
+                resizable: !is_android,
                 windows: new.windows,
                 sound: true,
                 clipboard: false,
@@ -1217,7 +1283,8 @@ impl Library {
                 accelerated: system == Some(System::Android),
                 nvidia: false,
                 vulkan: false,
-                android: new.android.then_some(ANDROID_SYSTEM_MIB),
+                android: is_android.then_some(ANDROID_SYSTEM_MIB),
+                google: (new.android == Some(Android::Google)).then_some(GOOGLE_LEN),
             }),
             share: None,
             inbox: false,
@@ -1602,7 +1669,7 @@ pub mod tests {
             network: None,
             iso: None,
             windows: false,
-            android: false,
+            android: None,
         }
     }
 
@@ -1888,8 +1955,8 @@ pub mod tests {
         let root = TempRoot::new("android");
         let mut library = open(&root.0);
         let mut new = new_machine("Téléphone");
-        new.android = true;
-        new.disk_mib = ANDROID_SYSTEM_MIB + 3072;
+        new.android = Some(Android::Lineage);
+        new.disk_mib = Android::Lineage.min_disk_mib();
         library.create(new).unwrap();
         let library = open(&root.0);
         let machine = &library.machines[0];
@@ -1906,6 +1973,38 @@ pub mod tests {
         for option in ["--touch", "--resizable", "--acceleration"] {
             assert!(options.contains(&option.into()), "{option}");
         }
+    }
+
+    #[test]
+    fn android_of_google_gets_a_third_disk() {
+        let root = TempRoot::new("android-google");
+        let mut library = open(&root.0);
+        let mut new = new_machine("Téléphone");
+        new.android = Some(Android::Google);
+        new.disk_mib = Android::Google.min_disk_mib();
+        assert_eq!(new.disk_mib, 5120 + 4096 + 3072);
+        library.create(new).unwrap();
+        let library = open(&root.0);
+        let machine = &library.machines[0];
+        assert!(machine.status() == Status::Incomplete);
+        assert_eq!(machine.config.android(), Some(Android::Google));
+        let uefi = machine.config.uefi.as_ref().unwrap();
+        let options = library
+            .files
+            .uefi_options(uefi, &machine.config, &machine.dir);
+        let options = options.unwrap();
+        let image = options.iter().position(|option| option == "--split-image");
+        assert_eq!(options[image.unwrap() + 1], "4197683200");
+
+        // L'avancement suit les deux archives, dont la première est déjà extraite.
+        let total = ANDROID_ARCHIVE.1 + GOOGLE_ARCHIVE.1;
+        assert_eq!(machine.download_progress(), Some((0, total)));
+        fs::write(machine.dir.join(ANDROID_ARCHIVE.0), [0; 10]).unwrap();
+        assert_eq!(machine.download_progress(), Some((10, total)));
+        fs::write(machine.dir.join(ANDROID_IMAGE), []).unwrap();
+        fs::write(machine.dir.join(GOOGLE_ARCHIVE.0), [0; 5]).unwrap();
+        let done = ANDROID_ARCHIVE.1 + 5;
+        assert_eq!(machine.download_progress(), Some((done, total)));
     }
 
     #[test]
@@ -1959,6 +2058,7 @@ pub mod tests {
             nvidia: false,
             vulkan: false,
             android: None,
+            google: None,
         });
         assert!(!config.can_share());
         config.cards[0].link = Link::Nat;

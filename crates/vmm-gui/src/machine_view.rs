@@ -244,6 +244,8 @@ fn details(ui: &mut Ui, machine: &mut Machine, networks: &Networks) {
         if let Some(uefi) = &machine.config.uefi {
             let system = if uefi.windows {
                 "Windows, démarrage UEFI"
+            } else if uefi.google.is_some() {
+                "Android (Google), démarrage UEFI"
             } else if uefi.android.is_some() {
                 "Android (LineageOS), démarrage UEFI"
             } else {

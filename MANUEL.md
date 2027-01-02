@@ -1,6 +1,6 @@
 # Manuel d'utilisation de Kernos
 
-Ce manuel explique Kernos pas à pas, sans connaissances particulières. Il correspond à la version 0.8.0.
+Ce manuel explique Kernos pas à pas, sans connaissances particulières. Il correspond à la version 0.9.0.
 
 Pressé ? Lisez les parties 1 à 3 : vous aurez une machine qui tourne.
 
@@ -51,7 +51,7 @@ leurs licences.
 
 **Les étapes :**
 
-1. Téléchargez `Kernos-0.8.0.msi` depuis la
+1. Téléchargez `Kernos-0.9.0.msi` depuis la
    [dernière version](https://github.com/ayoubhry/kernos/releases/latest), puis ouvrez-le.
 2. Si Windows affiche « **Windows a protégé votre ordinateur** », cliquez sur *Informations
    complémentaires*, puis *Exécuter quand même*. C'est attendu : Kernos n'a pas encore de signature
@@ -103,6 +103,15 @@ marche, en bas du volet.
 
 L'écran garde la taille choisie dans les réglages. La mise en pause demande de décocher l'accélération 3D, et
 Android est alors plus lent.
+
+**Avec le Play Store** (à l'essai) : choisissez **Android 17 (Google), avec le Play Store, à l'essai**. Lisez la licence
+de Google, cochez la case pour l'accepter, puis cliquez sur **Créer et démarrer**. Le téléchargement fait 3,4 Go, et il
+faut 16 Go libres sur le PC. Les applications faites seulement pour les téléphones (ARM) ne s'installent pas, et Google
+peut refuser certains services, comme le paiement : une machine virtuelle n'est pas un téléphone certifié.
+La connexion à un compte Google n'a pas encore été essayée.
+
+Le premier démarrage prend 2 à 3 minutes : un texte blanc défile, c'est normal. Si l'assistant affiche **Low battery**,
+cliquez sur **OK**, puis de nouveau sur **Start**. Les fois suivantes, Android démarre en moins d'une minute.
 
 **Avec votre propre image ISO**, comme celles d'Android-x86 : choisissez **Un autre système, depuis une image ISO**. Il faut
 une image pour PC (x86_64) ; celles pour téléphones (ARM64) ne démarrent pas.

@@ -383,6 +383,49 @@ fn a_usb_stick_is_used_while_running() {
     guest.wait_for_shutdown();
 }
 
+/// Android de Google : son système, ses données et l'image tiennent dans un seul fichier.
+#[test]
+#[ignore = "nécessite un hyperviseur actif et l'image Alpine"]
+fn one_file_is_seen_as_three_disks() {
+    const MIB: u64 = 1 << 20;
+    const IMAGE: u64 = 5 * MIB + 512;
+    let file = create_disk("trois");
+    let mut disk = DiskImage::open(&file.0, false).unwrap();
+    for (at, text) in [
+        (0, b"systeme"),
+        (100 * MIB, b"image.."),
+        (106 * MIB, b"donnees"),
+    ] {
+        disk.write_at(at, text).unwrap();
+    }
+    drop(disk);
+    let mut guest = Guest::boot(&[
+        "--shell".as_ref(),
+        "--disk".as_ref(),
+        file.0.as_ref(),
+        "--split-disk=100".as_ref(),
+        format!("--split-image={IMAGE}").as_ref(),
+    ]);
+    guest.wait_for(PROMPT);
+    guest.run("modprobe virtio_pci; modprobe virtio_blk; sleep 1");
+    let data = 1024 * MIB - 106 * MIB;
+    for (name, text, size) in [
+        ("vda", "systeme", 100 * MIB),
+        ("vdb", "donnees", data),
+        ("vdc", "image..", IMAGE),
+    ] {
+        guest.check(&format!("[ $(head -c 7 /dev/{name}) = {text} ]"));
+        let sectors = size / 512;
+        guest.check(&format!("[ $(cat /sys/block/{name}/size) = {sectors} ]"));
+    }
+    guest.check("echo ecrit | dd of=/dev/vdb conv=fsync");
+    drop(guest);
+    let mut text = [0; 5];
+    let mut disk = DiskImage::open(&file.0, false).unwrap();
+    disk.read_at(106 * MIB, &mut text).unwrap();
+    assert_eq!(&text, b"ecrit");
+}
+
 /// Les mesures suivent ce que fait vraiment l'invité.
 #[test]
 #[ignore = "nécessite un hyperviseur actif et l'image Alpine"]

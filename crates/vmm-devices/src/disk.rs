@@ -6,6 +6,7 @@ mod qcow2;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,26 +91,46 @@ impl DiskImage {
         result
     }
 
-    /// Fait deux disques d'un seul, coupé à `at` octets : Android garde ses données sur
+    /// Fait plusieurs disques d'un seul, un par morceau : Android garde ses données sur
     /// un second disque, mais une VM n'a ainsi qu'un fichier.
-    pub fn split(self, at: u64) -> io::Result<[Self; 2]> {
-        if at == 0 || at >= self.size || !at.is_multiple_of(SECTOR_SIZE) {
+    pub fn split(self, parts: &[Range<u64>]) -> io::Result<Vec<Self>> {
+        let is_valid = |part: &Range<u64>| {
+            let edges = [part.start, part.end];
+            part.start < part.end
+                && part.end <= self.size
+                && edges.iter().all(|edge| edge.is_multiple_of(SECTOR_SIZE))
+        };
+        if !parts.iter().all(is_valid) {
             return Err(invalid("le disque ne peut pas être coupé à cet endroit"));
         }
-        let (size, read_only) = (self.size, self.read_only);
+        let read_only = self.read_only;
         let whole = Arc::new(Mutex::new(self));
-        Ok([(0, at), (at, size)].map(|(start, end)| Self {
+        let part = |part: &Range<u64>| Self {
             content: Content::Part {
                 whole: whole.clone(),
-                start,
+                start: part.start,
             },
-            size: end - start,
+            size: part.end - part.start,
             read_only,
             layer: None,
             traffic: Arc::default(),
-        }))
+        };
+        Ok(parts.iter().map(part).collect())
     }
 
+    /// Copie une image brute dans un disque brut, à partir de `start`. Cette place doit
+    /// être vide : les zones nulles ne sont pas écrites.
+    pub fn insert(path: &Path, start: u64, image: &Path) -> io::Result<()> {
+        let mut source = open_file(image, false)?;
+        let mut target = open_file(path, true)?;
+        let end = start.checked_add(source.metadata()?.len());
+        if end.is_none_or(|end| end > target.metadata().map_or(0, |target| target.len())) {
+            return Err(invalid("l'image ne tient pas dans le disque"));
+        }
+        target.seek(SeekFrom::Start(start))?;
+        copy_sparse(&mut source, &mut target)?;
+        target.sync_all()
+    }
     /// Agrandit un disque brut, sans occuper plus de place.
     pub fn grow(path: &Path, size: u64) -> io::Result<()> {
         let file = open_file(path, true)?;
@@ -519,28 +540,43 @@ pub mod tests {
     const SIZE: usize = 300 * 1024 + 512;
 
     #[test]
-    fn one_file_can_be_two_disks() {
+    fn one_file_can_be_several_disks() {
         const AT: u64 = 100 * 1024;
-        let file = TempDisk::new("coupe", SIZE as u64);
+        const END: u64 = SIZE as u64;
+        let file = TempDisk::new("coupe", END);
         let open = || DiskImage::open(&file.0, false).unwrap();
-        for bad in [0, 513, SIZE as u64, u64::MAX / 512 * 512] {
-            assert!(open().split(bad).is_err());
+        for bad in [0..513, 512..512, 0..END + 512, END..u64::MAX / 512 * 512] {
+            assert!(open().split(&[0..512, bad]).is_err());
         }
-        let [mut first, mut second] = open().split(AT).unwrap();
-        assert_eq!((first.size(), second.size()), (AT, SIZE as u64 - AT));
-        first.write_at(AT - 4, &[1; 4]).unwrap();
-        second.write_at(0, &[2; 4]).unwrap();
+        // Dans le désordre, et sans toucher au dernier secteur.
+        let parts = open().split(&[0..AT, AT + 512..END - 512, AT..AT + 512]);
+        let mut parts = parts.unwrap();
+        let sizes: Vec<_> = parts.iter().map(DiskImage::size).collect();
+        assert_eq!(sizes, [AT, END - AT - 1024, 512]);
+        parts[0].write_at(AT - 4, &[1; 4]).unwrap();
+        parts[2].write_at(0, &[2; 4]).unwrap();
+        parts[1].write_at(0, &[3; 4]).unwrap();
         assert!(
-            first.write_at(AT - 4, &[3; 8]).is_err(),
-            "déborde sur le second"
+            parts[0].write_at(AT - 4, &[3; 8]).is_err(),
+            "déborde sur un autre"
         );
-        assert!(second.read_at(SIZE as u64 - AT, &mut [0]).is_err());
-        second.flush().unwrap();
-        drop((first, second));
+        assert!(parts[2].read_at(512, &mut [0]).is_err());
+        parts[1].flush().unwrap();
+        drop(parts);
         let mut joint = [0; 8];
         open().read_at(AT - 4, &mut joint).unwrap();
         assert_eq!(joint, [1, 1, 1, 1, 2, 2, 2, 2]);
+        open().read_at(AT + 508, &mut joint).unwrap();
+        assert_eq!(joint, [0, 0, 0, 0, 3, 3, 3, 3]);
 
+        let image = TempDisk::new("insere", 1024);
+        let mut content = DiskImage::open(&image.0, false).unwrap();
+        content.write_at(1020, &[4; 4]).unwrap();
+        drop(content);
+        DiskImage::insert(&file.0, END - 1024, &image.0).unwrap();
+        open().read_at(END - 8, &mut joint).unwrap();
+        assert_eq!(joint, [0, 0, 0, 0, 4, 4, 4, 4]);
+        assert!(DiskImage::insert(&file.0, END - 512, &image.0).is_err());
         DiskImage::grow(&file.0, 1 << 20).unwrap();
         assert_eq!(open().size(), 1 << 20);
         assert!(DiskImage::grow(&file.0, 512).is_err(), "perdrait la fin");

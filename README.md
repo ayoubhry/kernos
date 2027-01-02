@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.8.0-2868df?style=flat-square" alt="Version 0.8.0" />
+  <img src="https://img.shields.io/badge/Version-0.9.0-2868df?style=flat-square" alt="Version 0.9.0" />
   <img src="https://img.shields.io/badge/Windows-10%20et%2011-blue?style=flat-square" alt="Windows 10 et 11" />
   <img src="https://img.shields.io/badge/Licence-GPLv3-green?style=flat-square" alt="Licence GPLv3" />
   <img src="https://img.shields.io/badge/Statut-En%20d%C3%A9veloppement-yellow?style=flat-square" alt="En développement" />
@@ -41,7 +41,7 @@ Cela sert par exemple à :
 | | |
 |---|---|
 | **Installer Linux ou Windows** | Windows 11 compris. Depuis une image ISO, le fichier d'installation d'un système. Alpine Linux, lui, s'installe tout seul. |
-| **Essayer Android** | Kernos télécharge et prépare Android 17 (LineageOS) ; la souris remplace le doigt. |
+| **Essayer Android** | Kernos télécharge et prépare Android 17, celui de LineageOS ou celui de Google (à l'essai) ; la souris remplace le doigt. |
 | **Lancer plusieurs machines** | Chacune dans sa fenêtre, avec de 1 à 16 processeurs. |
 | **Revenir en arrière** | Un *instantané* garde l'état d'une machine, même en marche ; vous pouvez y revenir si quelque chose tourne mal. |
 | **Mettre en pause** | Figez une machine et reprenez-la plus tard au même endroit, même après avoir éteint le PC. |
@@ -63,7 +63,7 @@ Cela sert par exemple à :
 **Il vous faut** un PC sous Windows 10 ou 11 (64 bits), de préférence sous Windows 11 avec un
 processeur Intel : c'est la seule configuration testée pour l'instant.
 
-1. Téléchargez `Kernos-0.8.0.msi` depuis la
+1. Téléchargez `Kernos-0.9.0.msi` depuis la
    [dernière version](https://github.com/ayoubhry/kernos/releases/latest), puis ouvrez-le.
 2. Windows peut afficher « **Windows a protégé votre ordinateur** » ou « Éditeur inconnu ». C'est
    normal : Kernos n'a pas encore de signature numérique, qui est payante. Cliquez sur
@@ -89,7 +89,8 @@ conservées.
 
 Cliquez sur **Nouvelle**, puis **Android 17 (LineageOS 24), prêt à l'emploi**. Kernos le télécharge
 (1,2 Go) et le démarre. C'est une version non officielle, sans les applications de Google : n'y mettez
-pas de données personnelles.
+pas de données personnelles. Un second choix, **Android 17 (Google)**, à l'essai, démarre l'image officielle de
+Google avec le Play Store.
 
 **Un autre système, avec son écran**
 
@@ -181,6 +182,7 @@ machines macOS. Kernos ne fonctionne pour l'instant que sur Windows ; Linux et m
 - [x] Instantanés en marche, copie d'images et de fichiers, clés USB
 - [x] Labo réseau : IPv6, EIGRP, adresses des switchs
 - [x] Android, prêt à l'emploi
+- [x] Android de Google avec le Play Store, à l'essai
 - [ ] Signature de l'installateur
 - [ ] Accélération 3D pour Windows
 - [ ] Machines macOS, sur un Mac

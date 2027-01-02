@@ -7,8 +7,8 @@ use eframe::egui::{
 use crate::addons::Package;
 use crate::app::Action;
 use crate::library::{
-    ANDROID_SYSTEM_MIB, Config, Library, Machine, NetworkForm, Networks, NewMachine, RESOLUTIONS,
-    Uefi, has_nvidia,
+    Android, Config, Library, Machine, NetworkForm, Networks, NewMachine, RESOLUTIONS, Uefi,
+    has_nvidia,
 };
 use crate::machine_view::resolution_text;
 use crate::network_view::{cards_dialog, cards_text, link_choice, network_dialog};
@@ -19,8 +19,8 @@ use crate::widgets::{field_label, host_cpus, iso_text, pick_row, resource_slider
 const WINDOWS_TOOLS: &str =
     "Une seule fois, dans la VM, ouvrez le CD « Kernos » et lancez « KERNOS ».";
 const DISK_RANGE: std::ops::RangeInclusive<u64> = 1024..=131_072;
-/// Le système d'Android, et au moins 3 Gio pour ses données.
-const ANDROID_DISK_RANGE: std::ops::RangeInclusive<u64> = ANDROID_SYSTEM_MIB + 3072..=131_072;
+/// Licence de l'Android de Google, affichée avec ses téléchargements.
+const GOOGLE_LICENSE: &str = "https://developer.android.com/topic/generic-system-image/releases";
 
 /// Les nombres sont des indices de VM.
 pub enum Dialog {
@@ -63,7 +63,7 @@ pub enum Dialog {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Alpine,
-    Android,
+    Android(Android),
     Iso,
 }
 
@@ -72,6 +72,8 @@ pub enum Source {
 pub struct Creation {
     pub machine: NewMachine,
     pub source: Source,
+    /// La licence de Google est acceptée, ce que son Android demande.
+    pub accepts_google: bool,
     /// Nom proposé, remplacé avec le système tant qu'il n'a pas été modifié.
     pub suggested_name: String,
 }
@@ -100,7 +102,7 @@ impl Creation {
         // Un bureau demande bien plus qu'Alpine en console, et Windows plus encore.
         let (memory_mib, cpus, disk_mib) = match (self.source, self.machine.windows) {
             (Source::Alpine, _) => (512, 1, 4096),
-            (Source::Android, _) => (4096, 4, 32768),
+            (Source::Android(_), _) => (4096, 4, 32768),
             (Source::Iso, false) => (2048, 2, 20480),
             (Source::Iso, true) => (4096, 2, 65536),
         };
@@ -504,9 +506,52 @@ fn creation_form(
     download: bool,
     networks: &Networks,
 ) -> Option<Action> {
+    ui.heading("Nouvelle VM");
+    // Les boutons restent visibles dans la plus petite fenêtre.
+    let height = ui.ctx().content_rect().height() - 160.0;
+    let fields = |ui: &mut Ui| creation_fields(ui, form, download, networks);
+    let scroll = ScrollArea::vertical().max_height(height).show(ui, fields);
+    let action = scroll.inner;
+    let new = &form.machine;
+
+    ui.add_space(16.0);
+    let is_google = form.source == Source::Android(Android::Google);
+    let valid = !new.name.trim().is_empty()
+        && (new.iso.is_some() || form.source != Source::Iso)
+        && (form.accepts_google || !is_google);
+    let text = match form.source {
+        Source::Android(_) | Source::Iso => "Créer et démarrer",
+        Source::Alpine => "Créer et installer",
+    };
+    let answer = buttons(ui, |ui| {
+        let create = primary_button(ui.ctx(), text);
+        ui.add_enabled(valid, create).clicked()
+    });
+    match answer {
+        Some(true) => {
+            let mut new = form.machine.clone();
+            new.iso = new.iso.filter(|_| form.source == Source::Iso);
+            new.windows &= form.source == Source::Iso;
+            new.android = match form.source {
+                Source::Android(android) => Some(android),
+                Source::Alpine | Source::Iso => None,
+            };
+            Some(Action::Create(new))
+        }
+        Some(false) => Some(Action::Close),
+        None => action,
+    }
+}
+
+/// Les réglages du formulaire, sans ses boutons.
+fn creation_fields(
+    ui: &mut Ui,
+    form: &mut Creation,
+    download: bool,
+    networks: &Networks,
+) -> Option<Action> {
     let colors = palette(ui.ctx());
     let mut action = None;
-    ui.heading("Nouvelle VM");
     field_label(ui, "Nom");
     ui.add(TextEdit::singleline(&mut form.machine.name).desired_width(f32::INFINITY));
 
@@ -517,8 +562,12 @@ fn creation_form(
             "Alpine Linux 3.25, installé automatiquement",
         ),
         (
-            Source::Android,
+            Source::Android(Android::Lineage),
             "Android 17 (LineageOS 24), prêt à l'emploi",
+        ),
+        (
+            Source::Android(Android::Google),
+            "Android 17 (Google), avec le Play Store, à l'essai",
         ),
         (Source::Iso, "Un autre système, depuis une image ISO"),
     ] {
@@ -541,7 +590,11 @@ fn creation_form(
         }
     }
     let note = match (form.source, download) {
-        (Source::Android, _) => {
+        (Source::Android(Android::Google), _) => {
+            "3,4 Go seront téléchargés depuis Google et GitHub ; il faut 16 Go libres. Les \
+             applications faites seulement pour les téléphones (ARM) ne s'installent pas."
+        }
+        (Source::Android(Android::Lineage), _) => {
             "1,2 Go seront téléchargés depuis GitHub. C'est une version non officielle, sans les \
              applications de Google."
         }
@@ -550,12 +603,20 @@ fn creation_form(
         (Source::Iso, _) => "Linux récent ou Windows, en 64 bits.",
     };
     ui.label(RichText::new(note).small().color(colors.muted));
+    let is_google = form.source == Source::Android(Android::Google);
+    if is_google {
+        ui.horizontal(|ui| {
+            let text = "J'ai lu et j'accepte la licence de Google";
+            ui.checkbox(&mut form.accepts_google, text);
+            ui.hyperlink_to("La lire", GOOGLE_LICENSE);
+        });
+    }
     let new = &mut form.machine;
 
     resource_sliders(ui, &mut new.memory_mib, &mut new.cpus);
     field_label(ui, "Taille maximale du disque");
     let range = match form.source {
-        Source::Android => ANDROID_DISK_RANGE,
+        Source::Android(android) => android.min_disk_mib()..=*DISK_RANGE.end(),
         Source::Alpine | Source::Iso => DISK_RANGE,
     };
     size_slider(ui, &mut new.disk_mib, range, 1024.0);
@@ -566,28 +627,7 @@ fn creation_form(
     );
     field_label(ui, "Réseau");
     link_choice(ui, "reseau", &mut new.network, None, networks);
-
-    ui.add_space(16.0);
-    let valid = !new.name.trim().is_empty() && (new.iso.is_some() || form.source != Source::Iso);
-    let text = match form.source {
-        Source::Android | Source::Iso => "Créer et démarrer",
-        Source::Alpine => "Créer et installer",
-    };
-    let answer = buttons(ui, |ui| {
-        let create = primary_button(ui.ctx(), text);
-        ui.add_enabled(valid, create).clicked()
-    });
-    match answer {
-        Some(true) => {
-            let mut new = form.machine.clone();
-            new.iso = new.iso.filter(|_| form.source == Source::Iso);
-            new.windows &= form.source == Source::Iso;
-            new.android = form.source == Source::Android;
-            Some(Action::Create(new))
-        }
-        Some(false) => Some(Action::Close),
-        None => action,
-    }
+    action
 }
 
 fn import_addon(ui: &mut Ui, package: &Package, update: bool) -> Option<Action> {

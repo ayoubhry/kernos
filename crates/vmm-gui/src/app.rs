@@ -393,7 +393,7 @@ impl App {
         if let Some(Dialog::New(form)) = &mut self.dialog {
             let base = match (form.source, &form.machine.iso) {
                 (Source::Alpine, _) => "Alpine".into(),
-                (Source::Android, _) => "Android".into(),
+                (Source::Android(_), _) => "Android".into(),
                 (Source::Iso, Some(_)) if form.machine.windows => "Windows".into(),
                 (Source::Iso, Some(iso)) => name_from_iso(iso),
                 (Source::Iso, None) => "Nouvelle VM".into(),
@@ -617,6 +617,7 @@ impl App {
         Creation {
             suggested_name: name.clone(),
             source: Source::Alpine,
+            accepts_google: false,
             machine: NewMachine {
                 name,
                 memory_mib: 512,
@@ -625,7 +626,7 @@ impl App {
                 network: Some(Link::Nat),
                 iso: None,
                 windows: false,
-                android: false,
+                android: None,
             },
         }
     }
